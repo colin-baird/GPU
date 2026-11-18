@@ -54,6 +54,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <sstream>
+#include <string>
 #include <vector>
 
 using namespace gpu_sim;
@@ -703,4 +705,30 @@ TEST_CASE("CopyEngine: a deeper in-flight budget cuts memory-wait cycles "
     const uint64_t narrow_wait = mem_wait_for(1);
     const uint64_t wide_wait = mem_wait_for(8);
     CHECK(wide_wait < narrow_wait);
+}
+
+// ---------------------------------------------------------------------------
+TEST_CASE("CopyEngine: both statistics reports carry the line-buffer "
+          "residency histogram",
+          "[copy][stats]") {
+    // A histogram the engine fills but no report prints is invisible to every
+    // run that is not a unit test.
+    Stats stats;
+    stats.copy_inflight_histogram[0] = 5;
+    stats.copy_inflight_histogram[8] = 3;
+
+    std::ostringstream json;
+    stats.report_json(json, 4);
+    std::string expected = "\"copy_inflight_histogram\": [5";
+    for (size_t b = 1; b < Stats::kCopyInflightHistBins; ++b) {
+        expected += b == 8 ? ", 3" : ", 0";
+    }
+    expected += "]";
+    CHECK(json.str().find(expected) != std::string::npos);
+
+    std::ostringstream text;
+    stats.report(text, 4);
+    CHECK(text.str().find("Line-buffer residency:     8 cycles\n") != std::string::npos);
+    CHECK(text.str().find("  resident  0:            5\n") != std::string::npos);
+    CHECK(text.str().find("  resident  8:            3\n") != std::string::npos);
 }

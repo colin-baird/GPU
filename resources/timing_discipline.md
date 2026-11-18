@@ -191,10 +191,17 @@ COMBINATIONAL-backward edges in the model are:
 A combinational-*forward* `next_*` read — a downstream stage's `next_*`
 read by an upstream-of-it consumer along the data direction — is
 **forbidden**: it collapses a cycle of pipeline depth. The
-`tools/lint_timing_naming.py` cross-module pass classifies every
-`other->next_*()` read by dataflow direction and fails the build on a
-forward one. In strict mode it also fails if the AST layer cannot run;
-`--skip-cross-module` is an explicit local opt-out for header-only checks.
+`tools/lint_timing_naming.py` cross-module pass checks every
+`other->next_*()` read against the real evaluation order — the
+`TickStage` evaluate arrays in `timing_model.cpp` and the member each
+`evaluate_stage()` case calls (`tools/pipeline_order.py`): in every
+sweep that runs both modules the producer's first step must come before
+the reader's, and a read no sweep can order fails too. Accepted reads
+sit in its `ORDER_EXCEPTIONS` table, each with a reason; a row that
+matches no read also fails. In strict mode the lint fails if the AST
+layer cannot run; `--skip-cross-module` is an explicit local opt-out for
+header-only checks. `tools/test_lint_timing_naming.py` (ctest
+`timing_naming_lint_selftest`) tests the order check itself.
 
 Accessors that return a transient backward signal are named
 `next_<noun>()` or `next_<adjective>()`.
@@ -321,14 +328,20 @@ moved, and armed-but-value-unchanged commits) printed at exit — the tool for
 finding the next rule-1 or rule-2 violation. Both options are OFF by default
 and compile out entirely.
 
-A class owning registers derives `RegisteredStage` and calls
-`register_state(&r1, &r2, ...)` once in its constructor body.
-`seed_all()` / `commit_all()` / `reset_all()` then drive every
-registered primitive — a newly added field cannot be forgotten. A
-`commit()`-gated stall wraps the **whole** `commit_all()`: a frozen
-stage freezes every register together, and the unconditional
+A class owning registers derives `RegisteredStage` and enrolls each
+primitive once in its constructor body, in one of two groups:
+`register_state(&r1, &r2, ...)` for the gated group and
+`register_state(Ungated{}, &r3, ...)` for state that must latch even on
+a frozen cycle. `seed_all()` / `reset_all()` drive both groups, so a
+newly added field cannot be forgotten. A `commit()`-gated stall wraps
+the **whole** `commit_all()`, which latches the gated group: a frozen
+stage freezes those registers together, and the unconditional
 `seed_all()` (run in `tick()`'s seed phase) keeps the frozen
-re-evaluation idempotent. The writeback stall's freeze is driven from the
+re-evaluation idempotent. `commit_ungated()` latches the ungated group;
+the owner calls it every cycle ahead of the freeze gate (the ALU's
+reconvergence walks and redirect slots, the tensor unit's
+completion-decrement latch, the divide's completion-slot valid, the
+scheduler's producer samples). The writeback stall's freeze is driven from the
 sample of `current_writeback_stalled()` taken at the top of the stage's
 `evaluate()`, so the gate reads one value per cycle for the whole stage.
 
@@ -767,15 +780,17 @@ combinational backward signals use `Wire<T>`. Hand-rolling a raw
 
 A contributor adding a new timing module must satisfy each of:
 
-1. **Cluster assignment.** Add the new class to `MODULE_CLUSTER` and
-   `MODULE_ORDER` in `tools/diagram_extract_ast.py` and to the
-   `MODULES` list in `tools/diagram_extract_md.py`. Module render order
-   in the markdown extractor is implicit from list order in `MODULES`.
-   Both extractors and the lint share a single sweep-order source of
-   truth at `tools/pipeline_order.py` — also update that file when a
-   new stage's sweep position needs to be classified by the lint's
-   cross-module-read direction check. Place the new class in dataflow
-   order within its cluster.
+1. **Cluster assignment and evaluation order.** Add the new class to
+   `MODULE_CLUSTER` in `tools/diagram_extract_ast.py`, to the `MODULES`
+   list in `tools/diagram_extract_md.py` (its list order is the markdown
+   extractor's render order), and to `MODULE_ORDER` in
+   `tools/pipeline_order.py`, in dataflow order within its cluster —
+   `MODULE_ORDER` is only the layout order and the lint's set of known
+   modules. Where the module evaluates is taken from the code: add its
+   stage to the `TickStage` arrays in `timing_model.cpp` and an
+   `evaluate_stage()` case that calls a member declared in
+   `timing_model.h`, which is what the lint's cross-module order check
+   reads.
 2. **Cycle prefix on every public const accessor.** Each cross-stage
    const accessor returning `bool`, `std::optional<…>`, or a payload
    reference must be named `current_<…>()` (REGISTERED) or
@@ -907,12 +922,14 @@ should flag any of them when they appear in the timing model.
   the same tick. Use REGISTERED next/current with `current_*` accessor, or
   a COMBINATIONAL-backward `next_*` signal with a call-site comment.
 - **Combinational-forward `next_*` reads.** A `next_*` cross-module read
-  whose reader is *downstream* of the producer in dataflow order collapses
-  a cycle of pipeline depth and makes correctness sweep-order-dependent.
-  Forward data must be a REGISTERED `current_*` edge. No legitimate
-  combinational-forward edge exists in the model; `tools/lint_timing_naming.py`
-  classifies every `other->next_*()` read by direction and fails the build
-  on a forward one.
+  whose reader evaluates *before* the producer collapses a cycle of
+  pipeline depth and makes correctness sweep-order-dependent. Forward
+  data must be a REGISTERED `current_*` edge. No legitimate
+  combinational-forward edge exists in the model;
+  `tools/lint_timing_naming.py` checks every `other->next_*()` read
+  against the real `TickStage` evaluate order and fails the build on one
+  whose reader runs first, unless `ORDER_EXCEPTIONS` names it with a
+  reason.
 - **Pre-evaluate setters that latch live state from another stage.**
   Examples in flight: `set_opcoll_free`, `set_decode_pending_warp`,
   `set_units_drained`, `set_unit_ready_fn`. These hide ordering

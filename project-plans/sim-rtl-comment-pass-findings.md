@@ -66,6 +66,54 @@ Coverage gaps (for the verification build-out, not for now):
 - `tb_lsu_addr_fifo`'s composed-pair harness never presents a successor at A+BEATS, the one case where counting entries from the first beat push matters.
 - `tb_mem_port_splitter_directed`'s worst-case test is still named "forty-four beats"; it buffers 76 at the shipped geometry. The name is matched by a mutation arm in `rtl/cmake/soc_f2.cmake`, so renaming it is a three-file change.
 
+## Raised by the third wave (2026-11-18)
+
+Bugs and hazards, none fixed here:
+
+- **`warp_scheduler`'s `pk_q` has no reset value inside a reset-first block**, so `rst_n` acts as its clock enable. The standard asks for such state to sit in a block tagged `// no-reset:`. slang-tidy reports it, and it is the one reason eight tops (the scheduler and everything above it) are not registered for the slang gate. `load_bridge`'s `r_id_q` has the same shape and slang-tidy does not report it.
+- **Every `cl_core` harvest reported FAIL** (fixed in this wave). `rtl/synth/vivado/cl_core/expected.json` carried a round record under a top-level key that the checker read as a constraint, so the harvest failed on a key no report carries while every real gate passed. The key is gone and the record is in the README's probe row; the local result now parses as a pass. Its setup slack is negative at the F2 period and no gate asserts slack there, which is the owner's threshold decision (F-04).
+- **`NUM_WARPS` is not a free parameter of `sm_top`.** Both sweep points (4 and 16) fail lint on the package-side elaboration guards, because `issue_pkg` fixes the warp count at 8. Only `TENSOR_FIFO_DEPTH=8` and `STALL_REPL=1` are registered as sweep points. A root geometry package (G-03) is what makes the other two possible.
+- **The copy engine reads the memory port's staged read request before the port evaluates in the panic sweep** (`copy_engine.cpp`, `walk_rows`). The normal sweep has the opposite order. The cross-stage lint, which now checks real evaluation order, records it as its one accepted exception; the order difference between the two sweeps is SX-10.
+- **ECALL does not gate the warp's next pick.** The instruction after an ECALL can be picked and dispatched while the warp is still active, up to three cycles before the retire stages it inactive. This is why an occupancy-derived drain term is not cycle-identical to the current one (SB-03).
+- **`issue_pkg::TENSOR_FIFO_DEPTH` restates `tensor_pkg`'s value with no guard** (the scratchpad cap has one in `sm_top`). It matters only for a standalone issue cluster at a non-default depth. `GATHER_ENTRIES = 4` is still a repeated literal default in four files.
+- **`InstructionMemory` has a mutable `data()` accessor that nothing calls.**
+- **`execution_unit.h`'s `kExecUnitCount = 8`** duplicates the count now derived from the unit list in `types.h`.
+
+Backlog items done in part, or not done because the premise was wrong:
+
+- **RS-03.** The replica bank cannot be a struct port: the same port is instantiated at four widths (1, 17, 25 and 51 replicas). Ports stay bit vectors and each level reads the bank through a struct view declared in `dispatch_pkg`.
+- **RS-19.** The round-robin pointer is a shared block. The one-hot decode is not: the nine sites have module-parameter widths, so the shared form is a small `rtl/common` module, not a package function.
+- **RS-21.** `GPRF_DEPTH` and `SFU_GROUPS` are not recomputations a unit could replace: the units derive them from their own parameters and the package values agree only at the default. The first is deleted (unreferenced); the second stays (the constants check reads it).
+- **RS-30.** `rd_resp_addr_q` is not dead as far as verification goes: the lockstep schema, the replay comparator, the unit and directed testbenches and the formal checker all read it.
+- **RS-36.** The AXI3 buses are bundled. The AXI4 half is blocked: its ID width is a per-instance parameter (6 in the harness, 16 in the F2 build), a struct port then needs `parameter type`, and this tree's Yosys rejects that. The Avalon half saves little, since every edge of it is a flat port that a testbench or the harness drives.
+- **RS-42.** The tree's convention for an open pin is an inline `PINCONNECTEMPTY` waiver, not a waiver file; the item follows the convention. Most remaining sinks are a module's own unused inputs, which need a port change in parent and child together.
+- **RS-18.** Accessors cover the items the backlog listed. `lsu_dispatch`, `tensor_dispatch`, and the variant reads in the multiply, divide and SFU units still slice the op field literally.
+- **RS-06.** The sink plumbing is gone; no cluster output was removed. Which of about forty open cluster outputs no testbench reads has not been audited.
+- **SB-03.** Removing the operand collector's vestigial registers removes the only source of a diagram edge that `tools/diagram_extract_ast.py` requires and that `timing_discipline.md` documents in three rows; both change with it.
+- **SS-43.** Two of the three decode sites get the instruction only through the fetch stage, which has to change too. Measured: the three decodes are about 2% of wall time, so the payoff is small.
+- **SS-19.** There were three name tables, not four; the anchor in `stats.cpp` was a different table.
+- **P-08.** See the `NUM_WARPS` point above. The backlog's claim that `TENSOR_FIFO_DEPTH=8` fails is out of date.
+- **D-02.** Only the three mechanical cuts were made (about 100 KB). The benchmark paragraph held dated A/B measurements that are in no other document; it is kept verbatim in `project-plans/archived/workload-benchmark-ab-history.md`.
+
+What the new gates report today (each is a list to work down, not a failure):
+
+- `rtl_style_lint` (report mode): 42 findings, 20 missing `_q` suffixes and 18 reset-less blocks without the tag among them.
+- `rtl_filelists`: 28 lists are not in canonical order, and three (`fetch_unit`, `instr_buffer`, `scoreboard`) list `dispatch_pkg.sv` although nothing in their closure references it (waived with that reason; dropping the entries retires the waivers).
+- Test labels: 210 tests have no label because the label set has no bucket for the end-to-end diffs, the harness smokes, the workload benches and the tool self-tests. Three labels (`sim_unit`, `rtl_l2`, `rtl_l3`) need CMake 3.28 or later and are silently absent on an older one.
+- slang-tidy's `OnlyAssignedOnReset` check prints a warning with no diagnostic on five units and is left out of the check set.
+
+Left by the whole-diff review:
+
+- **Two modulo counters.** `rr_ptr` (round-robin pointer, with a clear and a next-value output) and `wrap_counter` came from two lanes and do one job; they also differ in parameter names and in the static-assert idiom. Folding `rr_ptr` into `wrap_counter` changes the wrap expression in `warp_scheduler` and `fetch_unit`, so it needs its own equivalence proofs.
+
+For whoever works on these tools next:
+
+- `tools/rtl_equiv.sh` cannot compare a module whose port list changed. The method that worked: two flat-ported wrappers with the old port list and the same instance name, one around the old module and one that packs and unpacks the new ports, compared with `--gold-dir` / `--gate-dir`.
+- The `soc_top` and `cl_core` proofs at two SMs do not fit in this container's memory; at `-G NUM_SMS=1` each takes about twenty minutes.
+- Yosys needs a package's own enum constants package-qualified inside a package function; Verilator accepts them unqualified.
+- The fit scripts' operator interface changed: one `VV_JOB` replaces the twelve per-probe job variables, and a relative `VV_XDC` is resolved against `rtl/synth/vivado/`.
+- A change to a parameter default renames Verilator's specialised classes, so an already-configured build needs its `V*.dir` directories removed before it links.
+
 ## warp_scheduler
 
 - `rtl/core/warp_scheduler.sv`: Possible real bug, not a comment problem (backlog L-01). The module's own contract says that an inhibit asserted without a same-cycle fl_flush lets the held issue face present again. soc_csr does exactly that: it holds panic_issue_inhibit through QUIESCE and PANICKED and ties fl_flush to 0. The comments now say this truthfully (the panic port group and the design note), but whether the held bundle re-dispatches during a halt has not been checked by a test.

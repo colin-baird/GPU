@@ -41,6 +41,7 @@ ssh quartus-vm "mkdir -p builds/${JOB}"
 rsync -a "${RTL_DIR}/core/dispatch_pkg.sv" \
          "${RTL_DIR}/core/issue_pkg.sv" \
          "${RTL_DIR}/common/prio_lowest_oh.sv" \
+         "${RTL_DIR}/common/rr_ptr.sv" \
          "${RTL_DIR}/core/warp_scheduler.sv" \
          "${RTL_DIR}/core/scoreboard.sv" \
          "${RTL_DIR}/synth/probes/warp_scheduler/synth_probe_warp_scheduler.sv" \

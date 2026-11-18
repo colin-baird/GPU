@@ -90,7 +90,9 @@ Current measured numbers, bottleneck rankings, standing caveats, and the registe
                                #   issue_stream_diff.py (the sim-vs-RTL issue/writeback stream comparator),
                                #   the comment tools (check_comment_only.py, the history / budget / reference
                                #   lints), check_sim_rtl_constants.py (sim timing constants vs the RTL packages),
-                               #   rtl_equiv.sh (Yosys equivalence of one RTL unit against a git ref)
+                               #   rtl_equiv.sh (Yosys equivalence of one RTL unit against a git ref),
+                               #   gen_rtl_filelists.py (checks every rtl/*.f against its top's closure),
+                               #   lint_rtl_style.py (RTL style lint: `_q` suffix, no-reset tag, no macros)
 /rtl/                          # Synthesizable SystemVerilog SM — governed by rtl/CLAUDE.md (rtl/AGENTS.md
                                #   is a symlink); per-unit status in resources/project_status.md
 /resources/                    # All design and simulator documentation (see Key References)
@@ -132,7 +134,7 @@ Agent prompts live in `.claude/agents/`; operator procedures live as skills in `
 There is no validation agent: the orchestrator runs the gates directly, because they are mechanical and their pass/fail needs no model judgment. Dispatch a gate run to a background sub-agent only to keep a long log out of the main context, and then ask it for the summary lines and the failures verbatim, not an interpretation.
 
 - **Build:** `cmake -B build && cmake --build build -j8`.
-- **Regression (the hard gate):** `cmake --build build --target check` — `ctest -j`, CPU count capped at 8, excludes the `real_long` label, and sets `GPU_SIM_THREADS=1`. `check-long` runs only on explicit user request and is never a gate. A single test: `ctest --test-dir build -R <name> --output-on-failure`.
+- **Regression (the hard gate):** `cmake --build build --target check` — `ctest -j`, CPU count capped at 8, excludes the `real_long` label, and sets `GPU_SIM_THREADS=1`. `check-long` runs only on explicit user request and is never a gate. A single test: `ctest --test-dir build -R <name> --output-on-failure`. A kind of test: `ctest --test-dir build -L <label>` with `sim_unit`, `lint`, `rtl_l0` / `rtl_l1` / `rtl_mut` / `rtl_l2` / `rtl_l3` (the ladder rungs) or `shelved` (the Quartus probe tops' lint).
 - **RTL tier 1** is ctest too, all inside `check` (the test families per ladder rung are listed in `rtl/CLAUDE.md` § Validation tiers). Scope a unit with `-R '^rtl_.*<unit>'` while iterating. If a Verilated link fails with `undefined reference to V<top>___024root___eval`, the generated class list is stale — remove the `V*.dir` directories whose `.cmake` disagrees with their `.json` and reconfigure.
 - **RTL tier 2** (asynchronous, remote, never blocks a session): the `vivado-fit` skill (the physical gate: unit, whole-SM, `soc_top` and `cl_core` probes on the worker's xcku5p at the F2 clocks) and the `f2-build` skill (HDK builds on the VU47P, on the user's request only). A change past tier 1 without a harvested Vivado result gets a `SYNTH-PENDING` entry in `UNTESTED.md`. RTL changes are judged on gate pass/fail, resources and Fmax, never on `bench_compare.py` cycle deltas.
 - **Benchmarks:** `bash ./tests/run_workload_benchmarks.sh --build-dir build`; A/B with `python3 tools/bench_compare.py --baseline <git-ref>` (on an uncommitted tree, clear `tools/.bench_history.db` first or the cached baseline produces phantom deltas). Consume the `RESULT` / `SUMMARY` lines.

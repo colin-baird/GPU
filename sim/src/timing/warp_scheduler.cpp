@@ -137,7 +137,8 @@ WarpScheduler::WarpScheduler(uint32_t num_warps, WarpState* warps,
                    &diagnostics_, &ldst_issued_total_, &tensor_issued_total_,
                    &copy_issued_total_, &smem_issued_total_, &logical_cycle_,
                    &smem_pred_free_, &smem_pred_valid_, &barrier_arrived_,
-                   &gbar_arrived_, &sq_q_, &prod_prev_);
+                   &gbar_arrived_);
+    register_state(Ungated{}, &sq_q_, &prod_prev_);
 }
 
 bool WarpScheduler::current_gbar_all_arrived() const {
@@ -956,10 +957,8 @@ bool WarpScheduler::judge_fixed(const DecodedInstruction& d,
 }
 
 void WarpScheduler::commit() {
-    // Committed every cycle, frozen or not, so the samples follow producers that
-    // advance through a freeze; the gated commit_all() re-commits them idempotently.
-    sq_q_.commit();
-    prod_prev_.commit();
+    // The samples follow producers that advance through a freeze.
+    commit_ungated();
     if (frozen_this_cycle_.value()) {
         return;
     }

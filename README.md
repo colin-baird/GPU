@@ -455,6 +455,11 @@ serial because CTest has no configure-time default; export
 
 Top-level CTest also runs Python timing-discipline checks, including the
 accessor lint and the AST signal-diagram snapshot.
+CTest labels scope a run with `ctest --test-dir build -L <label>` — `lint`
+(the source-tree checks and their self-tests, including `rtl_filelists` and
+`rtl_style_lint`), `sim_unit`, `rtl_l0` (including `rtl_slang_<unit>`),
+`rtl_l1`, `rtl_mut`, `rtl_l2`, `rtl_l3` and `shelved` — and
+`timing_naming_lint_selftest` tests the accessor lint's evaluation-order check.
 
 Or run only the simulator tests:
 

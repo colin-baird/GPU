@@ -66,7 +66,6 @@ module l1_fill_skid #(
     localparam int unsigned BEAT_W = $clog2(LINE_BEATS);
     localparam int unsigned REC_W  = DATA_W + BEAT_W + IDX_W;
     localparam int unsigned DEPTH  = NUM_MSHRS * LINE_BEATS;
-    localparam int unsigned CNT_W  = $clog2(DEPTH + 1);
 
     // Elaboration guards (house static-assert idiom: a violation instantiates a missing module).
     localparam int BAD_MSHR_COUNT = ((1 << IDX_W) != NUM_MSHRS) ? 1 : 0;
@@ -103,9 +102,6 @@ module l1_fill_skid #(
     // Record {data, beat, MSHR index}, DEPTH x REC_W bits: large enough for block RAM
     // (`fifo_ram`) rather than flops.
     logic [REC_W-1:0] head_rec_q;
-    logic             full_q;
-    logic [CNT_W-1:0] size_q;
-    logic [CNT_W:0]   pushes_q;
 
     fifo_ram #(
         .WIDTH (REC_W),
@@ -117,9 +113,12 @@ module l1_fill_skid #(
         .push_data    ({fill_beat_data_q, fill_beat_idx_q, beat_idx}),
         .head_valid_q (head_valid_q),
         .head_data_q  (head_rec_q),
-        .full_q       (full_q),
-        .size_q       (size_q),
-        .pushes_q     (pushes_q),
+        // PINCONNECTEMPTY waiver: header invariant 2.
+        /* verilator lint_off PINCONNECTEMPTY */
+        .full_q       (),
+        .size_q       (),
+        .pushes_q     (),
+        /* verilator lint_on PINCONNECTEMPTY */
         .pop          (head_pop),
         .stall        (1'b0)
     );
@@ -127,10 +126,5 @@ module l1_fill_skid #(
     assign head_idx_q  = head_rec_q[0 +: IDX_W];
     assign head_beat_q = head_rec_q[IDX_W +: BEAT_W];
     assign head_data_q = head_rec_q[IDX_W + BEAT_W +: DATA_W];
-
-    // ---- unread occupancy outputs --------------------------------------------
-    // Sunk for lint; the queue cannot fill (header invariant 2).
-    logic unused_occupancy_sink;
-    assign unused_occupancy_sink = full_q && (|size_q) && (|pushes_q);
 
 endmodule

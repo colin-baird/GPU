@@ -40,21 +40,16 @@ struct TensorOp {
 // Operand-contract check of one SMEM-reading tensor op against the staging fill (spec sec
 // 4.6.1). C1, every operand base bank-row aligned, is the architectural rule; the
 // functional model enforces it at issue as PANIC_TENSOR_OPERAND_ALIGN. C3 verifies that one
-// aligned fill read touches each bank once. C2 (A/B contention) cannot occur because the
-// fill reads A and B on separate cycles, so interstream_violation and conflict_cycles are
-// never set. A pure function of bases and geometry; bank arithmetic is bank_conflict_degree().
+// aligned fill read touches each bank once. C2 (A/B contention) has no field: the fill
+// reads A and B on separate cycles. A pure function of bases and geometry; bank arithmetic
+// is bank_conflict_degree().
 struct StreamBankAnalysis {
     bool align_violation = false;        // C1
-    bool interstream_violation = false;  // C2
     bool intrastream_violation = false;  // C3
     // Bank-conflict degree of one aligned fill read (1 == conflict-free), as for SHLD/SHST.
     uint32_t worst_degree = 1;
-    // Always 0: a fill cannot serialize on the banks.
-    uint64_t conflict_cycles = 0;
 
-    bool any_violation() const {
-        return align_violation || interstream_violation || intrastream_violation;
-    }
+    bool any_violation() const { return align_violation || intrastream_violation; }
 };
 
 StreamBankAnalysis analyze_stream_banks(InstructionType type, uint32_t a_base,
@@ -89,7 +84,8 @@ public:
           fifo_depth_(fifo_depth), stats_(stats),
           num_banks_(num_banks), stage_pair_slots_(stage_pair_slots) {
         register_state(&fifo_, &scheduled_, &filled_, &fifo_pushes_total_,
-                       &logical_cycle_, &smem_owned_, &completion_counted_);
+                       &logical_cycle_, &smem_owned_);
+        register_state(Ungated{}, &completion_counted_);
     }
 
     // Any queued or in-flight op: scheduled_ is a prefix of fifo_, so fifo_ covers both.
@@ -290,9 +286,9 @@ private:
     // SMEM-streamer ownership grant (current_smem_owned()).
     Reg<bool> smem_owned_;
     // Set once the pending completion has delivered its decrement. The decrement fires on
-    // the completion cycle even when frozen (spec sec 4.6.1, 8), so this latch commits on
-    // frozen cycles too and stops each re-evaluation re-delivering it; the next unfrozen
-    // commit() consumes the completion and re-arms it.
+    // the completion cycle even when frozen (spec sec 4.6.1, 8), so this latch is ungated
+    // and stops each re-evaluation re-delivering it; the next unfrozen commit() consumes the
+    // completion and re-arms it.
     Reg<bool> completion_counted_;
 
     // Per-cycle Wires, driven in evaluate() and consumed by commit().

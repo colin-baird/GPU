@@ -24,6 +24,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE dispatch_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE issue_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_sdp.sv
 set_global_assignment -name SYSTEMVERILOG_FILE prio_lowest_oh.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rr_ptr.sv
 set_global_assignment -name SYSTEMVERILOG_FILE pipe_delay.sv
 set_global_assignment -name SYSTEMVERILOG_FILE gprf_file.sv
 set_global_assignment -name SYSTEMVERILOG_FILE opcol.sv

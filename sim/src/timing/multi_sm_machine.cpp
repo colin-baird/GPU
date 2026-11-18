@@ -1,6 +1,8 @@
 #include "gpu_sim/timing/multi_sm_machine.h"
 
+#include "gpu_sim/config.h"
 #include "gpu_sim/sim_thread_pool.h"
+#include "gpu_sim/timing/timing_model.h"
 
 #include <stdexcept>
 
@@ -192,6 +194,21 @@ MultiSmMachine::Status MultiSmMachine::run(uint64_t max_cycles) {
         }
     }
     return panicked_ ? Status::Panicked : Status::Finished;
+}
+
+SocRun run_in_soc(TimingModel& sm, FunctionalModel& model, ExternalMemoryInterface* memory,
+                  Stats& stats, const SimConfig& config, uint64_t max_cycles) {
+    MultiSmSlot slot;
+    slot.timing = &sm;
+    slot.model = &model;
+    slot.memory = memory;
+    slot.stats = &stats;
+    MultiSmMachine machine({slot}, config.soc_link_stages, config.effective_sim_threads());
+    const MultiSmMachine::Status status = machine.run(max_cycles);
+    SocRun result;
+    result.cycles = machine.cycle_count();
+    result.exhausted = status == MultiSmMachine::Status::CyclesExhausted;
+    return result;
 }
 
 } // namespace gpu_sim

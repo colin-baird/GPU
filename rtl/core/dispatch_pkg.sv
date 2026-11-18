@@ -38,13 +38,12 @@ package dispatch_pkg;
 
     // ---- GPRF geometry (spec §7) -------------------------------------------
     // Bank address = {warp, reg}: warp in the high bits, register index low.
-    localparam int GPRF_DEPTH  = NUM_WARPS * NUM_REGS;   // 256
     localparam int GPRF_ADDR_W = WARP_W + DEST_W;        // 8
     // One warp-wide operand vector: lane i at [i*WORD_W +: WORD_W].
     localparam int OPERAND_W   = LANES * WORD_W;         // 1024
     // §4.7 stall replicas per wide fixed unit (ALU, multiply, SFU) that steer its skid
     // select, one per LANES/WB_SKID_REPL-lane band of the writeback face. Fan-out split
-    // only: every copy carries the same value on every cycle.
+    // only: every copy carries the same value.
     localparam int unsigned WB_SKID_REPL = 4;
 
     // The banded skid select the three wide units share: band b of the presented face
@@ -71,9 +70,32 @@ package dispatch_pkg;
         end
     endfunction
 
-    // ---- execution units (spec §4.5/§4.6) ----------------------------------
-    // The sim's ExecUnit (gpu_sim/types.h) by value, so trace records, lockstep
-    // references and this encoding agree.
+    // ---- §4.7 stall bank, per-consumer replicas; declared MSB first, `opcol` at bit 0
+    typedef struct packed {
+        logic [WB_SKID_REPL-1:0] sfu_skid;
+        logic [WB_SKID_REPL-1:0] mul_skid;
+        logic [WB_SKID_REPL-1:0] alu_skid;
+        logic                    tmrow_ret;     // sm_top: tmrow_ret..lsu_shim
+        logic                    copy;
+        logic                    copy_shim;
+        logic                    tensor_shim;
+        logic                    lsu_shim;
+        logic                    sfu;           // sm_outer_cluster: sfu..reconv
+        logic                    mul;
+        logic                    reconv;
+        logic                    tmrow;         // issue_cluster: tmrow..opcol
+        logic                    div;
+        logic                    alu;
+        logic                    ws;
+        logic                    opcol;
+    } wb_stall_bank_t;
+    // $bits(wb_stall_bank_t)
+    localparam int unsigned WB_STALL_W           = 13 + 3 * WB_SKID_REPL;
+    // A standalone cluster's bank floor.
+    localparam int unsigned WB_STALL_ISSUE_FLOOR = 13 + WB_SKID_REPL;
+    localparam int unsigned WB_STALL_OUTER_FLOOR = WB_STALL_W;
+
+    // ---- execution units (spec §4.5/§4.6; invariant 2) ---------------------
     typedef enum logic [2:0] {
         UNIT_ALU      = 3'd0,
         UNIT_MULTIPLY = 3'd1,
@@ -111,9 +133,8 @@ package dispatch_pkg;
 
     // CSR id under ALU_SP_CSR, op[2:0]: the low three bits of the §6.4 address, sliced from
     // imm12 after decode's legality check (§4.8.3). Each is a constant vector at the ALU
-    // (has_rd = 1, rs1 = rs2 = x0): lane index, launched-warp count, the bundle's warp, and
-    // the SM's identity straps.
-    localparam logic [2:0] ALU_CSR_WARP_ID   = 3'd0;  // 0xC00
+    // (has_rd = 1, rs1 = rs2 = x0): the bundle's warp (id 0), lane index,
+    // launched-warp count and the SM's identity straps.
     localparam logic [2:0] ALU_CSR_LANE_ID   = 3'd1;  // 0xC01
     localparam logic [2:0] ALU_CSR_NUM_WARPS = 3'd2;  // 0xC02
     localparam logic [2:0] ALU_CSR_SM_ID     = 3'd3;  // 0xC03
@@ -134,23 +155,82 @@ package dispatch_pkg;
     localparam logic [3:0] ALU_FN_LUI   = 4'd10;  // result = imm
     localparam logic [3:0] ALU_FN_AUIPC = 4'd11;  // result = pc + imm
 
+    // BRANCH conditions (op[6:4]): RV32I funct3.
+    localparam logic [2:0] ALU_BR_BEQ  = 3'b000;
+    localparam logic [2:0] ALU_BR_BNE  = 3'b001;
+    localparam logic [2:0] ALU_BR_BLT  = 3'b100;
+    localparam logic [2:0] ALU_BR_BGE  = 3'b101;
+    localparam logic [2:0] ALU_BR_BLTU = 3'b110;
+    localparam logic [2:0] ALU_BR_BGEU = 3'b111;
+
+    // UNUSEDSIGNAL waiver: each accessor reads one field of `op`.
+    /* verilator lint_off UNUSEDSIGNAL */
+    function automatic logic [1:0] alu_cls(input logic [OP_W-1:0] op);
+        alu_cls = op[9:8];
+    endfunction
+    function automatic logic alu_pred_taken(input logic [OP_W-1:0] op);
+        alu_pred_taken = op[7];
+    endfunction
+    function automatic logic [2:0] alu_cond(input logic [OP_W-1:0] op);
+        alu_cond = op[6:4];
+    endfunction
+    function automatic logic [2:0] alu_sp_sub(input logic [OP_W-1:0] op);
+        alu_sp_sub = op[6:4];
+    endfunction
+    function automatic logic alu_src2_imm(input logic [OP_W-1:0] op);
+        alu_src2_imm = op[4];
+    endfunction
+    function automatic logic alu_is_jalr(input logic [OP_W-1:0] op);
+        alu_is_jalr = op[4];
+    endfunction
+    function automatic logic [3:0] alu_fn(input logic [OP_W-1:0] op);
+        alu_fn = op[3:0];
+    endfunction
+    function automatic logic [2:0] alu_csr_id(input logic [OP_W-1:0] op);
+        alu_csr_id = op[2:0];
+    endfunction
+    /* verilator lint_on UNUSEDSIGNAL */
+
+    function automatic logic [OP_W-1:0] alu_arith_op(input logic       src2_imm,
+                                                     input logic [3:0] fn);
+        alu_arith_op = {dispatch_pkg::ALU_CLS_ARITH, 1'b0, 2'd0, src2_imm, fn};
+    endfunction
+    function automatic logic [OP_W-1:0] alu_branch_op(input logic       pred_taken,
+                                                      input logic [2:0] cond);
+        alu_branch_op = {dispatch_pkg::ALU_CLS_BRANCH, pred_taken, cond, 4'd0};
+    endfunction
+    function automatic logic [OP_W-1:0] alu_jump_op(input logic pred_taken,
+                                                    input logic is_jalr);
+        alu_jump_op = {dispatch_pkg::ALU_CLS_JUMP, pred_taken, 2'd0, is_jalr, 4'd0};
+    endfunction
+    function automatic logic [OP_W-1:0] alu_special_op(input logic [2:0] sp_sub,
+                                                       input logic [2:0] csr_id);
+        alu_special_op = {dispatch_pkg::ALU_CLS_SPECIAL, 1'b0, sp_sub, 1'b0, csr_id};
+    endfunction
+
+    // §4.7's x0 rule.
+    function automatic logic writes_rd(input logic has_rd, input logic [DEST_W-1:0] rd);
+        writes_rd = has_rd && (rd != '0);
+    endfunction
+
     // ---- MULTIPLY unit-local op encoding (spec §4.5) -----------------------
     // UNIT_MULTIPLY: the four RV32M products (§2.1). op[1:0] = RV32M funct3[1:0], the sim's
     // MulDivOp by value: MUL low word, MULH signed x signed, MULHSU signed x unsigned,
-    // MULHU unsigned x unsigned. op[9:2] zero.
+    // MULHU unsigned x unsigned.
     localparam logic [1:0] MUL_V_MUL    = 2'd0;
     localparam logic [1:0] MUL_V_MULH   = 2'd1;
-    localparam logic [1:0] MUL_V_MULHSU = 2'd2;
     localparam logic [1:0] MUL_V_MULHU  = 2'd3;
 
     // ---- DIVIDE unit-local op encoding (spec §4.5) -------------------------
     // UNIT_DIVIDE: the four RV32M divisions (§2.1). op[1:0] = RV32M funct3[1:0], the low bits
     // of the sim's MulDivOp: op[0] = unsigned operands, op[1] = remainder result.
-    // op[9:2] zero.
     localparam logic [1:0] DIV_V_DIV  = 2'd0;
-    localparam logic [1:0] DIV_V_DIVU = 2'd1;
     localparam logic [1:0] DIV_V_REM  = 2'd2;
     localparam logic [1:0] DIV_V_REMU = 2'd3;
+
+    function automatic logic [OP_W-1:0] muldiv_op(input logic [1:0] variant);
+        muldiv_op = {8'd0, variant};
+    endfunction
 
     // Divide datapath geometry (spec §4.6). DIV_LANES lanes serve the warp in DIV_GROUPS
     // sequential groups; DIV_MAX_ITER is one group's iteration clamp (the sim's
@@ -168,21 +248,24 @@ package dispatch_pkg;
     // UNIT_LDST: LOAD, STORE, SHLD, SHST. Plain slices feed lsu_cluster's op inputs, except
     // op[2], which lsu_dispatch inverts into the sign-extend pin.
     //   op[1:0] size, RV32I funct3[1:0] (11 unreachable); op[2] unsigned load (LBU/LHU);
-    //   op[3] store (STORE or SHST); op[4] scratchpad path (SHLD or SHST); op[9:5] zero.
-    // op[2:0] is the instruction's funct3; SHLD/SHST are word-only (funct3 0x2), so the
-    // sub-word codes are unreachable when op[4] is set (§2.4).
-    localparam logic [1:0] LS_SZ_BYTE = 2'd0;
-    localparam logic [1:0] LS_SZ_HALF = 2'd1;
-    localparam logic [1:0] LS_SZ_WORD = 2'd2;
+    //   op[3] store (STORE or SHST); op[4] scratchpad path (SHLD or SHST).
+    // SHLD/SHST are word-only (§2.4).
+    function automatic logic [OP_W-1:0] ldst_op(input logic       shared,
+                                                input logic       store,
+                                                input logic [2:0] f3);
+        ldst_op = {5'd0, shared, store, f3};
+    endfunction
 
     // ---- SFU unit-local op encoding (spec §2.3/§4.5) -----------------------
     // UNIT_SFU: the two custom-1 instructions, one evaluator (§2.3).
-    //   op[0] variant (SFU_V_*): TLOOKUP returns the table entry at rs1 + imm12 verbatim;
+    //   op[0] variant: TLOOKUP (0) returns the table entry at rs1 + imm12 verbatim;
     //         SFU evaluates the selected descriptor over its table region.
     //   op[4:1] function id, imm12[3:0]; decode rejects nonzero imm12[11:4] (§4.8.3).
-    //           Unused by TLOOKUP. op[9:5] zero.
-    localparam logic SFU_V_TLOOKUP = 1'b0;
-    localparam logic SFU_V_SFU     = 1'b1;
+    //           Unused by TLOOKUP.
+    localparam logic SFU_V_SFU = 1'b1;
+    function automatic logic [OP_W-1:0] sfu_op(input logic [3:0] fid, input logic variant);
+        sfu_op = {5'd0, fid, variant};
+    endfunction
 
     // SFU datapath geometry (spec §2.3.4/§4.6): SFU_LANES lanes serve the warp in
     // SFU_GROUPS groups, one entering the SFU_PIPE_DEPTH-deep pipe per cycle, so occupancy
@@ -201,7 +284,7 @@ package dispatch_pkg;
 
     // ---- SYSTEM unit-local op encoding (spec §4.5) -------------------------
     // UNIT_SYSTEM: BARRIER, GBARRIER, TWAIT, CPWAIT, TMEMBASE, ECALL, EBREAK and the
-    // no-legal-decode INVALID. op[2:0] = sys_op_e; op[9:3] zero. No consumer reads op: all
+    // no-legal-decode INVALID. op[2:0] = sys_op_e. No consumer reads op: all
     // but ECALL are consumed at issue off their ib_entry_t flags, and opcol identifies ECALL
     // by unit alone. The codes exist so a SYSTEM bundle names its instruction in traces.
     // INVALID routes here because the sim's ExecUnit::NONE has no 3-bit counterpart.
@@ -215,20 +298,25 @@ package dispatch_pkg;
         SYS_OP_INVALID  = 3'd6,
         SYS_OP_GBARRIER = 3'd7
     } sys_op_e;
+    function automatic logic [OP_W-1:0] sys_op(input logic [2:0] code);
+        sys_op = {7'd0, code};
+    endfunction
 
     // ---- TENSOR unit-local op encoding (spec §2.2/§4.5) --------------------
     // UNIT_TENSOR: TMMA.LO/.HI, TMEMZ, TMEMLD. op[1:0] = tensor_pkg::tensor_op_e by value;
-    // op[2] = tmma_hi (§2.2, zero for TMEMZ/TMEMLD); op[9:3] zero. The effective row is not
+    // op[2] = tmma_hi (§2.2, zero for TMEMZ/TMEMLD). The effective row is not
     // here: decode ships the raw row in imm[11:0] and the issue stage adds TMEMBASE.
     localparam logic [1:0] TN_OP_TMMA   = 2'd0;  // tensor_op_e TENSOR_OP_TMMA
     localparam logic [1:0] TN_OP_TMEMLD = 2'd1;  // tensor_op_e TENSOR_OP_TMEMLD
     localparam logic [1:0] TN_OP_TMEMZ  = 2'd2;  // tensor_op_e TENSOR_OP_TMEMZ
+    function automatic logic [OP_W-1:0] tn_op(input logic hi, input logic [1:0] form);
+        tn_op = {7'd0, hi, form};
+    endfunction
 
     // ---- COPY unit-local op encoding (spec §2.7/§4.5) ----------------------
     // UNIT_COPY has one member, CPASYNC (§2.7.2), so op is zero. CPSHAPE runs on the ALU and
     // copy_dispatch applies its shape write at dispatch (§2.7.1); CPWAIT is issue-consumed
     // on UNIT_SYSTEM (§2.7.3).
-    localparam logic [OP_W-1:0] COPY_OP_CPASYNC = '0;
 
     // JOIN outcome face: reconv_stack's resolve answer to a JOIN (§2.6).
     typedef enum logic [1:0] {

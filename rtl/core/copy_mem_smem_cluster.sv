@@ -63,7 +63,7 @@ module copy_mem_smem_cluster #(
     // Derived record widths on the exported shared-memory push face, as
     // `lsu_cluster` declares them (the port list needs them).
     parameter int unsigned BEAT_REC_W      = 2 * AGEN_BEAT_LANES * WORD_W,
-    parameter int unsigned META_W          = LANES + 1 + 2 + 1 + DEST_W + WARP_W
+    parameter int unsigned META_W          = lsu_pkg::AGEN_META_W + WARP_W
 ) (
     input  logic                             clk,
     input  logic                             rst_n,
@@ -231,7 +231,6 @@ module copy_mem_smem_cluster #(
     logic                                    cp_cache_rd_req_valid_q;
     logic                                    cp_resp_valid_q;
     logic [lsu_pkg::MEM_ID_W-1:0]            cp_resp_id_q;
-    logic [lsu_pkg::ADDR_W-1:0]              cp_resp_addr_q;
     logic                                    cp_resp_pop;
     logic                                    cp_fill_beat_valid_q;
     logic [lsu_pkg::MEM_ID_W-1:0]            cp_fill_beat_id_q;
@@ -255,11 +254,6 @@ module copy_mem_smem_cluster #(
     assign eng_wr_addr_tie = '0;
     assign eng_wr_mask_tie = '0;
     assign eng_wr_data_tie = '0;
-
-    // The response head's address has no consumer: the engine routes a
-    // response by its id alone. Sunk so the lint gate stays on elsewhere.
-    logic unused_resp_addr_sink;
-    assign unused_resp_addr_sink = |cp_resp_addr_q;
 
     // ---- the observables (see the port group) -------------------------------
     assign obs_copy_rd_req_valid_q = cp_rd_req_valid_q;
@@ -370,7 +364,10 @@ module copy_mem_smem_cluster #(
         .cache_rd_req_valid_q  (cp_cache_rd_req_valid_q),
         .copy_resp_valid_q     (cp_resp_valid_q),
         .copy_resp_id_q        (cp_resp_id_q),
-        .copy_resp_addr_q      (cp_resp_addr_q),
+        // PINCONNECTEMPTY waiver: the engine routes a response by its id alone.
+        /* verilator lint_off PINCONNECTEMPTY */
+        .copy_resp_addr_q      (),
+        /* verilator lint_on PINCONNECTEMPTY */
         .copy_resp_pop         (cp_resp_pop),
         .copy_fill_beat_valid_q(cp_fill_beat_valid_q),
         .copy_fill_beat_id_q   (cp_fill_beat_id_q),

@@ -9,4 +9,5 @@ core/lsu_pkg.sv
 prim/prim_ram_sdp.sv
 common/fifo_reg.sv
 common/fifo_ram.sv
+common/wrap_counter.sv
 core/mem_port_splitter.sv

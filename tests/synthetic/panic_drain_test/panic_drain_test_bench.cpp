@@ -2,6 +2,7 @@
 #include "gpu_sim/elf_loader.h"
 #include "gpu_sim/functional/functional_model.h"
 #include "gpu_sim/stats.h"
+#include "gpu_sim/timing/panic_controller.h"
 #include "gpu_sim/timing/timing_model.h"
 #include "divide_iterations.h"
 #include <cstdint>

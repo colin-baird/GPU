@@ -79,10 +79,9 @@ module synth_probe_sfu_unit (
 
     // ---- wide stimulus: one chain, disjoint slices per face -----------------
     localparam int unsigned D_RS1  = 0;
-    localparam int unsigned D_RS2  = D_RS1 + OPERAND_W;
-    localparam int unsigned D_TLA  = D_RS2 + OPERAND_W;
+    localparam int unsigned D_TLA  = D_RS1 + OPERAND_W;
     localparam int unsigned D_TLD  = D_TLA + LD_ADDR_W;
-    localparam int unsigned DATA_W = D_TLD + WORD_W;               // 2091
+    localparam int unsigned DATA_W = D_TLD + WORD_W;               // 1067
     logic [DATA_W-1:0] data_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -122,7 +121,6 @@ module synth_probe_sfu_unit (
         .dp_valid_q  (dp_v_q),
         .dp_bundle_q (dispatch_pkg::dispatch_bundle_t'(bundle_r_q)),
         .dp_rs1_q    (data_r_q[D_RS1 +: OPERAND_W]),
-        .dp_rs2_q    (data_r_q[D_RS2 +: OPERAND_W]),
         .tl_wen      (tl_wen_q),
         .tl_addr     (data_r_q[D_TLA +: LD_ADDR_W]),
         .tl_data     (data_r_q[D_TLD +: WORD_W]),

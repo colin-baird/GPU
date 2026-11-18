@@ -791,6 +791,8 @@ PAIRS = [
          "dispatch_pkg::LANES", headers=(H_TYPES,)),
     Pair("warp_size_smem", "WARP_SIZE", (F_TYPES, r"\bWARP_SIZE\s*=(?!=)"),
          "smem_pkg::LANES", headers=(H_TYPES,)),
+    Pair("warp_size_lsu", "WARP_SIZE", (F_TYPES, r"\bWARP_SIZE\s*=(?!=)"),
+         "lsu_pkg::LANES", headers=(H_TYPES,)),
     Pair("num_regs_issue", "NUM_REGS", (F_TYPES, r"\bNUM_REGS\s*=(?!=)"),
          "issue_pkg::NUM_REGS", headers=(H_TYPES,)),
     Pair("num_regs_dispatch", "NUM_REGS", (F_TYPES, r"\bNUM_REGS\s*=(?!=)"),
@@ -826,6 +828,13 @@ PAIRS = [
     _cfg("shared_mem_size_words", "tensor_pkg::SMEM_SIZE_WORDS",
          name="cfg.shared_mem_size_words (tensor_pkg)"),
     _cfg("shared_mem_fifo_depth", "smem_pkg::FIFO_DEPTH"),
+    # The scheduler's occupancy caps, restated in issue_pkg beside their producers.
+    _cfg("addr_gen_fifo_depth", "issue_pkg::LDST_FIFO_ENTRIES"),
+    _cfg("shared_mem_fifo_depth", "issue_pkg::SMEM_FIFO_DEPTH",
+         name="cfg.shared_mem_fifo_depth (issue_pkg)"),
+    _cfg("tensor_fifo_depth", "issue_pkg::TENSOR_FIFO_DEPTH",
+         name="cfg.tensor_fifo_depth (issue_pkg)"),
+    _cfg("copy_fifo_depth", "issue_pkg::COPY_FIFO_DEPTH"),
     # Memory system.
     _cfg("cache_line_size_bytes", "lsu_pkg::LINE_BYTES"),
     _cfg("num_mshrs", "lsu_pkg::NUM_MSHRS"),

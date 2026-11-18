@@ -1,0 +1,13 @@
+# probe	top	timeout_s	threads	xdc	sources
+alu_unit	synth_probe_alu_unit	7200	-	-	synth_probe_alu_unit.f
+sm_top	sm_top_synth	28800	1	-	sm_top.f synth/probes/sm_top/sm_top_synth.sv
+soc_top	soc_top	28800	1	soc_top/fmax.xdc	soc_top.f
+mem_port_splitter	mem_port_splitter	3600	-	-	mem_port_splitter.f
+cl_core	cl_core	28800	1	common/clocks_f2.xdc	cl_core.f
+avl_axi3_bridge	avl_axi3_bridge	3600	-	common/clocks_f2.xdc	avl_axi3_bridge.f
+host_data_bridge	host_data_bridge	3600	-	common/clocks_f2.xdc	host_data_bridge.f
+ram_sdp_dc	prim_ram_sdp_dc	1800	-	ram_sdp_dc/clocks.xdc	prim_ram_sdp_dc.f
+soc_csr	soc_csr	1800	-	common/clocks_shell.xdc	soc_csr.f
+load_bridge	load_bridge	1800	-	common/clocks_shell.xdc	load_bridge.f
+load_router	load_router	1800	-	common/clocks_shell.xdc	load_router.f
+hbm_port_mux	hbm_port_mux	1800	-	hbm_port_mux/clocks.xdc	hbm_port_mux.f

@@ -72,15 +72,15 @@ module synth_probe_issue_cluster (
     localparam int unsigned OS_W      = issue_pkg::OUTSTANDING_W;  // 8
 
     localparam int unsigned GATHER_ENTRIES    = 4;
-    localparam int unsigned LDST_FIFO_ENTRIES = 4;
-    localparam int unsigned SMEM_FIFO_DEPTH   = 4;
-    localparam int unsigned TENSOR_FIFO_DEPTH = 128;
-    localparam int unsigned COPY_FIFO_DEPTH   = 16;
+    localparam int unsigned LDST_FIFO_ENTRIES = issue_pkg::LDST_FIFO_ENTRIES;
+    localparam int unsigned SMEM_FIFO_DEPTH   = issue_pkg::SMEM_FIFO_DEPTH;
+    localparam int unsigned TENSOR_FIFO_DEPTH = issue_pkg::TENSOR_FIFO_DEPTH;
+    localparam int unsigned COPY_FIFO_DEPTH   = issue_pkg::COPY_FIFO_DEPTH;
     localparam int unsigned LC_W              = 16;
     // The cluster's own replica count: one stall flop per in-cluster
     // freeze-domain consumer (`issue_cluster`'s default and its elaboration
     // floor). This probe is where that bank is priced.
-    localparam int unsigned STALL_REPL        = 17;
+    localparam int unsigned STALL_REPL        = dispatch_pkg::WB_STALL_ISSUE_FLOOR;
 
     localparam int unsigned TSZ_W = $clog2(TENSOR_FIFO_DEPTH + 1);      // 8
     localparam int unsigned TPU_W = $clog2(TENSOR_FIFO_DEPTH + 1) + 1;  // 9

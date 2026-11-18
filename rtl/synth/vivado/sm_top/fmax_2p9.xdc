@@ -6,5 +6,5 @@
 # meets timing and every "worst" path is 90-96 % route delay: the placer
 # spending its slack, not a critical path. An over-constraint, not the
 # gate period (rtl/CLAUDE.md rule 7).
-# Use: VV_XDC=sm_top/fmax_2p9.xdc SM_JOB=vv-sm-top-<round> ./submit_sm_top.sh
+# Use: VV_XDC=sm_top/fmax_2p9.xdc VV_JOB=vv-sm-top-<round> ./submit.sh sm_top
 create_clock -name clk -period 2.900 [get_ports clk]

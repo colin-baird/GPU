@@ -35,6 +35,7 @@ set_global_assignment -name PHYSICAL_SYNTHESIS_EFFORT EXTRA
 set_global_assignment -name SYSTEMVERILOG_FILE dispatch_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE issue_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE prio_lowest_oh.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rr_ptr.sv
 set_global_assignment -name SYSTEMVERILOG_FILE warp_scheduler.sv
 set_global_assignment -name SYSTEMVERILOG_FILE scoreboard.sv
 set_global_assignment -name SYSTEMVERILOG_FILE synth_probe_warp_scheduler.sv

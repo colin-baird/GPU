@@ -33,9 +33,11 @@ if(EXISTS "${_aws_fpga_dir}/hdk/common/shell_stable/design/interfaces/cl_ports.v
                  COMMAND ${RTL_ROOT}/cl/cl_gpu_soc/verif/lint.sh -DCL_NUM_SMS=${_cl_sms})
         set_tests_properties(rtl_lint_cl_gpu_soc_sms${_cl_sms} PROPERTIES
             ENVIRONMENT "AWS_FPGA_REPO_DIR=${_aws_fpga_dir}")
+        rtl_label(rtl_l0 rtl_lint_cl_gpu_soc_sms${_cl_sms})
     endforeach()
     add_test(NAME rtl_cl_gpu_soc_filelist_fresh
              COMMAND python3 ${RTL_ROOT}/cl/cl_gpu_soc/build/scripts/gen_encrypt_tcl.py --check)
+    rtl_label(rtl_l0 rtl_cl_gpu_soc_filelist_fresh)
 endif()
 
 if(NOT RTL_TBS)

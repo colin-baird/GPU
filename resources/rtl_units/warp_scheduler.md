@@ -185,7 +185,8 @@ counter decrements, occupancy takes, the `dv_busy_q` fall and an empty buffer's 
 - **Shifting bitmap:** constant taps, no head pointer or modular slot arithmetic. The divide's
   refuse test reads the top position and is structurally vacuous, but stays as the §4.7 rule.
 - **Scan without rotation:** two first-set-bit encodes over `elig & rr_mask_q` and `elig`, valid
-  at any NUM_WARPS.
+  at any NUM_WARPS. The pointer is the common `rr_ptr` instance `u_rr`; the unit keeps only
+  `rr_mask_q`, committed from the pointer's next value.
 - **Kept copies:** per-capture copies of the pick and of "anything eligible", pair planes reduced
   beside the one-hot, validity replicated per warp. Timing-driven; undoing any needs a fit.
 - **Copy shape on the dispatch side** (§2.7.1). CPSHAPE writes `{S, R, L, mode}` from operand

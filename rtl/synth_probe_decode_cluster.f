@@ -6,6 +6,7 @@
 # is flops by construction, so the probe carries 0 M10K / 0 MLAB / 0 DSP.
 core/dispatch_pkg.sv
 core/issue_pkg.sv
+core/rv_pkg.sv
 core/decode_unit.sv
 core/instr_buffer.sv
 core/decode_cluster.sv

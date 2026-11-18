@@ -12,17 +12,8 @@ namespace gpu_sim {
 class WritebackArbiter;
 class IssueBoundaryTraceWriter;
 
-// The issued op as the operand collector hands it to the execution units.
-struct DispatchInput {
-    DecodedInstruction decoded;
-    TraceEvent trace;
-    uint32_t warp_id;
-    uint32_t pc;
-    BranchPrediction prediction;
-    // SHLD reserved-writeback deadline (logical cycles; 0 = unreserved),
-    // carried unchanged from IssueOutput to the LdSt unit's addr-gen entry.
-    uint64_t smem_wb_deadline = 0;
-};
+// The operand collector hands the execution units the issued op unchanged.
+using DispatchInput = IssueOutput;
 
 // Operand collection stage (spec §4.4), mirroring rtl/core/opcol.sv: a single slot whose
 // gather completes in the cycle it accepts, so busy_ never commits true and the slot is free

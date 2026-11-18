@@ -45,10 +45,10 @@ module sm_top #(
     // each value goes to the scheduler and its producer; a producer that takes its
     // depth from its package is pinned by an elaboration guard.
     parameter int unsigned GATHER_ENTRIES    = 4,
-    parameter int unsigned LDST_FIFO_ENTRIES = 4,
+    parameter int unsigned LDST_FIFO_ENTRIES = issue_pkg::LDST_FIFO_ENTRIES,
     parameter int unsigned SMEM_FIFO_DEPTH   = smem_pkg::FIFO_DEPTH,
     parameter int unsigned TENSOR_FIFO_DEPTH = tensor_pkg::TENSOR_FIFO_DEPTH,
-    parameter int unsigned COPY_FIFO_DEPTH   = 16,
+    parameter int unsigned COPY_FIFO_DEPTH   = issue_pkg::COPY_FIFO_DEPTH,
     parameter int unsigned LC_W              = 16,
 
     // §5.1's address-generation cadence, shared by the AGU's shared-memory push
@@ -60,7 +60,7 @@ module sm_top #(
     // WB_SKID_REPL-wide skid slices and the tensor cluster's slice. The only other
     // legal value is 1. Every replica carries the same bit on every cycle.
     parameter int unsigned STALL_REPL =
-        13 + 3 * dispatch_pkg::WB_SKID_REPL
+        dispatch_pkg::WB_STALL_W
            + (tensor_pkg::TENSOR_ARRAY_DIM + 5
               + (2 * tensor_pkg::TENSOR_STAGE_PAIR_SLOTS + 1))
 ) (
@@ -382,7 +382,6 @@ module sm_top #(
     // ---- the scoreboard completion edges -----------------------------------
     logic                    tcomp_valid;
     logic [WARP_W-1:0]       tcomp_warp;
-    tensor_pkg::tensor_op_e  tcomp_op;
     logic                    ccomp_valid_q;
     logic [WARP_W-1:0]       ccomp_warp_q;
     logic                    gdec_valid;
@@ -391,17 +390,7 @@ module sm_top #(
     logic                    eret_valid_q;
     logic [WARP_W-1:0]       eret_warp_q;
 
-    // ---- the §4.7 freeze replica bank (invariants 2-3) ---------------------
-    // Absolute index map: 0..4 `issue_cluster`, 5..7 `sm_outer_cluster`, 8..12
-    // this node's scalar consumers, 13..24 the ALU / multiply / SFU skid slices,
-    // 25 upward the tensor cluster's contiguous slice.
-    localparam int unsigned WB_STALL_LSU_SHIM    = 8;
-    localparam int unsigned WB_STALL_TENSOR_SHIM = 9;
-    localparam int unsigned WB_STALL_COPY_SHIM   = 10;
-    localparam int unsigned WB_STALL_COPY        = 11;
-    localparam int unsigned WB_STALL_TMROW_RET   = 12;
-    localparam int unsigned WB_STALL_TENSOR      = 25;
-
+    // ---- the §4.7 freeze replica bank (invariants 2-3; map in dispatch_pkg) --
     // The tensor cluster's slice width (guarded by `tensor_core_cluster`'s
     // TC_STALL_REPL check) and the bank width the whole map needs.
     // `tensor_stage`'s share is one replica per tile store plus one for control.
@@ -409,12 +398,8 @@ module sm_top #(
         2 * tensor_pkg::TENSOR_STAGE_PAIR_SLOTS + 1;
     localparam int unsigned TENSOR_STALL_REPL =
         tensor_pkg::TENSOR_ARRAY_DIM + 5 + TENSOR_STAGE_STALL_REPL;
-    localparam int unsigned STALL_REPL_FULL   = WB_STALL_TENSOR + TENSOR_STALL_REPL;
-
-    // Index selector: the absolute map above, or replica 0 when STALL_REPL == 1.
-    function automatic int unsigned stall_idx(input int unsigned idx);
-        stall_idx = (STALL_REPL == 1) ? 0 : idx;
-    endfunction
+    localparam int unsigned STALL_REPL_FULL   =
+        dispatch_pkg::WB_STALL_W + TENSOR_STALL_REPL;
 
     // The two legal shapes: the full per-consumer bank and the single flop.
     localparam int BAD_STALL_REPL =
@@ -427,14 +412,20 @@ module sm_top #(
 
     logic [STALL_REPL-1:0]   wb_stall_repl_q;
 
-    // The tensor cluster's replicas: its slice of the bank, or a fan-out of
-    // the single flop.
+    // The bank by consumer name and the tensor cluster's slice above it, or a
+    // fan-out of the single flop.
+    // UNUSEDSIGNAL waiver: this level reads only its own fields.
+    /* verilator lint_off UNUSEDSIGNAL */
+    dispatch_pkg::wb_stall_bank_t stall_bank;
+    /* verilator lint_on UNUSEDSIGNAL */
     logic [TENSOR_STALL_REPL-1:0] tensor_stall_q;
     generate
-    if (STALL_REPL == 1) begin : g_tensor_stall_one
+    if (STALL_REPL == 1) begin : g_bank_one
+        assign stall_bank     = {dispatch_pkg::WB_STALL_W{wb_stall_repl_q[0]}};
         assign tensor_stall_q = {TENSOR_STALL_REPL{wb_stall_repl_q[0]}};
-    end else begin : g_tensor_stall_bank
-        assign tensor_stall_q = wb_stall_repl_q[WB_STALL_TENSOR +: TENSOR_STALL_REPL];
+    end else begin : g_bank
+        assign stall_bank     = wb_stall_repl_q[dispatch_pkg::WB_STALL_W-1:0];
+        assign tensor_stall_q = wb_stall_repl_q[dispatch_pkg::WB_STALL_W +: TENSOR_STALL_REPL];
     end
     endgenerate
 
@@ -452,7 +443,7 @@ module sm_top #(
     // both endpoints freeze on the same bank; a free-running rank would hand a
     // frozen EX3 capture its successor's row.
     always_ff @(posedge clk) begin
-        if (!wb_stall_repl_q[stall_idx(WB_STALL_TMROW_RET)]) begin
+        if (!stall_bank.tmrow_ret) begin
             tm_row <= tm_row_port_q;
         end
     end
@@ -464,48 +455,6 @@ module sm_top #(
     logic                    strm_owned_q;
     logic                    strm_acquire;
     logic                    strm_port_busy_q;
-
-    // ---- the unconsumed member outputs (sunk below; declared before use) ----
-    logic                           unused_was_frozen_q;
-    logic                           unused_is_valid_q;
-    dispatch_pkg::dispatch_bundle_t unused_is_bundle_q;
-    logic                           unused_shld_valid_q;
-    logic [LC_W-1:0]                unused_shld_deadline_q;
-    logic [LC_W-1:0]                unused_logical_cycle_q;
-    logic                           unused_deact_valid_q;
-    logic [WARP_W-1:0]              unused_deact_warp_q;
-    logic [NUM_WARPS-1:0]           unused_bs_clear;
-    logic [NUM_WARPS-1:0]           unused_sb_set_oh;
-    logic [NUM_WARPS-1:0][DEST_W-1:0] unused_sb_set_reg_w;
-    logic [NUM_WARPS-1:0]           unused_rdz_clear;
-    logic                           unused_fd_valid_q;
-    logic [WARP_W-1:0]              unused_fd_warp_q;
-    logic [31:0]                    unused_fd_pc_q;
-    logic [31:0]                    unused_fd_instr_q;
-    logic                           unused_fetch_busy_q;
-    logic                           unused_arr_taken;
-    logic [31:0]                    unused_arr_next_pc;
-    logic                           unused_skip_backpressure;
-    logic                           unused_skip_all_full;
-    logic [NUM_WARPS-1:0]           unused_rc_hold;
-    logic [NUM_WARPS-1:0]           unused_rc_clear;
-    logic                           unused_jn_valid;
-    logic                           unused_dv_push;
-    logic [3:0]                     unused_l1_stall_q;
-    logic                           unused_mem_rd_slot_staged;
-    logic                           unused_obs_copy_rd_req_valid_q;
-    logic [lsu_pkg::MEM_ID_W-1:0]   unused_obs_copy_rd_req_id_q;
-    logic                           unused_obs_copy_rd_slot_staged;
-    logic                           unused_obs_l1_rd_req_valid_q;
-    logic                           unused_obs_copy_resp_valid_q;
-    logic [lsu_pkg::MEM_ID_W-1:0]   unused_obs_copy_resp_id_q;
-    logic                           unused_obs_copy_resp_pop;
-    logic                           unused_obs_eng_cl_en;
-    logic                           unused_obs_eng_owned_q;
-    logic                           unused_obs_eng_acquire;
-    logic                           unused_obs_eng_wr_port_busy_q;
-    logic                           unused_sm_fifo_full_q;
-    logic                           unused_tensor_full_q;
 
     // =========================================================================
     // The folds
@@ -566,6 +515,9 @@ module sm_top #(
     // The SM's outer loop (§2.6, §4.1-§4.7, §8)
     // =========================================================================
 
+    // PINCONNECTEMPTY waiver: the open output pins here and on `u_mem` have no consumer in
+    // this design; they are observability for the clusters' own testbenches.
+    /* verilator lint_off PINCONNECTEMPTY */
     sm_outer_cluster #(
         .NUM_WARPS                 (NUM_WARPS),
         .WARP_W                    (WARP_W),
@@ -650,24 +602,24 @@ module sm_top #(
         .cmt_warp_q                (cmt_warp_q),
         .cmt_dest_q                (cmt_dest_q),
         .cmt_mask_q                (cmt_mask_q),
-        .was_frozen_q              (unused_was_frozen_q),
+        .was_frozen_q              (),
         .wb_stall_q                (wb_stall_repl_q),
-        .is_valid_q                (unused_is_valid_q),
-        .is_bundle_q               (unused_is_bundle_q),
+        .is_valid_q                (),
+        .is_bundle_q               (),
         .diag_q                    (diag_q),
         .pf_valid_q                (pf_valid_q),
         .pf_warp_q                 (pf_warp_q),
         .pf_cause_q                (pf_cause_q),
         .tmrow_q                   (tmrow_q),
         .cps_valid_q               (cps_valid_q),
-        .shld_valid_q              (unused_shld_valid_q),
-        .shld_deadline_q           (unused_shld_deadline_q),
-        .logical_cycle_q           (unused_logical_cycle_q),
-        .deact_valid_q             (unused_deact_valid_q),
-        .deact_warp_q              (unused_deact_warp_q),
-        .bs_clear                  (unused_bs_clear),
-        .sb_set_oh                 (unused_sb_set_oh),
-        .sb_set_reg_w              (unused_sb_set_reg_w),
+        .shld_valid_q              (),
+        .shld_deadline_q           (),
+        .logical_cycle_q           (),
+        .deact_valid_q             (),
+        .deact_warp_q              (),
+        .bs_clear                  (),
+        .sb_set_oh                 (),
+        .sb_set_reg_w              (),
         .pending_q                 (pending_q),
         .outstanding_tensor_q      (outstanding_tensor_q),
         .outstanding_copy_q        (outstanding_copy_q),
@@ -676,16 +628,16 @@ module sm_top #(
         .hd1_valid_q               (hd1_valid_q),
         .hd_pop                    (hd_pop),
         .ib_full_q                 (ib_full_q),
-        .rdz_clear                 (unused_rdz_clear),
-        .fd_valid_q                (unused_fd_valid_q),
-        .fd_warp_q                 (unused_fd_warp_q),
-        .fd_pc_q                   (unused_fd_pc_q),
-        .fd_instr_q                (unused_fd_instr_q),
-        .busy_q                    (unused_fetch_busy_q),
-        .arr_taken                  (unused_arr_taken),
-        .arr_next_pc                (unused_arr_next_pc),
-        .skip_backpressure         (unused_skip_backpressure),
-        .skip_all_full             (unused_skip_all_full),
+        .rdz_clear                 (),
+        .fd_valid_q                (),
+        .fd_warp_q                 (),
+        .fd_pc_q                   (),
+        .fd_instr_q                (),
+        .busy_q                    (),
+        .arr_taken                  (),
+        .arr_next_pc                (),
+        .skip_backpressure         (),
+        .skip_all_full             (),
         .active_q                  (active_q),
         .all_inactive              (all_inactive),
         .rdr_valid                 (rdr_valid),
@@ -694,15 +646,16 @@ module sm_top #(
         .rdr_alu_valid             (rdr_alu_valid),
         .rdr_walk_valid            (rdr_walk_valid),
         .mask_q                    (mask_q),
-        .rc_hold                   (unused_rc_hold),
-        .rc_clear                  (unused_rc_clear),
-        .jn_valid                  (unused_jn_valid),
-        .dv_push                   (unused_dv_push),
+        .rc_hold                   (),
+        .rc_clear                  (),
+        .jn_valid                  (),
+        .dv_push                   (),
         .pn_valid                  (pn_valid),
         .pn_warp                   (pn_warp),
         .pn_pc                     (pn_pc),
         .pn_cause                  (pn_cause)
     );
+    /* verilator lint_on PINCONNECTEMPTY */
 
     // =========================================================================
     // The three dispatch shims and smem_front (§4.5's pull model)
@@ -732,7 +685,7 @@ module sm_top #(
         .op_imm_q       (op_imm_q),
         .op_base_q      (op_base_q),
         .op_stdata_q    (op_stdata_q),
-        .wb_stall_q     (wb_stall_repl_q[stall_idx(WB_STALL_LSU_SHIM)])
+        .wb_stall_q     (stall_bank.lsu_shim)
     );
 
     // The shared-memory route's shape adapter: `lsu_cluster`'s beat/meta record
@@ -767,7 +720,7 @@ module sm_top #(
         .tmrow_q      (tmrow_q),
         .disp_valid_q (tn_disp_valid_q),
         .disp_cmd_q   (tn_disp_cmd_q),
-        .wb_stall_q   (wb_stall_repl_q[stall_idx(WB_STALL_TENSOR_SHIM)])
+        .wb_stall_q   (stall_bank.tensor_shim)
     );
 
     copy_dispatch #(
@@ -789,7 +742,7 @@ module sm_top #(
         .acc_l_q     (cp_acc_l_q),
         .acc_r_q     (cp_acc_r_q),
         .acc_mode_q  (cp_acc_mode_q),
-        .wb_stall_q  (wb_stall_repl_q[stall_idx(WB_STALL_COPY_SHIM)])
+        .wb_stall_q  (stall_bank.copy_shim)
     );
 
     // =========================================================================
@@ -798,6 +751,8 @@ module sm_top #(
     // The copy engine freezes on `cp_stall`; the LSU has no freeze port and the
     // scratchpad is §4.7-exempt (invariant 3).
 
+    // PINCONNECTEMPTY waiver: as on `u_outer`.
+    /* verilator lint_off PINCONNECTEMPTY */
     copy_mem_smem_cluster #(
         .COPY_FIFO_DEPTH        (COPY_FIFO_DEPTH),
         .LANES                  (LANES),
@@ -813,7 +768,7 @@ module sm_top #(
         .rst_n                  (rst_n),
         // §4.9.1: the grant edge, not the scheduler's held take.
         .flash_inv              (gbar_release),
-        .cp_stall               (wb_stall_repl_q[stall_idx(WB_STALL_COPY)]),
+        .cp_stall               (stall_bank.copy),
         .cp_acc_valid_q         (cp_acc_valid_q),
         .cp_acc_warp_q          (cp_acc_warp_q),
         .cp_acc_g_q             (cp_acc_g_q),
@@ -864,26 +819,26 @@ module sm_top #(
         .st_mem_transport_idle  (mem_transport_idle),
         .st_fifo_count_q        (st_fifo_count_q),
         .st_fifo_pushes_q       (st_fifo_pushes_q),
-        .st_l1_stall_q          (unused_l1_stall_q),
+        .st_l1_stall_q          (),
         .eret_valid_q           (eret_valid_q),
         .eret_warp_q            (eret_warp_q),
         .gxd_valid_q            (gxd_valid_q),
         .gxd_warp_q             (gxd_warp_q),
-        .mem_rd_slot_staged     (unused_mem_rd_slot_staged),
-        .obs_copy_rd_req_valid_q(unused_obs_copy_rd_req_valid_q),
-        .obs_copy_rd_req_id_q   (unused_obs_copy_rd_req_id_q),
-        .obs_copy_rd_slot_staged(unused_obs_copy_rd_slot_staged),
-        .obs_l1_rd_req_valid_q  (unused_obs_l1_rd_req_valid_q),
-        .obs_copy_resp_valid_q  (unused_obs_copy_resp_valid_q),
-        .obs_copy_resp_id_q     (unused_obs_copy_resp_id_q),
-        .obs_copy_resp_pop      (unused_obs_copy_resp_pop),
-        .obs_eng_cl_en          (unused_obs_eng_cl_en),
-        .obs_eng_owned_q        (unused_obs_eng_owned_q),
-        .obs_eng_acquire        (unused_obs_eng_acquire),
-        .obs_eng_wr_port_busy_q (unused_obs_eng_wr_port_busy_q),
+        .mem_rd_slot_staged     (),
+        .obs_copy_rd_req_valid_q(),
+        .obs_copy_rd_req_id_q   (),
+        .obs_copy_rd_slot_staged(),
+        .obs_l1_rd_req_valid_q  (),
+        .obs_copy_resp_valid_q  (),
+        .obs_copy_resp_id_q     (),
+        .obs_copy_resp_pop      (),
+        .obs_eng_cl_en          (),
+        .obs_eng_owned_q        (),
+        .obs_eng_acquire        (),
+        .obs_eng_wr_port_busy_q (),
         .sm_fifo_push           (sm_fifo_push),
         .sm_fifo_entry          (sm_fifo_entry),
-        .sm_fifo_full_q         (unused_sm_fifo_full_q),
+        .sm_fifo_full_q         (),
         .sm_fifo_size_q         (sm_fifo_size_q),
         .sm_wb_valid_q          (swb_valid_q),
         .sm_wb_warp_q           (swb_warp_q),
@@ -899,12 +854,16 @@ module sm_top #(
         .sm_completions_q       (sm_completions_q),
         .sm_store_path_quiescent_q(smem_store_quiescent_q)
     );
+    /* verilator lint_on PINCONNECTEMPTY */
 
     // =========================================================================
     // The tensor cluster (§4.6.1, §7.1)
     // =========================================================================
     // `stall` is the tensor cluster's slice of the bank.
 
+    // PINCONNECTEMPTY waiver: `comp_op` is open because the scoreboard decrements on the warp
+    // alone (§4.6.1), and `full_q` because §4.3's gate derives it from the occupancy pair.
+    /* verilator lint_off PINCONNECTEMPTY */
     tensor_core_cluster #(
         .CMD_DEPTH            (TENSOR_FIFO_DEPTH),
         .TC_STALL_REPL        (TENSOR_STALL_REPL)
@@ -918,7 +877,7 @@ module sm_top #(
         .zero_start           (zero_start),
         .smem_rd_data_q       (strm_rd_data_q),
         .smem_port_busy_q     (strm_port_busy_q),
-        .full_q               (unused_tensor_full_q),
+        .full_q               (),
         .size_q               (ten_size_q),
         .pushes_q             (ten_pushes_q),
         .drain_parity_valid_q (drain_parity_valid_q),
@@ -932,47 +891,11 @@ module sm_top #(
         .smem_owned_q         (strm_owned_q),
         .comp_valid           (tcomp_valid),
         .comp_warp            (tcomp_warp),
-        .comp_op              (tcomp_op),
+        .comp_op              (),
         .smem_acquire         (strm_acquire),
         .rd_stall             (obs_tmemrd_stall),
         .stall                (tensor_stall_q)
     );
-
-    // =========================================================================
-    // Unconsumed member outputs — the sinks
-    // =========================================================================
-    // Member outputs with no consumer in this design (observability for
-    // testbenches one level down), sunk so the lint gate stays strict elsewhere.
-    /* verilator lint_off UNUSEDSIGNAL */
-    logic unused_outer_sink;
-    logic unused_mem_sink;
-    logic unused_tensor_sink;
-    /* verilator lint_on UNUSEDSIGNAL */
-
-    assign unused_outer_sink =
-        ^{unused_was_frozen_q, unused_is_valid_q, unused_is_bundle_q,
-          unused_shld_valid_q, unused_shld_deadline_q, unused_logical_cycle_q,
-          unused_deact_valid_q, unused_deact_warp_q, unused_bs_clear,
-          unused_sb_set_oh, unused_sb_set_reg_w,
-          unused_rdz_clear, unused_fd_valid_q, unused_fd_warp_q,
-          unused_fd_pc_q, unused_fd_instr_q, unused_fetch_busy_q,
-          unused_arr_taken, unused_arr_next_pc, unused_skip_backpressure,
-          unused_skip_all_full, unused_rc_hold, unused_rc_clear,
-          unused_jn_valid, unused_dv_push};
-
-    assign unused_mem_sink =
-        ^{unused_l1_stall_q, unused_mem_rd_slot_staged,
-          unused_obs_copy_rd_req_valid_q, unused_obs_copy_rd_req_id_q,
-          unused_obs_copy_rd_slot_staged, unused_obs_l1_rd_req_valid_q,
-          unused_obs_copy_resp_valid_q, unused_obs_copy_resp_id_q,
-          unused_obs_copy_resp_pop, unused_obs_eng_cl_en,
-          unused_obs_eng_owned_q, unused_obs_eng_acquire,
-          unused_obs_eng_wr_port_busy_q, unused_sm_fifo_full_q};
-
-    // `comp_op` is the retiring tensor op's class: the scoreboard decrements on
-    // the warp alone (§4.6.1), and the class exists for the trace collateral.
-    // `full_q` restates `size_q == CMD_DEPTH`, which §4.3's gate derives from
-    // the occupancy pair instead.
-    assign unused_tensor_sink = ^{unused_tensor_full_q, tcomp_op};
+    /* verilator lint_on PINCONNECTEMPTY */
 
 endmodule

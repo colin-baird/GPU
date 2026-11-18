@@ -59,8 +59,7 @@ StreamBankAnalysis analyze_stream_banks(InstructionType type, uint32_t a_base,
         out.worst_degree = deg;
     }
 
-    // conflict_cycles stays 0: a fill cannot serialize. An unaligned base
-    // costs an extra FETCH (compute_tile_fetches), never a bank conflict.
+    // An unaligned base costs an extra FETCH (compute_tile_fetches), never a bank conflict.
     return out;
 }
 
@@ -593,20 +592,21 @@ void TensorUnit::commit() {
         }
         completion_counted_.set_next(true);
     }
+    // An unfrozen commit consumes this cycle's completion, so the latch re-arms.
+    if (!frozen_this_cycle_.value()) {
+        completion_counted_.set_next(false);
+    }
+    commit_ungated();
 
     // A frozen cycle holds the whole unit (spec sec 4.6.1); only the decrement above and
     // its latch cross the freeze.
     if (frozen_this_cycle_.value()) {
-        completion_counted_.commit();
         // The capture records only the frozen real cycle; the staged set is dropped.
         if (boundary_trace_ != nullptr) {
             boundary_trace_->record_stall(sim_cycle_ != nullptr ? *sim_cycle_ : 0);
         }
         return;
     }
-
-    // An unfrozen commit consumes this cycle's completion, so the latch re-arms.
-    completion_counted_.set_next(false);
 
     if (next_completion_.value().valid) {
         fifo_.stage_pop();
@@ -651,7 +651,6 @@ void TensorUnit::commit() {
     if (scheduled_analysis_.value().valid) {
         const StreamBankAnalysis& a = scheduled_analysis_.value().analysis;
         if (a.align_violation) stats_.tensor_stream_align_violations++;
-        if (a.interstream_violation) stats_.tensor_stream_interstream_violations++;
         if (a.intrastream_violation) stats_.tensor_stream_intrastream_violations++;
         if (a.any_violation()) {
             stats_.tensor_stream_contract_violations++;
@@ -665,14 +664,12 @@ void TensorUnit::commit() {
                           << s.pc << " a_base=0x" << s.a_base << " b_base=0x"
                           << s.b_base << std::dec << " [";
                 if (a.align_violation) std::cerr << "C1-align ";
-                if (a.interstream_violation) std::cerr << "C2-interstream ";
                 if (a.intrastream_violation) std::cerr << "C3-intrastream ";
                 std::cerr << "] worst_degree=" << a.worst_degree
                           << " (first of run; see Stats "
                              "tensor_stream_*_violations)\n";
             }
         }
-        stats_.tensor_stream_bank_conflict_cycles += a.conflict_cycles;
         const size_t bucket =
             std::min<size_t>(a.worst_degree - 1,
                              stats_.tensor_stream_conflict_histogram.size() - 1);

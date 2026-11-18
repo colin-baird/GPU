@@ -18,7 +18,7 @@
 //   panic_issue_inhibit, fl_flush in; pf_*, pn_* out: §4.8.1 faces of `soc_csr`.
 //   Everything else out: observability.
 //
-// Parameters: STALL_REPL is 1 or at least this node's standalone width (25). The unit
+// Parameters: STALL_REPL is 1 or at least dispatch_pkg::WB_STALL_OUTER_FLOOR. The unit
 //   shapes of `multiply_unit` and `sfu_unit` are not parameters here.
 //
 // Invariants:
@@ -43,16 +43,16 @@ module sm_outer_cluster #(
     // The scheduler's §4.3 gate geometry, forwarded to `issue_cluster`; each cap
     // must equal its producer's depth, which `sm_top` passes to both sides.
     parameter int unsigned GATHER_ENTRIES    = 4,
-    parameter int unsigned LDST_FIFO_ENTRIES = 4,
-    parameter int unsigned SMEM_FIFO_DEPTH   = 4,
-    parameter int unsigned TENSOR_FIFO_DEPTH = 128,
-    parameter int unsigned COPY_FIFO_DEPTH   = 16,
+    parameter int unsigned LDST_FIFO_ENTRIES = issue_pkg::LDST_FIFO_ENTRIES,
+    parameter int unsigned SMEM_FIFO_DEPTH   = issue_pkg::SMEM_FIFO_DEPTH,
+    parameter int unsigned TENSOR_FIFO_DEPTH = issue_pkg::TENSOR_FIFO_DEPTH,
+    parameter int unsigned COPY_FIFO_DEPTH   = issue_pkg::COPY_FIFO_DEPTH,
     parameter int unsigned LC_W              = 16,
 
-    // §4.7's stall-flop replica count, forwarded to `issue_cluster`. The index map
-    // is absolute across the composition (`sm_top`'s bank comment), so the guard
-    // admits 1 or a bank at least this node's standalone default wide.
-    parameter int unsigned STALL_REPL        = 25
+    // §4.7's stall-flop replica count, forwarded to `issue_cluster`. One bank layout
+    // spans the composition (`dispatch_pkg`), so the guard admits 1 or a bank at least
+    // this node's standalone default wide.
+    parameter int unsigned STALL_REPL        = dispatch_pkg::WB_STALL_OUTER_FLOOR
 ) (
     input  logic                                   clk,
     input  logic                                   rst_n,
@@ -184,8 +184,8 @@ module sm_outer_cluster #(
     // observability.
     output logic                                   was_frozen_q,
     // The §4.7 writeback stall (REGISTERED backward), high = this cycle is
-    // frozen: the replica bank, passed through whole. Indices 0..7 and 13..24
-    // are consumed below this node; `sm_top` takes 8..12 and 25 upward.
+    // frozen: the replica bank, passed through whole; `sm_top` consumes the
+    // indices `dispatch_pkg` assigns it.
     output logic [STALL_REPL-1:0]                  wb_stall_q,
 
     // ---- issue-stage observability out ------------------------------------
@@ -302,31 +302,26 @@ module sm_outer_cluster #(
     logic [dispatch_pkg::WARP_W-1:0] wk_rdr_warp;
     logic [31:0]                     wk_rdr_target;
 
-    // ---- the §4.7 freeze replica indices this node consumes ----------------
-    // The map is absolute across the composition (`sm_top`'s bank comment).
-    localparam int unsigned WB_STALL_RECONV = 5;
-    localparam int unsigned WB_STALL_MUL    = 6;
-    localparam int unsigned WB_STALL_SFU    = 7;
-    // The two wide units' WB_SKID_REPL skid-select slices, past the ALU's
-    // (13..16) in the composition's absolute map.
-    localparam int unsigned WB_STALL_MUL_SKID = 17;
-    localparam int unsigned WB_STALL_SFU_SKID = 21;
-
-    // Index selector: the absolute map above, or replica 0 when STALL_REPL == 1.
-    // Every cluster node spells it `stall_idx`; the VARHIDDEN waiver covers the
-    // elaboration where it nests under `sm_top`'s function of the same name.
-    /* verilator lint_off VARHIDDEN */
-    function automatic int unsigned stall_idx(input int unsigned idx);
-    /* verilator lint_on VARHIDDEN */
-        stall_idx = (STALL_REPL == 1) ? 0 : idx;
-    endfunction
-
-    // The bank is one flop or covers every absolute index used at or below this
-    // node (0..24); `sm_top` checks the full composition width.
-    localparam int BAD_STALL_REPL = (STALL_REPL != 1 && STALL_REPL < 25) ? 1 : 0;
+    // The bank is one flop or covers every §4.7 bank field used at or below this
+    // node; `sm_top` checks the full composition width.
+    localparam int BAD_STALL_REPL =
+        (STALL_REPL != 1 && STALL_REPL < dispatch_pkg::WB_STALL_OUTER_FLOOR) ? 1 : 0;
     generate
     if (BAD_STALL_REPL != 0) begin : g_stall_repl_guard
         sm_outer_cluster_stall_bank_must_cover_every_freeze_consumer u_static_assert ();
+    end
+    endgenerate
+
+    // The bank by consumer name; STALL_REPL == 1 fans the one flop out to every name.
+    // UNUSEDSIGNAL waiver: this level reads only its own fields.
+    /* verilator lint_off UNUSEDSIGNAL */
+    dispatch_pkg::wb_stall_bank_t stall_bank;
+    /* verilator lint_on UNUSEDSIGNAL */
+    generate
+    if (STALL_REPL == 1) begin : g_bank_one
+        assign stall_bank = {dispatch_pkg::WB_STALL_W{wb_stall_q[0]}};
+    end else begin : g_bank
+        assign stall_bank = wb_stall_q[dispatch_pkg::WB_STALL_W-1:0];
     end
     endgenerate
 
@@ -587,7 +582,7 @@ module sm_outer_cluster #(
         .ar_imm               (ar_imm),
         .dp_valid_q           (dp_valid_q),
         .dp_bundle_q          (dp_bundle_q),
-        .wb_stall_q           (wb_stall_q[stall_idx(WB_STALL_RECONV)]),
+        .wb_stall_q           (stall_bank.reconv),
         .was_frozen_q         (was_frozen_q),
         .dv_push              (dv_push),
         .dv_push_warp         (dv_push_warp),
@@ -619,20 +614,6 @@ module sm_outer_cluster #(
     // scheduler's binding bitmap reserves it. Both freeze on their own replica,
     // and their `fx_*` faces are the arbiter's second and third fixed clients.
 
-    // The skid-select slices of the bank, or the single flop replicated.
-    logic [dispatch_pkg::WB_SKID_REPL-1:0] mul_stall_skid;
-    logic [dispatch_pkg::WB_SKID_REPL-1:0] sfu_stall_skid;
-    generate
-    if (STALL_REPL == 1) begin : g_skid_one
-        assign mul_stall_skid = {dispatch_pkg::WB_SKID_REPL{wb_stall_q[0]}};
-        assign sfu_stall_skid = {dispatch_pkg::WB_SKID_REPL{wb_stall_q[0]}};
-    end else begin : g_skid_bank
-        assign mul_stall_skid = wb_stall_q[WB_STALL_MUL_SKID +: dispatch_pkg::WB_SKID_REPL];
-        assign sfu_stall_skid = wb_stall_q[WB_STALL_SFU_SKID +: dispatch_pkg::WB_SKID_REPL];
-    end
-    endgenerate
-
-
     multiply_unit u_mul (
         .clk         (clk),
         .rst_n       (rst_n),
@@ -645,8 +626,8 @@ module sm_outer_cluster #(
         .fx_dest     (mul_fx_dest),
         .fx_mask     (mul_fx_mask),
         .fx_data     (mul_fx_data),
-        .wb_stall_q      (wb_stall_q[stall_idx(WB_STALL_MUL)]),
-        .wb_stall_skid_q (mul_stall_skid)
+        .wb_stall_q      (stall_bank.mul),
+        .wb_stall_skid_q (stall_bank.mul_skid)
     );
 
     sfu_unit u_sfu (
@@ -655,7 +636,6 @@ module sm_outer_cluster #(
         .dp_valid_q  (dp_valid_q),
         .dp_bundle_q (dp_bundle_q),
         .dp_rs1_q    (dp_op_a_q),
-        .dp_rs2_q    (dp_op_b_q),
         .tl_wen      (tl_wen),
         .tl_addr     (tl_addr),
         .tl_data     (tl_data),
@@ -664,8 +644,8 @@ module sm_outer_cluster #(
         .fx_dest     (sfu_fx_dest),
         .fx_mask     (sfu_fx_mask),
         .fx_data     (sfu_fx_data),
-        .wb_stall_q      (wb_stall_q[stall_idx(WB_STALL_SFU)]),
-        .wb_stall_skid_q (sfu_stall_skid)
+        .wb_stall_q      (stall_bank.sfu),
+        .wb_stall_skid_q (stall_bank.sfu_skid)
     );
 
 endmodule

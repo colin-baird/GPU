@@ -1,0 +1,1 @@
+job	rev	verdict	commit	dirty	xdc	clock_period_ns	worst_setup_slack_ns	worst_hold_slack_ns	impl_status	lut	ff	lut_mem	bram_tile	uram	dsp	staged

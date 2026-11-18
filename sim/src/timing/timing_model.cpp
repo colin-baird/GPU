@@ -1,7 +1,34 @@
 #include "gpu_sim/timing/timing_model.h"
+
+#include "gpu_sim/functional/functional_model.h"
+#include "gpu_sim/stats.h"
+#include "gpu_sim/timing/alu_unit.h"
+#include "gpu_sim/timing/branch_predictor.h"
+#include "gpu_sim/timing/cache.h"
+#include "gpu_sim/timing/coalescing_unit.h"
+#include "gpu_sim/timing/copy_boundary_trace.h"
+#include "gpu_sim/timing/copy_engine.h"
+#include "gpu_sim/timing/decode_stage.h"
+#include "gpu_sim/timing/divide_unit.h"
+#include "gpu_sim/timing/fetch_stage.h"
+#include "gpu_sim/timing/ideal_ldst_path.h"
+#include "gpu_sim/timing/issue_boundary_trace.h"
+#include "gpu_sim/timing/load_gather_buffer.h"
 #include "gpu_sim/timing/mem_port_link.h"
-#include "gpu_sim/timing/multi_sm_machine.h"
+#include "gpu_sim/timing/memory_boundary_trace.h"
+#include "gpu_sim/timing/multiply_unit.h"
+#include "gpu_sim/timing/operand_collector.h"
+#include "gpu_sim/timing/panic_controller.h"
+#include "gpu_sim/timing/sfu_unit.h"
+#include "gpu_sim/timing/shared_memory_unit.h"
+#include "gpu_sim/timing/tensor_boundary_trace.h"
+#include "gpu_sim/timing/tensor_unit.h"
+#include "gpu_sim/timing/tmem_hazard_tracker.h"
+#include "gpu_sim/timing/warp_scheduler.h"
+#include "gpu_sim/timing/writeback_arbiter.h"
+
 #include <iomanip>
+#include <iterator>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
@@ -14,32 +41,23 @@ constexpr int kWarpPid = 100;
 constexpr int kHardwarePid = 200;
 constexpr int kCounterPid = 300;
 
-constexpr int kOpcollTid = 1;
-constexpr int kAluTid = 2;
-constexpr int kMulTid = 3;
-constexpr int kDivTid = 4;
-constexpr int kSfuTid = 5;
-constexpr int kLdstTid = 6;
-constexpr int kCoalescerTid = 7;
-constexpr int kCacheTid = 8;
-constexpr int kWritebackTid = 9;
-constexpr int kPanicTid = 10;
-constexpr int kSharedMemTid = 11;
-constexpr int kCopyTid = 12;
-constexpr size_t kHardwareTrackCount = 12;
+// The Hardware Blocks tracks in display order, indexing kHardwareTrackNames and
+// hardware_trace_slices_. A track's tid is its index + 1.
+enum class HwTrack : uint8_t {
+    OPCOLL, ALU, MUL, DIV, SFU, LDST, COALESCER, CACHE, WRITEBACK, PANIC, SHARED_MEM, COPY
+};
+constexpr const char* kHardwareTrackNames[] = {
+    "Operand Collector", "ALU", "Multiply", "Divide", "SFU", "LD/ST",
+    "Coalescer", "Cache", "Writeback", "Panic", "Shared Memory", "Copy Engine"};
+constexpr size_t kHardwareTrackCount = std::size(kHardwareTrackNames);
+static_assert(kHardwareTrackCount == static_cast<size_t>(HwTrack::COPY) + 1);
+
+constexpr int hw_tid(size_t index) { return static_cast<int>(index) + 1; }
+constexpr int hw_tid(HwTrack track) { return hw_tid(static_cast<size_t>(track)); }
 
 const char* exec_unit_name(ExecUnit unit) {
-    switch (unit) {
-        case ExecUnit::ALU:      return "alu";
-        case ExecUnit::MULTIPLY: return "multiply";
-        case ExecUnit::DIVIDE:   return "divide";
-        case ExecUnit::SFU:  return "sfu";
-        case ExecUnit::LDST:     return "ldst";
-        case ExecUnit::SYSTEM:   return "system";
-        case ExecUnit::TENSOR:   return "tensor";
-        case ExecUnit::COPY:     return "copy";
-        default:                 return "none";
-    }
+    const ExecUnitNames* names = exec_unit_names(unit);
+    return names != nullptr ? names->trace : "none";
 }
 
 WarpRestReason scheduler_rest_reason(SchedulerIssueOutcome outcome) {
@@ -72,13 +90,6 @@ void fill_from_decoded(WarpTraceSnapshot& warp, uint32_t pc,
     warp.raw_instruction = decoded.raw;
     warp.target_unit = decoded.target_unit;
     warp.dest_reg = decoded.rd;
-}
-
-void fill_from_writeback(WarpTraceSnapshot& warp, const WritebackEntry& wb) {
-    warp.pc = wb.pc;
-    warp.raw_instruction = wb.raw_instruction;
-    warp.target_unit = wb.source_unit;
-    warp.dest_reg = wb.dest_reg;
 }
 
 std::string make_warp_key(const WarpTraceSnapshot& warp) {
@@ -141,6 +152,80 @@ TraceArgs instruction_args(uint64_t cycle, uint32_t warp_id, uint32_t pc,
     args.emplace_back("target_unit", std::string(exec_unit_name(unit)));
     args.emplace_back("dest_reg", static_cast<uint64_t>(dest_reg));
     return args;
+}
+
+// What a build_cycle_snapshot() site reports for one warp.
+struct WarpSite {
+    uint32_t pc = 0;
+    uint32_t raw_instruction = 0;
+    ExecUnit unit = ExecUnit::NONE;
+    uint8_t dest_reg = 0;
+    bool has_memory_address = false;
+    uint32_t memory_address = 0;
+    bool coalesced = false;
+    bool branch_taken = false;
+    uint32_t branch_target = 0;
+};
+
+template <typename Record>
+WarpSite record_site(const Record& record, ExecUnit unit) {
+    WarpSite site;
+    site.pc = record.pc;
+    site.raw_instruction = record.raw_instruction;
+    site.unit = unit;
+    site.dest_reg = record.dest_reg;
+    return site;
+}
+
+WarpSite decoded_site(uint32_t pc, const DecodedInstruction& decoded, ExecUnit unit) {
+    WarpSite site;
+    site.pc = pc;
+    site.raw_instruction = decoded.raw;
+    site.unit = unit;
+    site.dest_reg = decoded.rd;
+    return site;
+}
+
+WarpSite memory_site(WarpSite site, bool is_memory, const TraceEvent& trace) {
+    site.has_memory_address = is_memory;
+    site.memory_address = is_memory ? trace.mem_addresses[0] : 0;
+    return site;
+}
+
+WarpSite dispatch_site(const DispatchInput& input, ExecUnit unit) {
+    WarpSite site = memory_site(decoded_site(input.pc, input.decoded, unit),
+                                input.trace.is_load || input.trace.is_store, input.trace);
+    site.branch_taken = input.trace.branch_taken;
+    site.branch_target = input.trace.branch_target;
+    return site;
+}
+
+WarpSite agen_site(const AddrGenFIFOEntry& entry) {
+    WarpSite site = decoded_site(entry.trace.pc, entry.trace.decoded, ExecUnit::LDST);
+    site.dest_reg = entry.dest_reg;
+    return memory_site(site, entry.is_load || entry.is_store, entry.trace);
+}
+
+// A cache stall's AT_REST reason for the op it holds, and the coalescer track's stall_reason
+// argument (nullptr: none).
+struct CacheStallTrace {
+    WarpRestReason rest_reason;
+    const char* arg;
+};
+
+CacheStallTrace cache_stall_trace(CacheStallReason reason) {
+    switch (reason) {
+        case CacheStallReason::MSHR_FULL:
+            return {WarpRestReason::WAIT_L1_MSHR, "mshr_full"};
+        case CacheStallReason::WRITE_BUFFER_FULL:
+            return {WarpRestReason::WAIT_L1_WRITE_BUFFER, "write_buffer_full"};
+        case CacheStallReason::PORT_BUSY:
+            return {WarpRestReason::WAIT_L1_LINE_PORT, "line_port_busy"};
+        case CacheStallReason::NONE:
+        case CacheStallReason::LINE_PINNED:
+            break;
+    }
+    return {WarpRestReason::NONE, nullptr};
 }
 
 } // namespace
@@ -491,18 +576,10 @@ void TimingModel::initialize_trace_writer() {
     }
 
     structured_trace_->write_process_metadata(kHardwarePid, "Hardware Blocks");
-    structured_trace_->write_thread_metadata(kHardwarePid, kOpcollTid, "Operand Collector", 0);
-    structured_trace_->write_thread_metadata(kHardwarePid, kAluTid, "ALU", 1);
-    structured_trace_->write_thread_metadata(kHardwarePid, kMulTid, "Multiply", 2);
-    structured_trace_->write_thread_metadata(kHardwarePid, kDivTid, "Divide", 3);
-    structured_trace_->write_thread_metadata(kHardwarePid, kSfuTid, "SFU", 4);
-    structured_trace_->write_thread_metadata(kHardwarePid, kLdstTid, "LD/ST", 5);
-    structured_trace_->write_thread_metadata(kHardwarePid, kCoalescerTid, "Coalescer", 6);
-    structured_trace_->write_thread_metadata(kHardwarePid, kCacheTid, "Cache", 7);
-    structured_trace_->write_thread_metadata(kHardwarePid, kWritebackTid, "Writeback", 8);
-    structured_trace_->write_thread_metadata(kHardwarePid, kPanicTid, "Panic", 9);
-    structured_trace_->write_thread_metadata(kHardwarePid, kSharedMemTid, "Shared Memory", 10);
-    structured_trace_->write_thread_metadata(kHardwarePid, kCopyTid, "Copy Engine", 11);
+    for (size_t i = 0; i < kHardwareTrackCount; ++i) {
+        structured_trace_->write_thread_metadata(kHardwarePid, hw_tid(i), kHardwareTrackNames[i],
+                                                 static_cast<int>(i));
+    }
 
     structured_trace_->write_process_metadata(kCounterPid, "Counters");
     structured_trace_->write_thread_metadata(kCounterPid, 1, "Timing Counters", 0);
@@ -702,6 +779,14 @@ constexpr S kNormalCommit[] = {
 // seed set differ from the normal sweep's. The cache and the port need no seed: their
 // PulseReg slots clear at commit.
 constexpr S kPanicSeed[] = {
+    S::Alu,         // the units drop what a frozen trigger tick staged
+    S::Mul,
+    S::Tensor,
+    S::CopyEngine,
+    S::Div,
+    S::Sfu,
+    S::Ldst,
+    S::SharedMem,
     S::GatherFile,
     S::GlobalLdst,
     S::Warps,       // the controller deactivates every warp; seed carries the rest forward
@@ -1096,7 +1181,12 @@ void TimingModel::step_self_gbar_join() {
 }
 
 TimingModel::RunStatus TimingModel::run(uint64_t max_cycles) {
-    if (config_.num_sms <= 1 && soc_seam_applies(config_)) return run_in_soc(max_cycles);
+    if (config_.num_sms <= 1 && soc_seam_applies(config_)) {
+        const SocRun soc = run_in_soc(*this, func_model_, mem_if_, stats_, config_, max_cycles);
+        cycle_ = soc.cycles;
+        stats_.total_cycles = cycle_;
+        return finish_run(soc.exhausted, max_cycles);
+    }
     while (tick()) {
         if (max_cycles > 0 && cycle_ >= max_cycles) return finish_run(true, max_cycles);
     }
@@ -1109,25 +1199,6 @@ TimingModel::RunStatus TimingModel::finish_run(bool exhausted, uint64_t max_cycl
     }
     finalize_trace();
     return exhausted ? RunStatus::CyclesExhausted : RunStatus::Finished;
-}
-
-TimingModel::RunStatus TimingModel::run_in_soc(uint64_t max_cycles) {
-    // A lone SM in the soc composition (the CL core) runs as a one-SM lockstep machine: its port
-    // is already the link (make_soc_memory_port()), and the machine adds the control-plane
-    // pipes for the launch, the grid-barrier join and DONE (spec §6.8). The reported count is
-    // the machine's: the launch's wall clock as the control plane sees it.
-    MultiSmSlot slot;
-    slot.timing = this;
-    slot.model = &func_model_;
-    slot.memory = mem_if_;
-    slot.stats = &stats_;
-    std::vector<MultiSmSlot> slots{slot};
-    MultiSmMachine machine(std::move(slots), config_.soc_link_stages,
-                           config_.effective_sim_threads());
-    const MultiSmMachine::Status status = machine.run(max_cycles);
-    cycle_ = machine.cycle_count();
-    stats_.total_cycles = cycle_;
-    return finish_run(status == MultiSmMachine::Status::CyclesExhausted, max_cycles);
 }
 
 CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
@@ -1171,9 +1242,7 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
         if (warp.rest_reason == WarpRestReason::NONE) {
             warp.rest_reason = WarpRestReason::WAIT_FRONTEND;
         }
-        // A warp parked at the barrier gets its own timeline state so the
-        // at_barrier span (whose width is the arrival skew) is visible distinctly
-        // from ordinary round-robin / frontend rest.
+        // A warp parked at a barrier gets its own state, so its arrival skew shows as a span.
         if (warp.rest_reason == WarpRestReason::WAIT_BARRIER) {
             warp.state = WarpTraceState::AT_BARRIER;
         }
@@ -1188,11 +1257,9 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
         }
     }
 
+    // Leaves the divergence fields to set_divergence().
     auto set_warp = [&](uint32_t warp_id, WarpTraceState state, WarpRestReason reason,
-                        uint32_t pc, uint32_t raw_instruction, ExecUnit unit,
-                        uint8_t dest_reg, bool has_mem = false, uint32_t mem_addr = 0,
-                        bool coalesced = false, bool branch_taken = false,
-                        uint32_t branch_target = 0) {
+                        const WarpSite& site) {
         if (warp_id >= config_.num_warps) {
             return;
         }
@@ -1201,15 +1268,15 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
         warp.active = warps_[warp_id].active_.current();
         warp.state = state;
         warp.rest_reason = reason;
-        warp.pc = pc;
-        warp.raw_instruction = raw_instruction;
-        warp.target_unit = unit;
-        warp.dest_reg = dest_reg;
-        warp.has_memory_address = has_mem;
-        warp.first_memory_address = mem_addr;
-        warp.coalesced_memory = coalesced;
-        warp.branch_taken = branch_taken;
-        warp.branch_target = branch_target;
+        warp.pc = site.pc;
+        warp.raw_instruction = site.raw_instruction;
+        warp.target_unit = site.unit;
+        warp.dest_reg = site.dest_reg;
+        warp.has_memory_address = site.has_memory_address;
+        warp.first_memory_address = site.memory_address;
+        warp.coalesced_memory = site.coalesced;
+        warp.branch_taken = site.branch_taken;
+        warp.branch_target = site.branch_target;
     };
 
     // Divergence decoration (spec sec 2.6) for the instruction set_warp() just described,
@@ -1225,29 +1292,31 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
         warp.div_outcome = outcome;
     };
 
+    // A memory op held by a cache stall reports the stall's reason as AT_REST.
+    auto set_memory_warp = [&](uint32_t warp_id, WarpTraceState state, CacheStallReason stall,
+                               const WarpSite& site) {
+        const WarpRestReason reason = cache_stall_trace(stall).rest_reason;
+        set_warp(warp_id, reason == WarpRestReason::NONE ? state : WarpTraceState::AT_REST,
+                 reason, site);
+    };
+
     if (fetch_->current_output()) {
         const auto& fetch = *fetch_->current_output();
-        set_warp(fetch.warp_id, WarpTraceState::FETCH, WarpRestReason::NONE,
-                 fetch.pc, fetch.raw_instruction, ExecUnit::NONE, 0);
+        WarpSite site;
+        site.pc = fetch.pc;
+        site.raw_instruction = fetch.raw_instruction;
+        set_warp(fetch.warp_id, WarpTraceState::FETCH, WarpRestReason::NONE, site);
     }
 
-    if (const auto* pending = decode_->pending_entry()) {
-        set_warp(pending->warp_id, WarpTraceState::DECODE_PENDING, WarpRestReason::NONE,
-                 pending->pc, pending->decoded.raw, pending->decoded.target_unit,
-                 pending->decoded.rd);
-    }
-    if (const auto* rank = decode_->current_rank_entry()) {
-        set_warp(rank->warp_id, WarpTraceState::DECODE_PENDING, WarpRestReason::NONE,
-                 rank->pc, rank->decoded.raw, rank->decoded.target_unit,
-                 rank->decoded.rd);
+    for (const auto* entry : {decode_->pending_entry(), decode_->current_rank_entry()}) {
+        if (entry == nullptr) continue;
+        set_warp(entry->warp_id, WarpTraceState::DECODE_PENDING, WarpRestReason::NONE,
+                 decoded_site(entry->pc, entry->decoded, entry->decoded.target_unit));
     }
 
     if (const auto* issue = opcoll_->current_instruction()) {
         set_warp(issue->warp_id, WarpTraceState::OPERAND_COLLECT, WarpRestReason::NONE,
-                 issue->pc, issue->decoded.raw, issue->decoded.target_unit, issue->decoded.rd,
-                 issue->trace.is_load || issue->trace.is_store,
-                 issue->trace.is_load || issue->trace.is_store ? issue->trace.mem_addresses[0] : 0,
-                 false, issue->trace.branch_taken, issue->trace.branch_target);
+                 dispatch_site(*issue, issue->decoded.target_unit));
         set_divergence(issue->warp_id, issue->trace.active_mask, issue->trace.div_outcome);
     }
 
@@ -1258,112 +1327,75 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
                                 alu_->current_ex1_input()}) {
         if (pending == nullptr) continue;
         set_warp(pending->warp_id, WarpTraceState::EXECUTE_ALU, WarpRestReason::NONE,
-                 pending->pc, pending->decoded.raw, ExecUnit::ALU, pending->decoded.rd,
-                 pending->trace.is_load || pending->trace.is_store,
-                 pending->trace.is_load || pending->trace.is_store ? pending->trace.mem_addresses[0] : 0,
-                 false, pending->trace.branch_taken, pending->trace.branch_target);
+                 dispatch_site(*pending, ExecUnit::ALU));
         set_divergence(pending->warp_id, pending->trace.active_mask, pending->trace.div_outcome);
     }
 
     for (const auto& mul_entry : mul_->pipeline_snapshot()) {
         set_warp(mul_entry.warp_id, WarpTraceState::EXECUTE_MUL, WarpRestReason::NONE,
-                 mul_entry.pc, mul_entry.raw_instruction, ExecUnit::MULTIPLY,
-                 mul_entry.dest_reg);
+                 record_site(mul_entry, ExecUnit::MULTIPLY));
     }
 
     if (const auto* pending = div_->pending_entry()) {
         set_warp(pending->warp_id, WarpTraceState::EXECUTE_DIV, WarpRestReason::NONE,
-                 pending->pc, pending->raw_instruction, ExecUnit::DIVIDE, pending->dest_reg);
+                 record_site(*pending, ExecUnit::DIVIDE));
     }
 
     if (const auto* pending = sfu_->pending_entry()) {
         set_warp(pending->warp_id, WarpTraceState::EXECUTE_SFU, WarpRestReason::NONE,
-                 pending->pc, pending->raw_instruction, ExecUnit::SFU, pending->dest_reg);
+                 record_site(*pending, ExecUnit::SFU));
     }
 
     if (const auto* pending = ldst_->pending_entry()) {
         set_warp(pending->warp_id, WarpTraceState::ADDR_GEN, WarpRestReason::NONE,
-                 pending->trace.pc, pending->trace.decoded.raw, ExecUnit::LDST,
-                 pending->dest_reg, pending->is_load || pending->is_store,
-                 pending->is_load || pending->is_store ? pending->trace.mem_addresses[0] : 0);
+                 agen_site(*pending));
         set_divergence(pending->warp_id, pending->trace.active_mask);
     }
 
-    // The FIFO head reports the cache's command-stall reason as AT_REST: the coalescer does not
-    // admit it into a slot while the command stalls.
+    // Only the FIFO head sees the command stall: the coalescer does not admit it into a slot
+    // while the command stalls.
     bool first_fifo_entry = true;
     for (const auto& entry : ldst_->current_fifo_entries()) {
-        WarpTraceState state = WarpTraceState::LDST_FIFO;
-        WarpRestReason reason = WarpRestReason::NONE;
-        if (first_fifo_entry) {
-            CacheStallReason r = cache_->next_cmd_stall_reason();
-            if (r == CacheStallReason::MSHR_FULL) {
-                state = WarpTraceState::AT_REST;
-                reason = WarpRestReason::WAIT_L1_MSHR;
-            } else if (r == CacheStallReason::WRITE_BUFFER_FULL) {
-                state = WarpTraceState::AT_REST;
-                reason = WarpRestReason::WAIT_L1_WRITE_BUFFER;
-            } else if (r == CacheStallReason::PORT_BUSY) {
-                state = WarpTraceState::AT_REST;
-                reason = WarpRestReason::WAIT_L1_LINE_PORT;
-            }
-        }
-        first_fifo_entry = false;
-        set_warp(entry.warp_id, state, reason,
-                 entry.trace.pc, entry.trace.decoded.raw, ExecUnit::LDST, entry.dest_reg,
-                 entry.is_load || entry.is_store,
-                 entry.is_load || entry.is_store ? entry.trace.mem_addresses[0] : 0);
+        set_memory_warp(entry.warp_id, WarpTraceState::LDST_FIFO,
+                        first_fifo_entry ? cache_->next_cmd_stall_reason()
+                                         : CacheStallReason::NONE,
+                        agen_site(entry));
         set_divergence(entry.warp_id, entry.trace.active_mask);
+        first_fifo_entry = false;
     }
 
     if (const auto* entry = coalescing_->current_entry()) {
-        WarpTraceState state = WarpTraceState::COALESCING;
-        WarpRestReason reason = WarpRestReason::NONE;
-        // The in-evaluate stall reason (process_load / process_store) first, else the
-        // command-stall reason (MSHR, write-buffer or line-port exhaustion).
-        CacheStallReason r = cache_->next_stall_reason();
-        if (r == CacheStallReason::NONE) {
-            r = cache_->next_cmd_stall_reason();
-        }
-        if (r == CacheStallReason::MSHR_FULL) {
-            state = WarpTraceState::AT_REST;
-            reason = WarpRestReason::WAIT_L1_MSHR;
-        } else if (r == CacheStallReason::WRITE_BUFFER_FULL) {
-            state = WarpTraceState::AT_REST;
-            reason = WarpRestReason::WAIT_L1_WRITE_BUFFER;
-        } else if (r == CacheStallReason::PORT_BUSY) {
-            state = WarpTraceState::AT_REST;
-            reason = WarpRestReason::WAIT_L1_LINE_PORT;
-        }
+        WarpSite site = agen_site(*entry);
         // coalesced_memory: every active lane (§2.6) is in one line. unique_line_count() is the
         // coalescer's histogram helper, so the two agree.
-        bool fully_coalesced =
-            unique_line_count(entry->trace.mem_addresses,
-                              config_.cache_line_size_bytes,
-                              entry->trace.active_mask) == 1;
-        set_warp(entry->warp_id, state, reason, entry->trace.pc, entry->trace.decoded.raw,
-                 ExecUnit::LDST, entry->dest_reg, entry->is_load || entry->is_store,
-                 entry->is_load || entry->is_store ? entry->trace.mem_addresses[0] : 0,
-                 fully_coalesced);
+        site.coalesced = unique_line_count(entry->trace.mem_addresses,
+                                           config_.cache_line_size_bytes,
+                                           entry->trace.active_mask) == 1;
+        set_memory_warp(entry->warp_id, WarpTraceState::COALESCING,
+                        coalescer_stall_reason(), site);
         set_divergence(entry->warp_id, entry->trace.active_mask);
     }
 
-    const auto mshr_dest_reg = [this](const MSHREntry& e) -> uint8_t {
-        if (e.is_store) return 0;
-        return gather_file_->buffer(e.warp_id, e.gather_entry).dest_reg;
+    // The destination register lives in the (warp, entry) gather buffer, not in the MSHR: the
+    // entry carries only the buffer's identity (§5.2.1). A store MSHR names no register.
+    const auto mshr_site = [this](const MSHREntry& e) {
+        WarpSite site;
+        site.pc = e.pc;
+        site.raw_instruction = e.raw_instruction;
+        site.unit = ExecUnit::LDST;
+        site.dest_reg = e.is_store ? 0 : gather_file_->buffer(e.warp_id, e.gather_entry).dest_reg;
+        site.has_memory_address = true;
+        site.memory_address = e.cache_line_addr * config_.cache_line_size_bytes;
+        site.coalesced = true;
+        return site;
     };
     for (uint32_t i = 0; i < cache_->mshrs().num_entries(); ++i) {
         const auto& entry = cache_->mshrs().current_at(i);
         if (!entry.valid) {
             continue;
         }
-        // The destination register lives in the (warp, entry) gather buffer,
-        // not in the MSHR: the entry carries only the buffer's identity
-        // (§5.2.1). A store MSHR names no register and reads back x0.
         set_warp(entry.warp_id, WarpTraceState::MEMORY_WAIT, WarpRestReason::WAIT_MEMORY_RESPONSE,
-                 entry.pc, entry.raw_instruction, ExecUnit::LDST,
-                 mshr_dest_reg(entry), true,
-                 entry.cache_line_addr * config_.cache_line_size_bytes, true);
+                 mshr_site(entry));
     }
 
     if (cache_->current_pending_fill().valid) {
@@ -1372,30 +1404,15 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
                                                : WarpRestReason::WAIT_MEMORY_RESPONSE;
         WarpTraceState state = entry.is_store ? WarpTraceState::AT_REST
                                               : WarpTraceState::MEMORY_WAIT;
-        set_warp(entry.warp_id, state, reason, entry.pc, entry.raw_instruction,
-                 ExecUnit::LDST, mshr_dest_reg(entry), true,
-                 entry.cache_line_addr * config_.cache_line_size_bytes, true);
+        set_warp(entry.warp_id, state, reason, mshr_site(entry));
     }
 
-    if (const auto* wb = alu_->result_entry()) {
-        set_warp(wb->warp_id, WarpTraceState::WRITEBACK_WAIT, WarpRestReason::WAIT_WRITEBACK,
-                 wb->pc, wb->raw_instruction, wb->source_unit, wb->dest_reg);
-        set_divergence(wb->warp_id, wb->active_mask);
-    }
-    if (const auto* wb = mul_->result_entry()) {
-        set_warp(wb->warp_id, WarpTraceState::WRITEBACK_WAIT, WarpRestReason::WAIT_WRITEBACK,
-                 wb->pc, wb->raw_instruction, wb->source_unit, wb->dest_reg);
-        set_divergence(wb->warp_id, wb->active_mask);
-    }
     // TENSOR is off-arbiter (spec sec 4.6.1, 4.7): it never reports WRITEBACK_WAIT.
-    if (const auto* wb = div_->result_entry()) {
+    for (const WritebackEntry* wb : {alu_->result_entry(), mul_->result_entry(),
+                                     div_->result_entry(), sfu_->result_entry()}) {
+        if (wb == nullptr) continue;
         set_warp(wb->warp_id, WarpTraceState::WRITEBACK_WAIT, WarpRestReason::WAIT_WRITEBACK,
-                 wb->pc, wb->raw_instruction, wb->source_unit, wb->dest_reg);
-        set_divergence(wb->warp_id, wb->active_mask);
-    }
-    if (const auto* wb = sfu_->result_entry()) {
-        set_warp(wb->warp_id, WarpTraceState::WRITEBACK_WAIT, WarpRestReason::WAIT_WRITEBACK,
-                 wb->pc, wb->raw_instruction, wb->source_unit, wb->dest_reg);
+                 record_site(*wb, wb->source_unit));
         set_divergence(wb->warp_id, wb->active_mask);
     }
     for (uint32_t row = 0; row < gather_file_->num_buffers(); ++row) {
@@ -1406,7 +1423,7 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
         if (buf.busy &&
             buf.filled_count == static_cast<uint32_t>(__builtin_popcount(buf.expected_mask))) {
             set_warp(buf_warp, WarpTraceState::WRITEBACK_WAIT, WarpRestReason::WAIT_WRITEBACK,
-                     buf.pc, buf.raw_instruction, ExecUnit::LDST, buf.dest_reg);
+                     record_site(buf, ExecUnit::LDST));
             set_divergence(buf_warp, buf.expected_mask);
         }
     }
@@ -1435,6 +1452,17 @@ void TimingModel::record_cycle_trace(bool panic_triggered) {
     emit_cycle_events(*last_cycle_snapshot_, panic_triggered);
 }
 
+// The coalescer's stall: the in-evaluate reason (process_load / process_store) first, else
+// the command-stall reason (MSHR, write-buffer or line-port exhaustion).
+CacheStallReason TimingModel::coalescer_stall_reason() const {
+    const CacheStallReason reason = cache_->next_stall_reason();
+    return reason != CacheStallReason::NONE ? reason : cache_->next_cmd_stall_reason();
+}
+
+const std::optional<WritebackEntry>& TimingModel::current_committed_writeback() const {
+    return wb_arbiter_->current_committed_entry();
+}
+
 const std::optional<CycleTraceSnapshot>& TimingModel::current_cycle_snapshot() const {
     if (cycle_snapshot_pending_) {
         last_cycle_snapshot_ = build_cycle_snapshot();
@@ -1444,33 +1472,37 @@ const std::optional<CycleTraceSnapshot>& TimingModel::current_cycle_snapshot() c
 }
 
 void TimingModel::emit_cycle_events(const CycleTraceSnapshot& snapshot, bool panic_triggered) {
+    const uint64_t cycle = snapshot.cycle;
     for (uint32_t w = 0; w < snapshot.num_warps; ++w) {
         const auto& warp = snapshot.warps[w];
         update_track_slice(warp_trace_slices_[w], kWarpPid, static_cast<int>(w + 1),
                            make_warp_key(warp), warp_slice_name(warp),
-                           make_warp_args(warp, snapshot.cycle), snapshot.cycle);
+                           make_warp_args(warp, cycle), cycle);
     }
+
+    // A hardware track's slice for this cycle; clear_track() closes the open one.
+    auto set_track = [&](HwTrack track, const std::string& key, const std::string& name,
+                         const TraceArgs& args) {
+        update_track_slice(hardware_trace_slices_[static_cast<size_t>(track)], kHardwarePid,
+                           hw_tid(track), key, name, args, cycle);
+    };
+    auto clear_track = [&](HwTrack track) { set_track(track, "", "", {}); };
 
     if (snapshot.opcoll_busy) {
-        TraceArgs args{{"cycle", static_cast<uint64_t>(snapshot.cycle)},
-                       {"warp", static_cast<uint64_t>(snapshot.opcoll_warp)}};
-        update_track_slice(hardware_trace_slices_[0], kHardwarePid, kOpcollTid,
-                           "warp:" + std::to_string(snapshot.opcoll_warp),
-                           "busy", args, snapshot.cycle);
+        set_track(HwTrack::OPCOLL, "warp:" + std::to_string(snapshot.opcoll_warp), "busy",
+                  {{"cycle", cycle}, {"warp", static_cast<uint64_t>(snapshot.opcoll_warp)}});
     } else {
-        update_track_slice(hardware_trace_slices_[0], kHardwarePid, kOpcollTid, "", "", {},
-                           snapshot.cycle);
+        clear_track(HwTrack::OPCOLL);
     }
 
-    auto emit_busy_track = [&](size_t idx, int tid, const char* name, bool busy,
+    auto emit_busy_track = [&](HwTrack track, const char* name, bool busy,
                                const WritebackEntry* wb, std::optional<uint32_t> active_warp,
                                uint32_t cycles_remaining = 0) {
         if (!busy && wb == nullptr) {
-            update_track_slice(hardware_trace_slices_[idx], kHardwarePid, tid, "", "", {},
-                               snapshot.cycle);
+            clear_track(track);
             return;
         }
-        TraceArgs args{{"cycle", static_cast<uint64_t>(snapshot.cycle)}};
+        TraceArgs args{{"cycle", cycle}};
         std::string key = std::string(name) + ":";
         if (active_warp) {
             args.emplace_back("warp", static_cast<uint64_t>(*active_warp));
@@ -1484,199 +1516,159 @@ void TimingModel::emit_cycle_events(const CycleTraceSnapshot& snapshot, bool pan
             args.emplace_back("writeback_warp", static_cast<uint64_t>(wb->warp_id));
             key += ":wb:" + std::to_string(wb->warp_id);
         }
-        update_track_slice(hardware_trace_slices_[idx], kHardwarePid, tid, key, "busy", args,
-                           snapshot.cycle);
+        set_track(track, key, "busy", args);
     };
 
-    emit_busy_track(1, kAluTid, "alu", snapshot.alu_busy, alu_->result_entry(),
+    emit_busy_track(HwTrack::ALU, "alu", snapshot.alu_busy, alu_->result_entry(),
                     alu_->active_warp(), alu_->busy() ? 1u : 0u);
 
-    if (snapshot.mul_busy || mul_->result_entry() != nullptr) {
-        TraceArgs args{{"cycle", static_cast<uint64_t>(snapshot.cycle)},
+    if (const WritebackEntry* wb = mul_->result_entry(); snapshot.mul_busy || wb != nullptr) {
+        TraceArgs args{{"cycle", cycle},
                        {"occupancy", static_cast<uint64_t>(snapshot.mul_pipeline_occupancy)}};
-        if (const auto* wb = mul_->result_entry()) {
+        if (wb != nullptr) {
             args.emplace_back("writeback_warp", static_cast<uint64_t>(wb->warp_id));
         }
-        update_track_slice(hardware_trace_slices_[2], kHardwarePid, kMulTid,
-                           "mul:" + std::to_string(snapshot.mul_pipeline_occupancy) +
-                               ":wb:" + std::to_string(mul_->result_entry()
-                                                        ? mul_->result_entry()->warp_id : 0),
-                           "busy", args, snapshot.cycle);
+        set_track(HwTrack::MUL,
+                  "mul:" + std::to_string(snapshot.mul_pipeline_occupancy) + ":wb:" +
+                      std::to_string(wb != nullptr ? wb->warp_id : 0),
+                  "busy", args);
     } else {
-        update_track_slice(hardware_trace_slices_[2], kHardwarePid, kMulTid, "", "", {},
-                           snapshot.cycle);
+        clear_track(HwTrack::MUL);
     }
 
-    emit_busy_track(3, kDivTid, "div", snapshot.div_busy, div_->result_entry(),
+    emit_busy_track(HwTrack::DIV, "div", snapshot.div_busy, div_->result_entry(),
                     div_->active_warp(), div_->current_cycles_remaining());
-    emit_busy_track(4, kSfuTid, "sfu", snapshot.sfu_busy,
-                    sfu_->result_entry(), sfu_->active_warp(),
-                    sfu_->current_cycles_remaining());
-    emit_busy_track(5, kLdstTid, "ldst", snapshot.ldst_busy, nullptr, ldst_->active_warp(),
+    emit_busy_track(HwTrack::SFU, "sfu", snapshot.sfu_busy, sfu_->result_entry(),
+                    sfu_->active_warp(), sfu_->current_cycles_remaining());
+    emit_busy_track(HwTrack::LDST, "ldst", snapshot.ldst_busy, nullptr, ldst_->active_warp(),
                     ldst_->current_cycles_remaining());
 
     if (const auto* entry = coalescing_->current_entry()) {
         uint32_t residual = coalescing_->residual_mask();
         uint32_t lanes_remaining =
             static_cast<uint32_t>(__builtin_popcount(residual));
-        TraceArgs args{{"cycle", static_cast<uint64_t>(snapshot.cycle)},
+        TraceArgs args{{"cycle", cycle},
                        {"warp", static_cast<uint64_t>(entry->warp_id)},
                        {"residual_mask", static_cast<uint64_t>(residual)},
                        {"lanes_remaining", static_cast<uint64_t>(lanes_remaining)}};
-        // In-evaluate reason first, then the command-stall reason, as in build_cycle_snapshot().
-        CacheStallReason stall_r = cache_->next_stall_reason();
-        if (stall_r == CacheStallReason::NONE) {
-            stall_r = cache_->next_cmd_stall_reason();
+        const CacheStallReason stall_r = coalescer_stall_reason();
+        if (const char* stall_arg = cache_stall_trace(stall_r).arg) {
+            args.emplace_back("stall_reason", std::string(stall_arg));
         }
-        if (stall_r == CacheStallReason::MSHR_FULL) {
-            args.emplace_back("stall_reason", std::string("mshr_full"));
-        } else if (stall_r == CacheStallReason::WRITE_BUFFER_FULL) {
-            args.emplace_back("stall_reason", std::string("write_buffer_full"));
-        } else if (stall_r == CacheStallReason::PORT_BUSY) {
-            args.emplace_back("stall_reason", std::string("line_port_busy"));
-        }
-        update_track_slice(hardware_trace_slices_[6], kHardwarePid, kCoalescerTid,
-                           "coalescer:" + std::to_string(entry->warp_id) + ":" +
-                               std::to_string(lanes_remaining) + ":" +
-                               std::to_string(static_cast<int>(stall_r)),
-                           "lanes_remaining=" + std::to_string(lanes_remaining),
-                           args, snapshot.cycle);
+        set_track(HwTrack::COALESCER,
+                  "coalescer:" + std::to_string(entry->warp_id) + ":" +
+                      std::to_string(lanes_remaining) + ":" +
+                      std::to_string(static_cast<int>(stall_r)),
+                  "lanes_remaining=" + std::to_string(lanes_remaining), args);
     } else {
-        update_track_slice(hardware_trace_slices_[6], kHardwarePid, kCoalescerTid, "", "", {},
-                           snapshot.cycle);
+        clear_track(HwTrack::COALESCER);
     }
 
-    if (snapshot.active_mshrs > 0 || snapshot.write_buffer_depth > 0 || cache_->current_pending_fill().valid) {
-        TraceArgs args{{"cycle", static_cast<uint64_t>(snapshot.cycle)},
+    const auto& pending_fill = cache_->current_pending_fill();
+    if (snapshot.active_mshrs > 0 || snapshot.write_buffer_depth > 0 || pending_fill.valid) {
+        TraceArgs args{{"cycle", cycle},
                        {"active_mshrs", static_cast<uint64_t>(snapshot.active_mshrs)},
                        {"secondary_mshrs", static_cast<uint64_t>(snapshot.secondary_mshrs)},
                        {"pinned_lines", static_cast<uint64_t>(snapshot.pinned_lines)},
                        {"write_buffer_depth", static_cast<uint64_t>(snapshot.write_buffer_depth)}};
-        if (cache_->current_pending_fill().valid) {
+        if (pending_fill.valid) {
             args.emplace_back("pending_fill_mshr",
-                              static_cast<uint64_t>(cache_->current_pending_fill().response.mshr_id));
+                              static_cast<uint64_t>(pending_fill.response.mshr_id));
         }
-        update_track_slice(hardware_trace_slices_[7], kHardwarePid, kCacheTid,
-                           "cache:" + std::to_string(snapshot.active_mshrs) + ":" +
-                               std::to_string(snapshot.write_buffer_depth) + ":" +
-                               std::to_string(cache_->current_pending_fill().valid),
-                           "active", args, snapshot.cycle);
+        set_track(HwTrack::CACHE,
+                  "cache:" + std::to_string(snapshot.active_mshrs) + ":" +
+                      std::to_string(snapshot.write_buffer_depth) + ":" +
+                      std::to_string(pending_fill.valid),
+                  "active", args);
     } else {
-        update_track_slice(hardware_trace_slices_[7], kHardwarePid, kCacheTid, "", "", {},
-                           snapshot.cycle);
+        clear_track(HwTrack::CACHE);
     }
 
     if (wb_arbiter_->current_committed_entry()) {
         const auto& wb = *wb_arbiter_->current_committed_entry();
-        TraceArgs args{{"cycle", static_cast<uint64_t>(snapshot.cycle)},
-                       {"warp", static_cast<uint64_t>(wb.warp_id)},
-                       {"dest_reg", static_cast<uint64_t>(wb.dest_reg)}};
-        update_track_slice(hardware_trace_slices_[8], kHardwarePid, kWritebackTid,
-                           "wb:" + std::to_string(wb.warp_id) + ":" +
-                               std::to_string(wb.dest_reg),
-                           "commit", args, snapshot.cycle);
-    } else if (wb_arbiter_->ready_source_count() > 0) {
-        TraceArgs args{{"cycle", static_cast<uint64_t>(snapshot.cycle)},
-                       {"ready_sources", static_cast<uint64_t>(wb_arbiter_->ready_source_count())}};
-        update_track_slice(hardware_trace_slices_[8], kHardwarePid, kWritebackTid,
-                           "pending:" + std::to_string(wb_arbiter_->ready_source_count()),
-                           "pending", args, snapshot.cycle);
+        set_track(HwTrack::WRITEBACK,
+                  "wb:" + std::to_string(wb.warp_id) + ":" + std::to_string(wb.dest_reg),
+                  "commit",
+                  {{"cycle", cycle},
+                   {"warp", static_cast<uint64_t>(wb.warp_id)},
+                   {"dest_reg", static_cast<uint64_t>(wb.dest_reg)}});
+    } else if (const uint32_t ready = wb_arbiter_->ready_source_count(); ready > 0) {
+        set_track(HwTrack::WRITEBACK, "pending:" + std::to_string(ready), "pending",
+                  {{"cycle", cycle}, {"ready_sources", static_cast<uint64_t>(ready)}});
     } else {
-        update_track_slice(hardware_trace_slices_[8], kHardwarePid, kWritebackTid, "", "", {},
-                           snapshot.cycle);
+        clear_track(HwTrack::WRITEBACK);
     }
 
     if (snapshot.panic_active) {
-        TraceArgs args{{"cycle", static_cast<uint64_t>(snapshot.cycle)},
-                       {"panic_warp", static_cast<uint64_t>(panic_->panic_warp())},
-                       {"step", static_cast<uint64_t>(panic_->step())}};
-        update_track_slice(hardware_trace_slices_[9], kHardwarePid, kPanicTid,
-                           "panic:" + std::to_string(panic_->step()), "panic_drain",
-                           args, snapshot.cycle);
+        set_track(HwTrack::PANIC, "panic:" + std::to_string(panic_->step()), "panic_drain",
+                  {{"cycle", cycle},
+                   {"panic_warp", static_cast<uint64_t>(panic_->panic_warp())},
+                   {"step", static_cast<uint64_t>(panic_->step())}});
     } else {
-        update_track_slice(hardware_trace_slices_[9], kHardwarePid, kPanicTid, "", "", {},
-                           snapshot.cycle);
+        clear_track(HwTrack::PANIC);
     }
 
     // Shared Memory track: a busy slice while the SharedMemoryUnit holds an access, carrying
     // the active warp, its remaining cycles and the shared FIFO depth.
     if (shared_mem_unit_->busy()) {
-        TraceArgs args{{"cycle", static_cast<uint64_t>(snapshot.cycle)}};
-        if (auto w = shared_mem_unit_->active_warp()) {
-            args.emplace_back("warp", static_cast<uint64_t>(*w));
+        const std::optional<uint32_t> warp = shared_mem_unit_->active_warp();
+        const uint32_t remaining = shared_mem_unit_->current_cycles_remaining();
+        TraceArgs args{{"cycle", cycle}};
+        if (warp) {
+            args.emplace_back("warp", static_cast<uint64_t>(*warp));
         }
-        args.emplace_back("cycles_remaining",
-                          static_cast<uint64_t>(
-                              shared_mem_unit_->current_cycles_remaining()));
+        args.emplace_back("cycles_remaining", static_cast<uint64_t>(remaining));
         args.emplace_back("shared_fifo_depth",
                           static_cast<uint64_t>(shared_mem_fifo_.current_size()));
-        update_track_slice(hardware_trace_slices_[10], kHardwarePid,
-                           kSharedMemTid,
-                           "shared_mem:" +
-                               (shared_mem_unit_->active_warp()
-                                    ? std::to_string(*shared_mem_unit_->active_warp())
-                                    : std::string("-")) +
-                               ":" +
-                               std::to_string(
-                                   shared_mem_unit_->current_cycles_remaining()),
-                           "busy", args, snapshot.cycle);
+        set_track(HwTrack::SHARED_MEM,
+                  "shared_mem:" + (warp ? std::to_string(*warp) : std::string("-")) + ":" +
+                      std::to_string(remaining),
+                  "busy", args);
     } else {
-        update_track_slice(hardware_trace_slices_[10], kHardwarePid,
-                           kSharedMemTid, "", "", {}, snapshot.cycle);
+        clear_track(HwTrack::SHARED_MEM);
     }
 
     // Copy Engine track (spec sec 4.6.2): a busy slice while the engine is busy, carrying the
     // committed FIFO depth, outstanding line reads, started-but-unwritten rows and whether it
     // owns the scratchpad write ports.
     if (copy_engine_->current_busy()) {
-        TraceArgs args{{"cycle", static_cast<uint64_t>(snapshot.cycle)}};
-        args.emplace_back("fifo_depth",
-                          static_cast<uint64_t>(copy_engine_->current_fifo_size()));
-        args.emplace_back("inflight_lines",
-                          static_cast<uint64_t>(copy_engine_->current_inflight_lines()));
-        args.emplace_back("pending_rows",
-                          static_cast<uint64_t>(copy_engine_->current_pending_rows()));
-        args.emplace_back("write_port_owned",
-                          copy_engine_->current_smem_write_owned());
-        update_track_slice(
-            hardware_trace_slices_[11], kHardwarePid, kCopyTid,
-            "copy:" + std::to_string(copy_engine_->current_fifo_size()) + ":" +
-                std::to_string(copy_engine_->current_inflight_lines()) + ":" +
-                std::to_string(copy_engine_->current_pending_rows()),
-            "busy", args, snapshot.cycle);
+        const auto fifo_depth = static_cast<uint64_t>(copy_engine_->current_fifo_size());
+        const auto inflight = static_cast<uint64_t>(copy_engine_->current_inflight_lines());
+        const auto pending_rows = static_cast<uint64_t>(copy_engine_->current_pending_rows());
+        set_track(HwTrack::COPY,
+                  "copy:" + std::to_string(fifo_depth) + ":" + std::to_string(inflight) + ":" +
+                      std::to_string(pending_rows),
+                  "busy",
+                  {{"cycle", cycle},
+                   {"fifo_depth", fifo_depth},
+                   {"inflight_lines", inflight},
+                   {"pending_rows", pending_rows},
+                   {"write_port_owned", copy_engine_->current_smem_write_owned()}});
     } else {
-        update_track_slice(hardware_trace_slices_[11], kHardwarePid, kCopyTid,
-                           "", "", {}, snapshot.cycle);
+        clear_track(HwTrack::COPY);
     }
 
-    structured_trace_->write_counter("active_warps", snapshot.cycle, kCounterPid, 1,
-                                     {{"value", static_cast<uint64_t>(snapshot.active_warps)}});
-    structured_trace_->write_counter("opcoll_busy", snapshot.cycle, kCounterPid, 1,
-                                     {{"value", snapshot.opcoll_busy ? 1ULL : 0ULL}});
-    structured_trace_->write_counter("alu_busy", snapshot.cycle, kCounterPid, 1,
-                                     {{"value", snapshot.alu_busy ? 1ULL : 0ULL}});
-    structured_trace_->write_counter("mul_occupancy", snapshot.cycle, kCounterPid, 1,
-                                     {{"value", static_cast<uint64_t>(snapshot.mul_pipeline_occupancy)}});
-    structured_trace_->write_counter("div_busy", snapshot.cycle, kCounterPid, 1,
-                                     {{"value", snapshot.div_busy ? 1ULL : 0ULL}});
-    structured_trace_->write_counter("sfu_busy", snapshot.cycle, kCounterPid, 1,
-                                     {{"value", snapshot.sfu_busy ? 1ULL : 0ULL}});
-    structured_trace_->write_counter("ldst_busy", snapshot.cycle, kCounterPid, 1,
-                                     {{"value", snapshot.ldst_busy ? 1ULL : 0ULL}});
-    structured_trace_->write_counter("ldst_fifo_depth", snapshot.cycle, kCounterPid, 1,
-                                     {{"value", static_cast<uint64_t>(snapshot.ldst_fifo_depth)}});
-    structured_trace_->write_counter("active_mshrs", snapshot.cycle, kCounterPid, 1,
-                                     {{"value", static_cast<uint64_t>(snapshot.active_mshrs)}});
-    structured_trace_->write_counter("secondary_mshrs", snapshot.cycle, kCounterPid, 1,
-                                     {{"value", static_cast<uint64_t>(snapshot.secondary_mshrs)}});
-    structured_trace_->write_counter("pinned_lines", snapshot.cycle, kCounterPid, 1,
-                                     {{"value", static_cast<uint64_t>(snapshot.pinned_lines)}});
-    structured_trace_->write_counter("write_buffer_depth", snapshot.cycle, kCounterPid, 1,
-                                     {{"value", static_cast<uint64_t>(snapshot.write_buffer_depth)}});
+    const std::pair<const char*, uint64_t> counters[] = {
+        {"active_warps", snapshot.active_warps},
+        {"opcoll_busy", snapshot.opcoll_busy},
+        {"alu_busy", snapshot.alu_busy},
+        {"mul_occupancy", snapshot.mul_pipeline_occupancy},
+        {"div_busy", snapshot.div_busy},
+        {"sfu_busy", snapshot.sfu_busy},
+        {"ldst_busy", snapshot.ldst_busy},
+        {"ldst_fifo_depth", snapshot.ldst_fifo_depth},
+        {"active_mshrs", snapshot.active_mshrs},
+        {"secondary_mshrs", snapshot.secondary_mshrs},
+        {"pinned_lines", snapshot.pinned_lines},
+        {"write_buffer_depth", snapshot.write_buffer_depth},
+    };
+    for (const auto& [name, value] : counters) {
+        structured_trace_->write_counter(name, cycle, kCounterPid, 1, {{"value", value}});
+    }
 
     if (scheduler_->current_output()) {
         const auto& issue = *scheduler_->current_output();
-        TraceArgs issue_args = instruction_args(snapshot.cycle, issue.warp_id,
+        TraceArgs issue_args = instruction_args(cycle, issue.warp_id,
                                                 issue.pc, issue.decoded.raw,
                                                 issue.decoded.target_unit,
                                                 issue.decoded.rd);
@@ -1689,84 +1681,84 @@ void TimingModel::emit_cycle_events(const CycleTraceSnapshot& snapshot, bool pan
             issue_args.emplace_back("div_outcome",
                                     std::string(to_string(issue.trace.div_outcome)));
         }
-        structured_trace_->write_instant("issue", snapshot.cycle, kWarpPid,
+        structured_trace_->write_instant("issue", cycle, kWarpPid,
                                          static_cast<int>(issue.warp_id + 1), issue_args);
     }
 
     if (opcoll_->current_output() &&
         ALUUnit::branch_mispredicted(*opcoll_->current_output())) {
         const auto& branch = *opcoll_->current_output();
-        TraceArgs args = instruction_args(snapshot.cycle, branch.warp_id, branch.pc,
+        TraceArgs args = instruction_args(cycle, branch.warp_id, branch.pc,
                                           branch.decoded.raw, branch.decoded.target_unit,
                                           branch.decoded.rd);
         args.emplace_back("branch_target",
                           static_cast<uint64_t>(branch.trace.branch_target));
-        structured_trace_->write_instant("branch_redirect", snapshot.cycle, kWarpPid,
+        structured_trace_->write_instant("branch_redirect", cycle, kWarpPid,
                                          static_cast<int>(branch.warp_id + 1), args);
     }
 
     if (wb_arbiter_->current_committed_entry()) {
         const auto& wb = *wb_arbiter_->current_committed_entry();
-        structured_trace_->write_instant("writeback", snapshot.cycle, kWarpPid,
+        structured_trace_->write_instant("writeback", cycle, kWarpPid,
                                          static_cast<int>(wb.warp_id + 1),
-                                         instruction_args(snapshot.cycle, wb.warp_id, wb.pc,
+                                         instruction_args(cycle, wb.warp_id, wb.pc,
                                                           wb.raw_instruction, wb.source_unit,
                                                           wb.dest_reg));
     }
 
     if (panic_triggered) {
-        structured_trace_->write_instant("panic_trigger", snapshot.cycle, kHardwarePid,
-                                         kPanicTid,
-                                         {{"cycle", static_cast<uint64_t>(snapshot.cycle)},
+        structured_trace_->write_instant("panic_trigger", cycle, kHardwarePid,
+                                         hw_tid(HwTrack::PANIC),
+                                         {{"cycle", cycle},
                                           {"panic_warp", static_cast<uint64_t>(panic_->panic_warp())},
                                           {"panic_pc", static_cast<uint64_t>(panic_->panic_pc())}});
     }
 
     if (cache_->current_last_miss_event().valid) {
         const auto& miss = cache_->current_last_miss_event();
-        TraceArgs args = instruction_args(snapshot.cycle, miss.warp_id, miss.pc,
+        TraceArgs args = instruction_args(cycle, miss.warp_id, miss.pc,
                                           miss.raw_instruction, ExecUnit::LDST, 0);
         args.emplace_back("line_addr", static_cast<uint64_t>(miss.line_addr));
         args.emplace_back("is_store", miss.is_store);
         args.emplace_back("merged_secondary", miss.merged_secondary);
-        structured_trace_->write_instant("cache_miss_alloc", snapshot.cycle, kHardwarePid,
-                                         kCacheTid, args);
+        structured_trace_->write_instant("cache_miss_alloc", cycle, kHardwarePid,
+                                         hw_tid(HwTrack::CACHE), args);
     }
 
     if (cache_->current_last_fill_event().valid) {
         const auto& fill = cache_->current_last_fill_event();
-        TraceArgs args = instruction_args(snapshot.cycle, fill.warp_id, fill.pc,
+        TraceArgs args = instruction_args(cycle, fill.warp_id, fill.pc,
                                           fill.raw_instruction, ExecUnit::LDST, 0);
         args.emplace_back("line_addr", static_cast<uint64_t>(fill.line_addr));
         args.emplace_back("is_store", fill.is_store);
         args.emplace_back("chain_length_at_fill",
                           static_cast<uint64_t>(fill.chain_length_at_fill));
         args.emplace_back("deferred", fill.deferred);
-        structured_trace_->write_instant("memory_response_complete", snapshot.cycle,
-                                         kHardwarePid, kCacheTid, args);
+        structured_trace_->write_instant("memory_response_complete", cycle,
+                                         kHardwarePid, hw_tid(HwTrack::CACHE), args);
     }
 
     if (cache_->current_last_drain_event().valid) {
         const auto& drain = cache_->current_last_drain_event();
-        TraceArgs args = instruction_args(snapshot.cycle, drain.warp_id, drain.pc,
+        TraceArgs args = instruction_args(cycle, drain.warp_id, drain.pc,
                                           drain.raw_instruction, ExecUnit::LDST, 0);
         args.emplace_back("line_addr", static_cast<uint64_t>(drain.line_addr));
         args.emplace_back("is_store", drain.is_store);
-        structured_trace_->write_instant("secondary_drain", snapshot.cycle, kHardwarePid,
-                                         kCacheTid, args);
+        structured_trace_->write_instant("secondary_drain", cycle, kHardwarePid,
+                                         hw_tid(HwTrack::CACHE), args);
     }
 
     if (cache_->current_last_pin_stall_event().valid) {
         const auto& pin = cache_->current_last_pin_stall_event();
-        TraceArgs args{{"cycle", static_cast<uint64_t>(snapshot.cycle)},
+        TraceArgs args{{"cycle", cycle},
                        {"warp_id", static_cast<uint64_t>(pin.warp_id)},
                        {"requested_line_addr",
                         static_cast<uint64_t>(pin.requested_line_addr)},
                        {"pinned_line_addr",
                         static_cast<uint64_t>(pin.pinned_line_addr)},
                        {"is_store", pin.is_store}};
-        structured_trace_->write_instant("line_pin_stall", snapshot.cycle, kHardwarePid,
-                                         kCacheTid, args);
+        structured_trace_->write_instant("line_pin_stall", cycle, kHardwarePid,
+                                         hw_tid(HwTrack::CACHE), args);
     }
 }
 
@@ -1821,13 +1813,8 @@ void TimingModel::finalize_trace() {
     for (uint32_t w = 0; w < warp_trace_slices_.size(); ++w) {
         flush_track_slice(warp_trace_slices_[w], kWarpPid, static_cast<int>(w + 1), end_cycle);
     }
-    const int tids[kHardwareTrackCount] = {
-        kOpcollTid, kAluTid, kMulTid, kDivTid, kSfuTid,
-        kLdstTid, kCoalescerTid, kCacheTid, kWritebackTid, kPanicTid,
-        kSharedMemTid, kCopyTid
-    };
     for (size_t i = 0; i < hardware_trace_slices_.size(); ++i) {
-        flush_track_slice(hardware_trace_slices_[i], kHardwarePid, tids[i], end_cycle);
+        flush_track_slice(hardware_trace_slices_[i], kHardwarePid, hw_tid(i), end_cycle);
     }
     structured_trace_->finalize();
 }

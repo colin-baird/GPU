@@ -1,9 +1,9 @@
-# RTL tier-1 gates (rtl/CLAUDE.md, "Validation tiers"): Verilator lint and
-# the yosys parse smoke (L0), and the Verilated unit testbenches and mutation
-# gates (L1). Replay (L2) and lockstep (L3) are registered in tb/replay and
-# tb/lockstep, the harness smokes in harness/. Fit and timing (L4) run on the
-# remote Vivado worker (synth/vivado/, the vivado-fit skill), never here.
-# The helpers are in cmake/RtlGates.cmake; the unit tables in cmake/*.cmake.
+# RTL tier-1 gates (rtl/CLAUDE.md, "Validation tiers"): Verilator lint, the
+# yosys parse smoke and slang-tidy (L0), and the Verilated unit testbenches
+# and mutation gates (L1). Replay (L2) and lockstep (L3) are registered in
+# tb/replay and tb/lockstep, the harness smokes in harness/. Fit and timing
+# (L4) run on the remote Vivado worker (synth/vivado/), never here. The
+# helpers are in cmake/RtlGates.cmake; the unit tables in cmake/*.cmake.
 
 find_program(VERILATOR_BIN verilator HINTS /opt/oss-cad-suite/bin)
 find_program(YOSYS_BIN yosys HINTS /opt/oss-cad-suite/bin)
@@ -12,6 +12,10 @@ if(NOT VERILATOR_BIN)
 endif()
 if(NOT YOSYS_BIN)
     message(WARNING "yosys not found - RTL parse-smoke tests not registered")
+endif()
+find_program(SLANG_TIDY_BIN slang-tidy HINTS /opt/oss-cad-suite/bin)
+if(NOT SLANG_TIDY_BIN)
+    message(WARNING "slang-tidy not found - RTL slang lint tests not registered")
 endif()
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/RtlGates.cmake)
@@ -38,8 +42,9 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/sm_core.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/soc_f2.cmake)
 
 # Probe tops for the fit flows under synth/: L0 only. synth_probe_alu_unit
-# feeds the Vivado flow; the others are the shelved Quartus flow's.
-rtl_units(
+# feeds the Vivado flow; the others are the shelved Quartus flow's, labeled
+# shelved.
+set(_probe_tops
     synth_probe_mult_pack synth_probe_pe_pack synth_probe_mult18x2
     synth_probe_mul_dsp_pressure synth_probe_dsp_pressure3
     synth_probe_ram_sdp synth_probe_ram_sdp_be synth_probe_ram_mlab
@@ -56,7 +61,16 @@ rtl_units(
     synth_probe_sfu_unit synth_probe_reconv_stack synth_probe_warp_scheduler
     synth_probe_issue_cluster synth_probe_decode_cluster
     synth_probe_frontend_cluster)
+rtl_units(${_probe_tops})
 rtl_unit_variant(synth_probe_smem_eng_dedicated synth_probe_smem -GENG_WRITE_CLIENT=0)
+list(REMOVE_ITEM _probe_tops synth_probe_alu_unit)
+foreach(_probe IN LISTS _probe_tops ITEMS synth_probe_smem_eng_dedicated)
+    foreach(_test IN ITEMS rtl_lint_${_probe} rtl_yosys_smoke_${_probe} rtl_slang_${_probe})
+        if(TEST ${_test})
+            rtl_label(shelved ${_test})
+        endif()
+    endforeach()
+endforeach()
 
 # Mutant-copy drift guards: each mutation gate's copy, with every `ifdef MUT_*
 # construct collapsed to its `else arm, must equal core/<unit>.sv character for
@@ -69,6 +83,7 @@ if(Python3_Interpreter_FOUND)
                          --unit ${_unit}
                          --core ${RTL_ROOT}/core/${_unit}.sv
                          --mutant ${RTL_ROOT}/tb/${_unit}/mutants/${_unit}_mut.sv)
+        rtl_label(rtl_mut rtl_mutant_drift_${_unit})
     endforeach()
 else()
     message(WARNING "python3 not found - mutant drift guards not registered")

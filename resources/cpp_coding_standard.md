@@ -469,7 +469,10 @@ Direction is therefore not a free axis: REGISTERED edges are forward-data,
 COMBINATIONAL edges are backward control. The cycle prefix is mechanically
 encoded by the accessor's name (`current_*` / `next_*`) and the lint
 (`tools/lint_timing_naming.py`) enforces that a `next_*` cross-module read
-only ever flows backward (upstream reader, downstream producer). The
+comes after its producer in the real evaluation order: in every `TickStage`
+evaluate sweep of `timing_model.cpp` that runs both modules, the producer's
+first step precedes the reader's, and the few accepted reads are listed with
+a reason in its `ORDER_EXCEPTIONS` table. The
 cross-module layer is part of the enforced lint: if its AST prerequisites or
 compile database are unavailable, the default run fails rather than silently
 passing a header-only check.
@@ -610,11 +613,15 @@ discipline structural:
   `resources/timing_discipline.md` for the convention table.
 
 A class owning registers derives `RegisteredStage` and calls
-`register_state(&r1, &r2, ...)` once in its constructor body;
-`seed_all()` / `commit_all()` / `reset_all()` then drive every
-registered primitive, so a newly added field cannot be forgotten by
-`seed_next()` / `commit()`. A `commit()`-gated stall wraps the whole
-`commit_all()` — a stalled stage freezes every register together.
+`register_state(&r1, &r2, ...)` once in its constructor body for the
+gated group, and `register_state(Ungated{}, &r3, ...)` for state that
+must latch even on a writeback-stall-frozen cycle; `seed_all()` /
+`reset_all()` drive both groups, so a newly added field cannot be
+forgotten by `seed_next()` / `reset()`. `commit_all()` latches the gated
+group, and a `commit()`-gated stall wraps the whole `commit_all()` — a
+stalled stage freezes those registers together. `commit_ungated()`
+latches the ungated group; the owner calls it every cycle ahead of its
+freeze gate.
 
 **Strict-compliance taxonomy.** Every field of a class in
 `sim/include/gpu_sim/timing/*.h` that derives `RegisteredStage` OR holds

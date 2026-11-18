@@ -42,6 +42,7 @@ probe_refuse_if_locked "${JOB}"
 ssh quartus-vm "mkdir -p builds/${JOB}"
 rsync -a "${RTL_DIR}/core/dispatch_pkg.sv" \
          "${RTL_DIR}/core/issue_pkg.sv" \
+         "${RTL_DIR}/core/rv_pkg.sv" \
          "${RTL_DIR}/core/decode_unit.sv" \
          "${RTL_DIR}/core/instr_buffer.sv" \
          "${RTL_DIR}/core/decode_cluster.sv" \

@@ -1,31 +1,13 @@
 {
-  "impl_status": {
-    "eq": "Successful",
-    "expect": "The gate every job carries. A single storage wrapper on OOC has nothing to fail at -- anything but Successful means the wrapper's text did not survive Vivado's frontend at all, which would invalidate every consumer's fit in this campaign.  ROUND 1 HARVESTED 2026-08-31 (vv-ram-sdp-dc, xcku5p-ffvb676-2-e, ooc, 3 threads, no physopt): Successful -- 0 unrouted nets, 0 routing errors. The dual-clock wrapper's text survives a second front end on first submission."
+  "checks": {
+    "impl_status": {"eq": "Successful"},
+    "bram_tile": {"eq": 0},
+    "uram": {"eq": 0},
+    "lut_mem": {"ge": 1},
+    "dsp": {"eq": 0},
+    "worst_setup_slack_ns": {},
+    "lut": {},
+    "ff": {}
   },
-  "bram_tile": {
-    "eq": 0,
-    "expect": "THE WRAPPER'S STANDING ASSERTION, half one: ram_style = \"distributed\" must hold, so zero block RAM tiles. This is artifact 3 of the four every rtl/prim/ wrapper owes (rtl/CLAUDE.md rule 2), and it is a VIVADO artifact by design -- no consumer of this wrapper enters the single-SM Cyclone V build, so the A6 M10K ledger is untouched by construction and no Quartus counterpart exists to write. A nonzero tile count means Vivado ignored the attribute in the other direction and built a block RAM, which would change the read-latency shape fifo_async's show-ahead head depends on.  ROUND 1 HARVESTED 2026-08-31 (vv-ram-sdp-dc, xcku5p-ffvb676-2-e, ooc, 3 threads, no physopt): 0, as the assertion requires. The synthesis log's Distributed RAM Final Mapping Report names the steer explicitly -- `prim_ram_sdp_dc / mem_q_reg / User Attribute / 64 x 256 / RAM64M8 x 37` -- so the mapping was chosen BY THE ATTRIBUTE, not by a size heuristic that might have gone the other way at a different geometry."
-  },
-  "uram": {
-    "eq": 0,
-    "expect": "Design rule: ram_style = \"distributed\" steers away from UltraRAM, and 64 x 256 b is far below any URAM's granularity anyway. Nonzero means the attribute was ignored and the tool picked the largest thing that fit.  ROUND 1 HARVESTED 2026-08-31 (vv-ram-sdp-dc, xcku5p-ffvb676-2-e, ooc, 3 threads, no physopt): 0, as the rule requires."
-  },
-  "lut_mem": {
-    "ge": 1,
-    "expect": "THE WRAPPER'S STANDING ASSERTION, half two, and the one whose failure mode is SILENT. At the elaboration defaults (WIDTH = 256, DEPTH = 64 -- the fifo_async response-path shape the wrapper's own header names) a dual-port distributed RAM costs about two LUTs per bit at 64 deep, so the prediction is order 512 LUTs of memory, with 256 the plausible alternative if Vivado packs the write-port-single/read-port-single shape more tightly. ZERO IS THE FINDING, not a pass: grep `ram_sdp_dc.vivado.log` for `Synth 8-7186` (\"attribute ram_style = ... is ignored, object mem_q[...] is not inferred as ram due to incorrect usage\"). That is exactly what prim_ram_sdp_be's packed-lane row drew on the whole-SM run, where 32 L1 banks were silently built from flops; the two-clocked-process shape here (one always_ff on wr_clk, one on rd_clk, over one array) is a plausible candidate for the same treatment, and if it is refused, every fifo_async in this campaign is flops and the bridge probes' ff rows will say so.  ROUND 1 HARVESTED 2026-08-31 (vv-ram-sdp-dc, xcku5p-ffvb676-2-e, ooc, 3 threads, no physopt): 296, and NO `Synth 8-7186` anywhere in the log. The wrapper maps to 37 RAM64M8 primitives = 296 LUTs, i.e. ~1.16 LUT per stored bit -- better than the 2 LUT/bit estimate for a 64-deep dual-port RAM and above the 256 alternative, because RAM64M8 carries ~7 data bits per 8-LUT primitive. The dual-clock shape (one always_ff on wr_clk, one on rd_clk, over one array) is NOT refused the way prim_ram_sdp_be's packed-lane row was: the attribute holds, every fifo_async in this campaign stores in LUTRAM, and the bridge probes' predictions rest on solid ground."
-  },
-  "dsp": {
-    "eq": 0,
-    "expect": "Design rule: the wrapper is an array, two clocked processes and an address decode. There is no arithmetic. A DSP48E2 would be nonsense and would mean the reports are not describing this design.  ROUND 1 HARVESTED 2026-08-31 (vv-ram-sdp-dc, xcku5p-ffvb676-2-e, ooc, 3 threads, no physopt): 0, as the rule requires."
-  },
-  "worst_setup_slack_ns": {
-    "expect": "INFORMATIONAL, and read per domain from `ram_sdp_dc.timing.rpt` -- build.tcl writes one worst_setup_slack_ns across both clocks. BOTH PORTS ARE CONSTRAINED AT THE FAST DEPLOYMENT PERIOD (2.222 ns = 450 MHz) on purpose: the wrapper is instantiated in BOTH crossing directions by fifo_async -- a command crossing writes in the SM domain and reads in the AXI domain, a response crossing swaps them -- so rather than pick a direction and leave the other unmeasured, the probe asks the harder question of both ports. The SM-domain instantiation at 4.000 ns is strictly easier and needs no round of its own. What the number can and cannot say: on a -2 UltraScale+ part a 64 x 256 distributed RAM meeting 450 MHz is not news, and the paths that matter in a real crossing (Gray pointer to synchronizer) are not in this design at all -- they live in fifo_async, one level up. Non-negative on both domains is the expectation. The asynchronous clock group is what keeps the array's write-to-read paths, which are false by construction under the wrapper's documented cross-domain access contract, out of this row.  ROUND 1 HARVESTED 2026-08-31 (vv-ram-sdp-dc, xcku5p-ffvb676-2-e, ooc, 3 threads, no physopt): EMPTY -- no setup path exists in either domain, and that is STRUCTURALLY CORRECT rather than a missing constraint. The Intra Clock Table carries pulse-width rows only (rd_clk 256 endpoints, wr_clk 296, both clean at +0.836 / +0.579) and no setup row at all, because this design contains no register-to-register path: the write port drives the LUTRAM directly with no capture flop in the wr_clk domain, the one read register captures the RAM's asynchronous output over a wr_clk -> rd_clk edge that the asynchronous group correctly excludes (the wrapper's documented cross-domain access contract, not timing, is what orders it), and both output paths end at unconstrained OOC ports. The XDC WAS read -- the clock summary shows both clocks at 2.222 ns / 450.045 MHz, so this is not the WNS 1e+30 no-clock failure. DEVIATION FROM THE PRE-REGISTRATION, which expected non-negative numbers on both domains: there is nothing here to time, and the wrapper's real timing question is asked one level up, in fifo_async's pointer-to-synchronizer paths and in the composed cl_core fit."
-  },
-  "lut": {
-    "expect": "Measured, no bracket. Expected to be essentially all lut_mem: a bare storage wrapper has no logic beyond the address decode the distributed-RAM primitives absorb, so `lut` minus `lut_mem` near zero is the expectation. A large logic remainder means the array was partly built from flops with a select network in front of it -- read it together with lut_mem and the Synth 8-7186 grep.  ROUND 1 HARVESTED 2026-08-31 (vv-ram-sdp-dc, xcku5p-ffvb676-2-e, ooc, 3 threads, no physopt): 296, with `lut_logic` EXACTLY 0 -- the prediction that lut minus lut_mem should be near zero, hit on the nose. No select network in front of the array, so no part of it was built from flops."
-  },
-  "ff": {
-    "expect": "Measured, no bracket, and the sharpest of the three cross-checks. The design has exactly ONE register: rdata_q, 256 bits. So ~256 flops is the expectation. A count near 16,640 (256 x 64 array bits plus the output register) is the flops-not-RAM signature, and it is the number that would confirm a Synth 8-7186 hit without any log reading at all.  ROUND 1 HARVESTED 2026-08-31 (vv-ram-sdp-dc, xcku5p-ffvb676-2-e, ooc, 3 threads, no physopt): 256, EXACTLY the one register the module declares (rdata_q, 256 b). The flops-not-RAM signature would have been ~16,640; this is the clean end of that check."
-  }
+  "note": "V8, the dual-clock wrapper alone: ram_style = distributed holds (LUTRAM, no block RAM); it has no timed path, so slack can be empty. Record and reasons: README.md, probe V8."
 }

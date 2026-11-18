@@ -91,8 +91,8 @@ void DivideUnit::evaluate() {
     }
 
     // The push stage advances before the compute body, so a compute finish this cycle enters it
-    // and loads the slot next cycle.
-    if (post_valid_.next()) {
+    // and loads the slot next cycle. A frozen cycle holds it, as done_valid_ is ungated.
+    if (!frozen_this_cycle_.value() && post_valid_.next()) {
         post_valid_.set_next(false);
         assert(!done_valid_.next() &&
                "divide completion slot occupied at load — the "
@@ -124,14 +124,13 @@ void DivideUnit::evaluate() {
 }
 
 void DivideUnit::commit() {
-    // The completion-slot clear is exempt from the freeze, so it applies, with its own latch,
-    // above the gate (spec §4.7). It never races the push stage's slot load, which asserts the
-    // slot empty.
+    // The completion-slot clear is exempt from the freeze (spec §4.7). It never races the push
+    // stage's slot load, which asserts the slot empty.
     if (next_drain_.value()) {
         done_valid_.set_next(false);
-        done_valid_.commit();
     }
     next_drain_.reset();
+    commit_ungated();
 
     // A frozen cycle holds everything else, logical_cycle_ included, so the deadline stays
     // aligned with the frozen bitmap.

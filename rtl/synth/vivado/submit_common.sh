@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Shared launch helpers for the Vivado probe submit scripts. Source, don't
+# Launch helpers for submit.sh, the Vivado probe launcher. Source, don't
 # execute:
-#   . "$(dirname "$0")/submit_common.sh"
+#   . "${here}/submit_common.sh"
 #   vv_check_worker
 #   vv_refuse_if_locked <job>
 #   vv_stage <job> <files...>
@@ -119,6 +119,33 @@ vv_stage() {
     rsync -a "${here}/common/build.tcl" "${here}/common/flow.sh" \
              "${VV_XDC:-${here}/common/clocks.xdc}" \
              "${VV_HOST}:builds/${job}/"
+    vv_provenance "$@" | ssh -o BatchMode=yes "${VV_HOST}" "cat > builds/${job}/provenance.txt"
+}
+
+# vv_provenance <source files...>
+# Prints the job's provenance.txt: the commit of the sources' tree ($RTL_DIR),
+# flow_commit when the flow scripts' checkout is at another, whether any staged
+# file differs from its tree (dirty=1; unknown if git cannot say), a digest of
+# the sources in staging order, the constraint file and its digest, the time.
+vv_provenance() {
+    local here; here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+    local src=${RTL_DIR:-${here}} xdc=${VV_XDC:-${here}/common/clocks.xdc}
+    local commit flow_commit st_src st_flow dirty=unknown
+    commit=$(git -C "${src}" rev-parse HEAD 2>/dev/null) || commit=unknown
+    if st_src=$(git -C "${src}" status --porcelain -- "$@" 2>/dev/null) \
+        && st_flow=$(git -C "${here}" status --porcelain -- "${here}/common/build.tcl" \
+            "${here}/common/flow.sh" "${xdc}" 2>/dev/null); then
+        dirty=$([ -z "${st_src}${st_flow}" ] && echo 0 || echo 1)
+    fi
+    echo "commit=${commit}"
+    if flow_commit=$(git -C "${here}" rev-parse HEAD 2>/dev/null) && [ "${flow_commit}" != "${commit}" ]; then
+        echo "flow_commit=${flow_commit}"
+    fi
+    echo "dirty=${dirty}"
+    echo "sources_sha256=$(sha256sum "$@" | sed 's|  .*/|  |' | sha256sum | cut -c1-64)"
+    echo "xdc=${xdc#"${here}"/}"
+    echo "xdc_sha256=$(sha256sum < "${xdc}" | cut -c1-64)"
+    echo "staged=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 }
 
 # vv_launch <job> <rev> <top> <timeout-secs>

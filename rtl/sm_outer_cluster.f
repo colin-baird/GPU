@@ -12,15 +12,18 @@
 # stacks (56 MLABs); prim_mult33_s_p3 and prim_mult18x2_s_p2 are the multiply
 # unit's and the SFU's DSP paths. The commons are prio_lowest_oh (the fetch
 # scan's and the scheduler's first-eligible encode, and the stack's
-# redirect-channel grant) and pipe_delay (the SFU's lane pipe).
+# redirect-channel grant), rr_ptr (the fetch and issue scans' pointer) and
+# pipe_delay (the SFU's lane pipe).
 core/dispatch_pkg.sv
 core/issue_pkg.sv
+core/rv_pkg.sv
 prim/prim_ram_sdp.sv
 prim/prim_ram_mlab.sv
 prim/prim_mult33_s_p3.sv
 prim/prim_mult18x2_s_p2.sv
 common/prio_lowest_oh.sv
 common/pipe_delay.sv
+common/rr_ptr.sv
 core/gprf_file.sv
 core/opcol.sv
 core/wb_arbiter.sv

@@ -28,6 +28,8 @@ public:
         register_state(&result_buffer_, &skid_buffer_, &ex0_valid_, &ex0_input_,
                        &ex0_cycle_, &ex1_valid_, &ex1_input_, &ex1_cycle_,
                        &ex2_valid_, &ex2_input_, &ex2_cycle_);
+        register_state(Ungated{}, &walk_left_, &walk_switch_, &walk_pc_,
+                       &slot_valid_, &slot_pc_);
     }
 
     bool current_busy() const override {
@@ -175,14 +177,14 @@ private:
     // Per-warp reconvergence-stack drain walks and redirect slots (spec §2.6, §4.2). A JOIN that
     // pops a spent run of N >= 2 owes N-1 more pops, one per unfrozen cycle. The final pop clears
     // the shadow (merge) or loads the warp's redirect slot with walk_pc_ (switch); a slot waits
-    // for the redirect channel behind the ALU's own redirect, lowest warp first. Not enrolled:
-    // commit() latches them every cycle ahead of its freeze gate, so an arm staged on a frozen
-    // resolve cycle survives; evaluate() gates the walk advance on the freeze itself.
-    Reg<std::array<uint32_t, MAX_WARPS>> walk_left_;  // timing-naming-allow: ungated commit
-    Reg<std::array<bool, MAX_WARPS>> walk_switch_;    // timing-naming-allow: ungated commit
-    Reg<std::array<uint32_t, MAX_WARPS>> walk_pc_;    // timing-naming-allow: ungated commit
-    Reg<std::array<bool, MAX_WARPS>> slot_valid_;     // timing-naming-allow: ungated commit
-    Reg<std::array<uint32_t, MAX_WARPS>> slot_pc_;    // timing-naming-allow: ungated commit
+    // for the redirect channel behind the ALU's own redirect, lowest warp first. Ungated, so an
+    // arm staged on a frozen resolve cycle survives; evaluate() gates the walk advance on the
+    // freeze itself.
+    Reg<std::array<uint32_t, MAX_WARPS>> walk_left_;
+    Reg<std::array<bool, MAX_WARPS>> walk_switch_;
+    Reg<std::array<uint32_t, MAX_WARPS>> walk_pc_;
+    Reg<std::array<bool, MAX_WARPS>> slot_valid_;
+    Reg<std::array<uint32_t, MAX_WARPS>> slot_pc_;
 
     BranchShadowTracker* branch_tracker_ = nullptr;  // back-pointer
     BranchPredictor* branch_predictor_ = nullptr;    // back-pointer

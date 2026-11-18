@@ -23,6 +23,7 @@ class CopyEngine;
 class TmemHazardTracker;
 class SharedMemoryUnit;
 
+// The picked op; opcoll forwards it unchanged as DispatchInput.
 struct IssueOutput {
     DecodedInstruction decoded;
     TraceEvent trace;
@@ -31,8 +32,8 @@ struct IssueOutput {
     BranchPrediction prediction;
     // Fast-path SHLD reserved-writeback deadline in logical cycles
     // (current_logical_cycle()); 0 = unreserved (spec sec 4.3, 4.7). The
-    // SharedMemoryUnit uses it only to classify the completion against its slot
-    // (the smem_wb_reserved_* counters); it holds nothing to the deadline.
+    // SharedMemoryUnit only classifies the completion against it (the
+    // smem_wb_reserved_* counters).
     uint64_t smem_wb_deadline = 0;
 };
 

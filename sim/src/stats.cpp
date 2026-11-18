@@ -399,12 +399,7 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
     });
     out << "Stream contract violations:" << tensor_stream_contract_violations
         << " (align " << tensor_stream_align_violations
-        << ", inter-stream " << tensor_stream_interstream_violations
         << ", intra-stream " << tensor_stream_intrastream_violations << ")\n";
-    print_fields(out, *this, {
-        {"Stream bank-conflict cyc.: ", &Stats::tensor_stream_bank_conflict_cycles,
-         " (modelled, never charged)"},
-    });
     out << "Stream degree histogram:   " << total(tensor_stream_conflict_histogram)
         << " ops\n";
     print_bins(out, tensor_stream_conflict_histogram, "  degree ", 1, ":             ");
@@ -433,6 +428,8 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
         {"CPWAIT stall cycles:       ", &Stats::cpwait_stall_cycles},
         {"SHST write-port blocked:   ", &Stats::copy_write_port_blocked_shst_cycles},
     });
+    out << "Line-buffer residency:     " << total(copy_inflight_histogram) << " cycles\n";
+    print_bins(out, copy_inflight_histogram, "  resident ", 0, ":            ");
     out << "\n";
 
     out << "--- Writeback ---\n";
@@ -597,10 +594,8 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
         STATS_FIELD(tensor_stage_fetch_cycles),
         STATS_FIELD(tensor_stage_start_stall_cycles),
         STATS_FIELD(tensor_stream_align_violations),
-        STATS_FIELD(tensor_stream_interstream_violations),
         STATS_FIELD(tensor_stream_intrastream_violations),
         STATS_FIELD(tensor_stream_contract_violations),
-        STATS_FIELD(tensor_stream_bank_conflict_cycles),
     });
     j.array("tensor_stream_conflict_histogram", tensor_stream_conflict_histogram);
     j.scalars(*this, {
@@ -614,6 +609,9 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
         STATS_FIELD(copy_engine_busy_cycles),
         STATS_FIELD(copy_mem_wait_cycles),
         STATS_FIELD(copy_write_port_blocked_shst_cycles),
+    });
+    j.array("copy_inflight_histogram", copy_inflight_histogram);
+    j.scalars(*this, {
         STATS_FIELD(fixed_writeback_preempted_cycles),
         STATS_FIELD(writeback_frozen_cycles),
         STATS_FIELD(smem_writeback_preempt_cycles),

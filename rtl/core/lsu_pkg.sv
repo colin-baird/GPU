@@ -1,5 +1,5 @@
 // lsu_pkg — global-memory-path constants: cache-line geometry, the transport's read-id space,
-// the write-queue depth, the resident-warp count and the Avalon attach shape.
+// the write-queue depth, the resident-warp count, the AGEN meta record and the Avalon attach shape.
 //
 // Spec: §5.3, §5.3.2, §5.3.4, §5.2.1, §5.6, §5.6.1.
 // No sim counterpart as a file. Each constant that restates a SimConfig field names it below;
@@ -39,10 +39,22 @@ package lsu_pkg;
     localparam int unsigned WRITE_Q_DEPTH = 4;
 
     // ---- Resident warps (§5.2.1: one load gather buffer set per warp) ----
-    // Restates SimConfig::num_warps at the flagship configuration (spec range 4–8). Sizes the
-    // gather file's rows, the coalescer's client tag and the AGEN meta record's warp field.
+    // Restates SimConfig::num_warps at the flagship configuration (spec range 4–8).
     localparam int unsigned NUM_WARPS = 8;
     localparam int unsigned WARP_W    = 3;             // $clog2(NUM_WARPS)
+
+    // ---- AGEN meta record (§5.1): {warp, agen_meta_t}; the warp width is a unit parameter
+    localparam int unsigned LANES  = 32;   // WARP_SIZE
+    localparam int unsigned DEST_W = 5;    // RV32 rd
+    typedef struct packed {
+        logic [DEST_W-1:0] dest;
+        logic              is_store;
+        logic [1:0]        size;
+        logic              is_signed;
+        logic [LANES-1:0]  mask;
+    } agen_meta_t;
+    localparam agen_meta_t AGEN_META_ZERO = '0;
+    localparam int unsigned AGEN_META_W   = $bits(AGEN_META_ZERO);   // 41
 
     // ---- Avalon attach shape (§5.6.1) ----
     // One 256-bit bidirectional Avalon-MM port; a line moves as one LINE_BEATS-beat burst.
@@ -52,8 +64,8 @@ package lsu_pkg;
     localparam int unsigned AVL_BE_W     = AVL_DATA_W / 8;  // 32
     localparam int unsigned LINE_BEATS   = LINE_W / AVL_DATA_W;  // 4
     localparam int unsigned BURSTCOUNT_W = 11;
-    // One Avalon command beat {write, address, burstcount, writedata, byteenable}, the entry
-    // the port link carries through its ranks and stores in its FIFO (332 bits).
+    // One Avalon command beat {write, address, burstcount, writedata, byteenable}: the port
+    // link's rank and FIFO entry (332 bits).
     localparam int unsigned AVL_CMD_ENTRY_W = 1 + ADDR_W + BURSTCOUNT_W + AVL_DATA_W + AVL_BE_W;
 
 endpackage

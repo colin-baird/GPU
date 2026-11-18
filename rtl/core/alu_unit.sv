@@ -131,16 +131,16 @@ module alu_unit (
     logic       is_csr;
 
     assign exec       = dp_valid_q && (dp_bundle_q.unit == dispatch_pkg::UNIT_ALU);
-    assign cls        = dp_bundle_q.op[9:8];
-    assign pred_taken = dp_bundle_q.op[7];
-    assign cond       = dp_bundle_q.op[6:4];
-    assign src2_imm   = dp_bundle_q.op[4];
-    assign sp_sub     = dp_bundle_q.op[6:4];
-    assign csr_id     = dp_bundle_q.op[2:0];
-    assign fn         = dp_bundle_q.op[3:0];
+    assign cls        = dispatch_pkg::alu_cls(dp_bundle_q.op);
+    assign pred_taken = dispatch_pkg::alu_pred_taken(dp_bundle_q.op);
+    assign cond       = dispatch_pkg::alu_cond(dp_bundle_q.op);
+    assign src2_imm   = dispatch_pkg::alu_src2_imm(dp_bundle_q.op);
+    assign sp_sub     = dispatch_pkg::alu_sp_sub(dp_bundle_q.op);
+    assign csr_id     = dispatch_pkg::alu_csr_id(dp_bundle_q.op);
+    assign fn         = dispatch_pkg::alu_fn(dp_bundle_q.op);
     assign is_branch  = (cls == dispatch_pkg::ALU_CLS_BRANCH);
     assign is_jump    = (cls == dispatch_pkg::ALU_CLS_JUMP);
-    assign is_jalr    = is_jump && dp_bundle_q.op[4];
+    assign is_jalr    = is_jump && dispatch_pkg::alu_is_jalr(dp_bundle_q.op);
     // The special class carries three unrelated ops, so each is a FULL
     // compare against the 3-bit sub-op: a 1-bit test on op[4] would decode
     // CSR (010) as TMEMRD (000) and fire the row query underneath it.
@@ -247,7 +247,7 @@ module alu_unit (
     ctl_t ctl_d;
     assign ctl_d.warp       = dp_bundle_q.warp;
     assign ctl_d.rd         = dp_bundle_q.rd;
-    assign ctl_d.wb         = dp_bundle_q.has_rd && (dp_bundle_q.rd != '0);
+    assign ctl_d.wb         = dispatch_pkg::writes_rd(dp_bundle_q.has_rd, dp_bundle_q.rd);
     assign ctl_d.mask       = dp_bundle_q.active_mask;
     assign ctl_d.is_branch  = is_branch;
     assign ctl_d.is_jump    = is_jump;
@@ -516,13 +516,13 @@ module alu_unit (
 
             always_comb begin
                 case (e1_cond_x_q[BAND])
-                    3'b000:  taken_l = e1_eq_q[lane];       // BEQ
-                    3'b001:  taken_l = !e1_eq_q[lane];      // BNE
-                    3'b100:  taken_l = e1_lts_q[lane];      // BLT
-                    3'b101:  taken_l = !e1_lts_q[lane];     // BGE
-                    3'b110:  taken_l = e1_ltu_q[lane];      // BLTU
-                    3'b111:  taken_l = !e1_ltu_q[lane];     // BGEU
-                    default: taken_l = 1'b0;
+                    dispatch_pkg::ALU_BR_BEQ:  taken_l = e1_eq_q[lane];
+                    dispatch_pkg::ALU_BR_BNE:  taken_l = !e1_eq_q[lane];
+                    dispatch_pkg::ALU_BR_BLT:  taken_l = e1_lts_q[lane];
+                    dispatch_pkg::ALU_BR_BGE:  taken_l = !e1_lts_q[lane];
+                    dispatch_pkg::ALU_BR_BLTU: taken_l = e1_ltu_q[lane];
+                    dispatch_pkg::ALU_BR_BGEU: taken_l = !e1_ltu_q[lane];
+                    default:                   taken_l = 1'b0;
                 endcase
             end
 

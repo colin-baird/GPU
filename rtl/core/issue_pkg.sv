@@ -22,7 +22,7 @@
 //   3. IB_ENTRY_W == $bits(ib_entry_t).
 //   4. issue_outcome_e matches the sim's SchedulerIssueOutcome value for value.
 //
-// UNUSEDPARAM waiver: the scheduler, the scoreboard and their TBs each use a subset.
+// UNUSEDPARAM waiver: the scheduler, scoreboard and TBs each use a subset.
 /* verilator lint_off UNUSEDPARAM */
 package issue_pkg;
 
@@ -43,8 +43,7 @@ package issue_pkg;
     // ---- the binding writeback-slot bitmap (spec §4.3/§4.7) ----------------
     // A shifting array of reserved future writeback cycles: bit i means a writeback is
     // promised i cycles from now, and the array shifts toward bit 0 on every non-frozen
-    // cycle. Every index the issue stage touches is a constant WB_OFF_*. Length is
-    // WB_OFF_DIVIDE + 1.
+    // cycle. Every index the issue stage touches is a constant WB_OFF_*.
     localparam int BITMAP_LEN   = 280;
 
     // ---- issue→writeback reserved-slot offsets (spec §4.7 offset table) ----
@@ -79,7 +78,6 @@ package issue_pkg;
     // not a downstream busy poll. MULTIPLY, SFU and LDST hold one op in a single front-end
     // slot that each accept overwrites. warp_scheduler arms every countdown, and
     // DIV_TRAVEL_WINDOW, from its ACT rank with the value minus 2.
-    localparam int SPACING_ALU      = 0;   // fully pipelined
     localparam int SPACING_MULTIPLY = 8;   // ceil(32 / num_multiply_lanes(4))
     localparam int SPACING_SFU      = 24;  // dispatch_pkg::SFU_OCCUPANCY —
                                            // groups(16) + pipe depth(8)
@@ -93,6 +91,12 @@ package issue_pkg;
     // second DIV in that gap, so it is exact (spec §4.3).
     localparam int DIV_TRAVEL_WINDOW = 5;
 
+    // ---- §4.3 occupancy-cap defaults ----------------------------------------
+    localparam int LDST_FIFO_ENTRIES = 4;    // lsu_cluster.FIFO_ENTRIES
+    localparam int SMEM_FIFO_DEPTH   = 4;    // smem_pkg::FIFO_DEPTH
+    localparam int TENSOR_FIFO_DEPTH = 128;  // tensor_pkg::TENSOR_FIFO_DEPTH
+    localparam int COPY_FIFO_DEPTH   = 16;   // copy_engine.FIFO_DEPTH
+
     // ---- the instruction-buffer head entry (spec §4.2/§4.3) ----------------
     // The head face is two entries per warp (hd0 head, hd1 behind it): ELIG evaluates both
     // so one warp can issue every cycle through the three-rank issue path. One pop advances
@@ -100,7 +104,6 @@ package issue_pkg;
     // is a dispatch_bundle_t minus `warp` and `active_mask`, plus the static prediction
     // and pre-decoded class flags that keep decoders out of the eligibility cone.
     typedef struct packed {
-        // --- dispatch_bundle_t's fields, minus warp and active_mask ---------
         logic [31:0]       pc;
         logic [UNIT_W-1:0] unit;    // dispatch_pkg::exec_unit_e by value
         logic [OP_W-1:0]   op;      // the unit-local operation select

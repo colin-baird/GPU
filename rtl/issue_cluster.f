@@ -5,13 +5,14 @@
 # (warp_scheduler.f, scoreboard.f, opcol.f, gprf_file.f, wb_arbiter.f,
 # alu_unit.f, divide_unit.f), deduped, plus the node. The only prim is
 # gprf_file's prim_ram_sdp (64 bank replicas = the cluster's whole storage);
-# the commons are the scheduler's prio_lowest_oh and the pipe_delay this node
-# puts on the TMEM row sideband.
+# the commons are the scheduler's prio_lowest_oh and rr_ptr and the pipe_delay
+# this node puts on the TMEM row sideband.
 core/dispatch_pkg.sv
 core/issue_pkg.sv
 prim/prim_ram_sdp.sv
 common/prio_lowest_oh.sv
 common/pipe_delay.sv
+common/rr_ptr.sv
 core/gprf_file.sv
 core/opcol.sv
 core/wb_arbiter.sv

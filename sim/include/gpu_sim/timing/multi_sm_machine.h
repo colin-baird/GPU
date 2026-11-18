@@ -6,13 +6,14 @@
 #include "gpu_sim/timing/gbar_sync_node.h"
 #include "gpu_sim/timing/machine_fabric.h"
 #include "gpu_sim/timing/memory_interface.h"
-#include "gpu_sim/timing/timing_model.h"
 
 #include <cstdint>
 #include <memory>
 #include <vector>
 
 namespace gpu_sim {
+
+class TimingModel;
 
 // One SM of a lockstep multi-SM machine: its timing model, the functional
 // model it executes, the external-memory port the driver built for it (the

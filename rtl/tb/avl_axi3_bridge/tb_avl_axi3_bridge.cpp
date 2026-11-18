@@ -48,6 +48,7 @@
 
 #include "avalon_slave.h"
 #include "axi3_slave.h"
+#include "plane_bits.h"
 
 #include <array>
 #include <cstdint>
@@ -60,6 +61,7 @@
 namespace {
 
 using rtl_tb::Axi3Config;
+using rtl_tb::Axi3PortView;
 using rtl_tb::Axi3Slave;
 using rtl_tb::kAvlWords;
 using rtl_tb::kBeatBytes;
@@ -73,6 +75,70 @@ constexpr uint32_t kLineBytes = static_cast<uint32_t>(kBeats) * kBeatBytes;
 constexpr uint32_t kMaxOutstandingWr = 16;  // the DUT default
 constexpr std::size_t kMaxReadIds = 20;     // lsu_pkg::MAX_READ_IDS
 
+// The DUT's AXI3 face is two packed structs (bus_pkg::axi3_req_t and
+// axi3_rsp_t). The slave model binds scalar names, so the bench copies the
+// struct into an Axi3PortView after every eval and the slave's drives back
+// before the next. A struct packs its last member at bit 0.
+constexpr uint32_t kAxiAddrW = 34;  // bus_pkg::AXI3_ADDR_W
+constexpr uint32_t kAxiIdW = 6;     // bus_pkg::AXI3_ID_W
+
+struct BitCursor {
+    uint32_t* w;
+    uint32_t pos = 0;
+
+    uint64_t get(uint32_t n) {
+        const uint64_t v = rtl_tb::get_bits(w, pos, n);
+        pos += n;
+        return v;
+    }
+    void put(uint32_t n, uint64_t v) {
+        for (uint32_t i = 0; i < n; i++, pos++) {
+            const uint32_t bit = 1u << (pos % 32);
+            w[pos / 32] = ((v >> i) & 1u) ? (w[pos / 32] | bit) : (w[pos / 32] & ~bit);
+        }
+    }
+};
+
+// axi3_ax_t, from bit 0: id, burst, size, len, addr.
+void get_ax(BitCursor& c, uint8_t& id, uint8_t& burst, uint8_t& size, uint8_t& len,
+            uint64_t& addr) {
+    id = static_cast<uint8_t>(c.get(kAxiIdW));
+    burst = static_cast<uint8_t>(c.get(2));
+    size = static_cast<uint8_t>(c.get(3));
+    len = static_cast<uint8_t>(c.get(4));
+    addr = c.get(kAxiAddrW);
+}
+
+void pull_req(Vavl_axi3_bridge& dut, Axi3PortView& v) {
+    BitCursor c{dut.axi_req.data()};
+    v.axi_bready = static_cast<uint8_t>(c.get(1));
+    v.axi_rready = static_cast<uint8_t>(c.get(1));
+    v.axi_wid = static_cast<uint8_t>(c.get(kAxiIdW));
+    v.axi_wlast = static_cast<uint8_t>(c.get(1));
+    v.axi_wstrb = static_cast<uint32_t>(c.get(32));
+    for (int i = 0; i < kAvlWords; i++) v.axi_wdata[i] = static_cast<uint32_t>(c.get(32));
+    v.axi_wvalid = static_cast<uint8_t>(c.get(1));
+    get_ax(c, v.axi_awid, v.axi_awburst, v.axi_awsize, v.axi_awlen, v.axi_awaddr);
+    v.axi_awvalid = static_cast<uint8_t>(c.get(1));
+    get_ax(c, v.axi_arid, v.axi_arburst, v.axi_arsize, v.axi_arlen, v.axi_araddr);
+    v.axi_arvalid = static_cast<uint8_t>(c.get(1));
+}
+
+void push_rsp(Vavl_axi3_bridge& dut, const Axi3PortView& v) {
+    BitCursor c{dut.axi_rsp.data()};
+    c.put(kAxiIdW, v.axi_bid);
+    c.put(2, v.axi_bresp);
+    c.put(1, v.axi_bvalid);
+    c.put(kAxiIdW, v.axi_rid);
+    c.put(1, v.axi_rlast);
+    c.put(2, v.axi_rresp);
+    for (int i = 0; i < kAvlWords; i++) c.put(32, v.axi_rdata[i]);
+    c.put(1, v.axi_rvalid);
+    c.put(1, v.axi_wready);
+    c.put(1, v.axi_awready);
+    c.put(1, v.axi_arready);
+}
+
 struct PendingRead {
     uint32_t addr = 0;
     std::array<uint32_t, kLineWords> want{};  // expected at acceptance
@@ -81,7 +147,8 @@ struct PendingRead {
 class Bench {
 public:
     Vavl_axi3_bridge dut;
-    Axi3Slave<Vavl_axi3_bridge> slave;
+    Axi3PortView view;
+    Axi3Slave<Axi3PortView> slave;
 
     // Slow-domain golden state.
     std::deque<PendingRead> issue_order;
@@ -94,7 +161,7 @@ public:
 
     bool avl_accepted = false;  // sampled at the most recent slow edge
 
-    explicit Bench(const Axi3Config& cfg) : slave(dut, cfg) {
+    explicit Bench(const Axi3Config& cfg) : slave(view, cfg) {
         dut.avl_read = 0;
         dut.avl_write = 0;
         dut.avl_address = 0;
@@ -110,11 +177,17 @@ public:
         dut.axi_rst_n = 0;
         dut.clk = 0;
         dut.axi_clk = 0;
-        dut.eval();
+        eval();
         for (int i = 0; i < 8 * static_cast<int>(kSlowPeriod); i++) tick(false);
         dut.rst_n = 1;
         dut.axi_rst_n = 1;
+        eval();
+    }
+
+    void eval() {
+        push_rsp(dut, view);
         dut.eval();
+        pull_req(dut, view);
     }
 
     // One time tick: advances both square waves, runs each domain's TB
@@ -127,7 +200,7 @@ public:
         const bool fast_rise = fast_new && !fast_q_;
 
         if (live && fast_rise) slave.drive();
-        dut.eval();
+        eval();
 
         if (live && slow_rise) sample_slow();
         if (live && fast_rise) {
@@ -139,7 +212,7 @@ public:
         dut.axi_clk = fast_new ? 1 : 0;
         slow_q_ = slow_new;
         fast_q_ = fast_new;
-        dut.eval();
+        eval();
 
         if (live && fast_rise) slave.post_edge();
     }

@@ -9,5 +9,6 @@
 core/lsu_pkg.sv
 prim/prim_ram_mlab.sv
 common/fifo_mlab.sv
+common/skid_reg.sv
 core/mem_port_link_far.sv
 core/mem_port_link.sv

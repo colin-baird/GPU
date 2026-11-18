@@ -204,11 +204,7 @@ void ALUUnit::commit() {
     // Applied every cycle, ahead of the freeze gate: the walk advance gates itself in
     // evaluate(), while an arm, a slot grant or a resolve count must land even on a frozen
     // cycle.
-    walk_left_.commit();
-    walk_switch_.commit();
-    walk_pc_.commit();
-    slot_valid_.commit();
-    slot_pc_.commit();
+    commit_ungated();
     const ResolveCounts& counts = resolve_counts_.value();
     stats_.divergent_branches += counts.divergent_branches;
     stats_.branch_predictions += counts.branch_predictions;
@@ -241,12 +237,6 @@ void ALUUnit::reset() {
     accepted_this_tick_.reset();
     processed_this_cycle_.reset();
     frozen_this_cycle_.reset();
-    // Not enrolled in register_state.
-    walk_left_.reset();
-    walk_switch_.reset();
-    walk_pc_.reset();
-    slot_valid_.reset();
-    slot_pc_.reset();
 }
 
 bool ALUUnit::branch_mispredicted(const DispatchInput& input) {

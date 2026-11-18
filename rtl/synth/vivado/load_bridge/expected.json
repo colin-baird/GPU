@@ -1,32 +1,13 @@
 {
-  "impl_status": {
-    "eq": "Successful",
-    "expect": "The gate every job carries. OOC has no pin limit for the 512-bit AXI4 write face plus the two broadcast load faces, so anything but Successful means the RTL did not survive Vivado's frontend -- the portability finding this tier exists to produce.  ROUND 1 HARVESTED 2026-08-31 (vv-load-bridge, xcku5p-ffvb676-2-e, ooc, 3 threads, no physopt): Successful -- 0 unrouted nets, 0 routing errors. The window's RTL survives a second front end on first submission."
+  "checks": {
+    "impl_status": {"eq": "Successful"},
+    "bram_tile": {"eq": 0},
+    "uram": {"eq": 0},
+    "lut_mem": {"eq": 0},
+    "dsp": {"eq": 0},
+    "worst_setup_slack_ns": {"ge": 0},
+    "lut": {},
+    "ff": {}
   },
-  "bram_tile": {
-    "eq": 0,
-    "expect": "Design rule, and the primary question of this job. The image-load window declares NO storage wrapper: it takes 512-bit dma beats and unpacks each into a sequence of word writes on the broadcast im_*/tl_* faces, which is a beat register, a word counter and a select network. The instruction and lookup-table memories it writes into are somebody else's storage, below this boundary. A nonzero tile count means the beat staging inferred a RAM behind the design's back.  ROUND 1 HARVESTED 2026-08-31 (vv-load-bridge, xcku5p-ffvb676-2-e, ooc, 3 threads, no physopt): 0, as the rule requires. The beat staging inferred nothing."
-  },
-  "uram": {
-    "eq": 0,
-    "expect": "Design rule, as on every probe in this flow. Nonzero means inferred storage the design never asked for.  ROUND 1 HARVESTED 2026-08-31 (vv-load-bridge, xcku5p-ffvb676-2-e, ooc, 3 threads, no physopt): 0, as the rule requires."
-  },
-  "lut_mem": {
-    "eq": 0,
-    "expect": "Design rule, and the row most likely to move. SRL ABSORPTION is the realistic mechanism, not RAM inference: Vivado pulls reset-free flop chains into SRL16E/SRLC32E and counts them in this row, and it does so far more readily than Quartus infers MLABs -- 632 such primitives appeared across the whole SM. A 512-bit beat register held across a multi-cycle unpack is the shape that invites it. Nonzero is a finding; the portable opt-out if it ever matters is (* shreg_extract = \"no\" *), which the tree has not spent anywhere yet.  ROUND 1 HARVESTED 2026-08-31 (vv-load-bridge, xcku5p-ffvb676-2-e, ooc, 3 threads, no physopt): 0, as the rule requires -- and the SRL-absorption mechanism the prose named did NOT fire. The 512-bit beat register is held across a multi-cycle unpack, which is exactly the shape that invites an SRL16E, but it carries a reset and stays flops (see the ff row, which accounts for it in full). No (* shreg_extract = \"no\" *) is owed here."
-  },
-  "dsp": {
-    "eq": 0,
-    "expect": "Design rule: the unit's arithmetic is a word counter and an address increment. A DSP48E2 means arithmetic was inferred that should not have been.  ROUND 1 HARVESTED 2026-08-31 (vv-load-bridge, xcku5p-ffvb676-2-e, ooc, 3 threads, no physopt): 0, as the rule requires. The word counter and address increment cost 3 CARRY8 and no DSP48E2."
-  },
-  "worst_setup_slack_ns": {
-    "ge": 0,
-    "expect": "ONE CLOCK: clk at 4.000 ns = 250 MHz, the F2 deployment shell clock (clk_main_a0) via common/clocks_shell.xdc -- the honest question for a unit that exists only in the F2 build. Rule 7's Quartus/A6 authority does not reach it and a 150 MHz figure would be measuring nothing anyone will run. A 512-bit beat register feeding a word-select network is one mux level deep, so 250 MHz on a -2 part is not expected to be news; the row is a gate only because a negative number on a design this shallow would name something structural worth knowing before the composed cl_core fit meets it at placement distance.  ROUND 1 HARVESTED 2026-08-31 (vv-load-bridge, xcku5p-ffvb676-2-e, ooc, 3 threads, no physopt): +2.264 ns setup / +0.046 ns hold at 4.000 ns (250 MHz), 0 of 752 endpoints failing, pulse width clean. Not news, as pre-registered: one mux level between registered faces."
-  },
-  "lut": {
-    "expect": "Measured, no bracket; no Quartus counterpart exists (Vivado-only unit). Expectation of SHAPE: the cost is the word-select mux over the 512-bit beat (16 x 32-bit words) plus the AXI4 write-face handshake and the legality decode -- order 500-1,500 LUTs. Dramatically more means a broadcast fan-out replicated into logic rather than wires.  ROUND 1 HARVESTED 2026-08-31 (vv-load-bridge, xcku5p-ffvb676-2-e, ooc, 3 threads, no physopt): 204, all logic, 3 CARRY8 -- WELL BELOW the 500-1,500 prediction, which was generous. 204 is the honest cost of the shape: a 16:1 select over 32-bit words out of the 512-bit beat is ~32 x 5 LUTs, and the AXI4 handshake and legality decode are the small remainder. The prediction over-counted by assuming the broadcast fan-out would cost logic; it is wires. Nothing was trimmed to get here -- the ff row confirms the beat register is present in full."
-  },
-  "ff": {
-    "expect": "Measured, no bracket, and the row to read BEFORE quoting the LUT number. Expectation: the 512-bit beat register dominates (~512), plus the word counter, the destination address register, the AXI id/response registers and the four always_ff blocks' small state -- order 600-900. A shortfall well under 512 means the beat register was absorbed into SRLs (cross-check lut_mem) or partly trimmed because a slice of the beat has no reader.  ROUND 1 HARVESTED 2026-08-31 (vv-load-bridge, xcku5p-ffvb676-2-e, ooc, 3 threads, no physopt): 674 -- inside the 600-900 estimate, and the 512-bit beat register accounts for the bulk of it, with the word counter, destination address register and AXI id/response state the remainder. No shortfall under 512, so neither SRL absorption nor a trimmed beat slice occurred."
-  }
+  "note": "V10: no storage wrapper, so every storage and DSP row is zero; slack is a sanity gate. Record and reasons: README.md, probe V10."
 }

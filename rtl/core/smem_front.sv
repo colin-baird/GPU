@@ -18,12 +18,11 @@
 //   the stall (§4.7), so one meta push is one entry.
 //
 // Parameter limits: BEAT_LANES splits LANES into at least two beats; FIFO_DEPTH equals
-// smem_unit's queue depth; META_W and BEAT_REC_W equal their derivations (guards below).
+// smem_unit's queue depth; LANES and DEST_W are lsu_pkg's; META_W and BEAT_REC_W equal their
+// derivations (guards below).
 //
-// Meta record, the layout lsu_agen and lsu_addr_fifo also define (a change to one is a
-// change to all three; the META_*_LSB localparams are this copy):
-//   [31:0] mask -> active_mask    [32] signed, [34:33] size -> dropped (§2.4 word-only)
-//   [35] is_store -> !is_load     [40:36] dest -> dest    [43:41] warp -> warp
+// Meta record {warp, lsu_pkg::agen_meta_t}: mask -> active_mask, is_store -> !is_load,
+// dest and warp pass through; is_signed and size are dropped (§2.4 word-only).
 // Beat record: lane j's address at [j*WORD_W +: WORD_W], its store word BEAT_LANES*WORD_W
 // above that.
 //
@@ -49,7 +48,7 @@ module smem_front #(
     parameter int unsigned FIFO_DEPTH = smem_pkg::FIFO_DEPTH,
     // Derived record widths, as `lsu_cluster` declares them; guards pin them below.
     parameter int unsigned BEAT_REC_W = 2 * BEAT_LANES * WORD_W,
-    parameter int unsigned META_W     = LANES + 1 + 2 + 1 + DEST_W + WARP_W
+    parameter int unsigned META_W     = lsu_pkg::AGEN_META_W + WARP_W
 ) (
     input  logic                            clk,
     input  logic                            rst_n,
@@ -84,20 +83,13 @@ module smem_front #(
     localparam logic [OCC_W-1:0] OCC_ONE   = OCC_W'(1);
     localparam logic [OCC_W-1:0] OCC_DEPTH = OCC_W'(FIFO_DEPTH);
 
-    // The meta record's field positions (header table).
-    localparam int unsigned META_MASK_LSB   = 0;
-    localparam int unsigned META_SIGNED_LSB = META_MASK_LSB + LANES;
-    localparam int unsigned META_SIZE_LSB   = META_SIGNED_LSB + 1;
-    localparam int unsigned META_STORE_LSB  = META_SIZE_LSB + 2;
-    localparam int unsigned META_DEST_LSB   = META_STORE_LSB + 1;
-    localparam int unsigned META_WARP_LSB   = META_DEST_LSB + DEST_W;
-    localparam int unsigned META_TOTAL_W    = META_WARP_LSB + WARP_W;
-
     // ---- elaboration guards ------------------------------------------------
     localparam int BAD_BEAT_LANES = ((BEAT_LANES == 0)
                                      || ((LANES % BEAT_LANES) != 0)
                                      || (BEATS < 2)) ? 1 : 0;
-    localparam int BAD_META_W     = (META_W != META_TOTAL_W) ? 1 : 0;
+    localparam int BAD_META_W     = (META_W != lsu_pkg::AGEN_META_W + WARP_W) ? 1 : 0;
+    localparam int BAD_META_GEOM  = ((LANES != lsu_pkg::LANES)
+                                     || (DEST_W != lsu_pkg::DEST_W)) ? 1 : 0;
     localparam int BAD_BEAT_REC_W = (BEAT_REC_W != (2 * BEAT_BITS)) ? 1 : 0;
     localparam int BAD_ENTRY_W    = (smem_pkg::FIFO_ENTRY_W
                                      != (WARP_W + DEST_W + 1 + LANES
@@ -114,6 +106,9 @@ module smem_front #(
     end
     if (BAD_ENTRY_W != 0) begin : g_entry_w_guard
         smem_front_entry_geometry_must_match_the_scratchpad_package u_static_assert ();
+    end
+    if (BAD_META_GEOM != 0) begin : g_meta_geom_guard
+        smem_front_lanes_and_dest_width_must_match_the_meta_record_struct u_static_assert ();
     end
     endgenerate
 
@@ -185,12 +180,15 @@ module smem_front #(
         end
     end
 
+    lsu_pkg::agen_meta_t meta_fields;
+    assign meta_fields = s_meta_data_q[lsu_pkg::AGEN_META_W-1:0];
+
     // Packed in smem_fifo_entry_t's field declaration order, MSB first.
     logic [smem_pkg::FIFO_ENTRY_W-1:0] entry_d;
-    assign entry_d = {s_meta_data_q[META_WARP_LSB +: WARP_W],
-                      s_meta_data_q[META_DEST_LSB +: DEST_W],
-                      !s_meta_data_q[META_STORE_LSB],
-                      s_meta_data_q[META_MASK_LSB +: LANES],
+    assign entry_d = {s_meta_data_q[META_W-1 -: WARP_W],
+                      meta_fields.dest,
+                      !meta_fields.is_store,
+                      meta_fields.mask,
                       entry_addr,
                       entry_data};
 
@@ -235,7 +233,6 @@ module smem_front #(
     /* verilator lint_off UNUSEDSIGNAL */
     logic unused_meta;
     /* verilator lint_on UNUSEDSIGNAL */
-    assign unused_meta = ^{s_meta_data_q[META_SIGNED_LSB],
-                           s_meta_data_q[META_SIZE_LSB +: 2]};
+    assign unused_meta = ^{meta_fields.is_signed, meta_fields.size};
 
 endmodule

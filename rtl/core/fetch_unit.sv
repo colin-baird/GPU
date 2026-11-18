@@ -137,9 +137,7 @@ module fetch_unit #(
     localparam int unsigned PGRP  = 3;
     localparam int unsigned PGRPS = (NUM_WARPS + PGRP - 1) / PGRP;
 
-    localparam logic [WARP_W:0]   RR_ONE = 1;
-    localparam logic [WARP_W:0]   NW_X   = (WARP_W+1)'(NUM_WARPS);
-    localparam logic [WARP_W-1:0] NW_S   = WARP_W'(NUM_WARPS);
+    localparam logic [WARP_W:0] NW_X = (WARP_W+1)'(NUM_WARPS);
 
     genvar gw;
     genvar gg;
@@ -153,8 +151,11 @@ module fetch_unit #(
     logic [NUM_WARPS-1:0][31:0]           nxt_q;
     // Per-warp eligibility for this cycle, computed last cycle.
     logic [NUM_WARPS-1:0]                 elig_q;
-    // The round-robin pointer.
+    // The round-robin pointer (`u_rr`).
+    // UNUSEDSIGNAL waiver: only the bound SVA reads it.
+    /* verilator lint_off UNUSEDSIGNAL */
     logic [WARP_W-1:0]                    rr_q;
+    /* verilator lint_on UNUSEDSIGNAL */
     // pblk_q[w][g]: some warp of group g is eligible and precedes w in this cycle's scan.
     logic [NUM_WARPS-1:0][PGRPS-1:0]      pblk_q;
     // The two transients one cycle later: the second cycle of each doom window.
@@ -183,9 +184,6 @@ module fetch_unit #(
     // Arrival rank: raw capture
     // =========================================================================
 
-    localparam logic [6:0] OPC_JAL    = 7'b1101111;
-    localparam logic [6:0] OPC_BRANCH = 7'b1100011;
-
     // The word and sideband flops take `im_rdata_q` and the sideband through no logic.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -206,10 +204,9 @@ module fetch_unit #(
     logic arr_taken_raw;
 
     assign arr_taken_raw =
-        ((im_rdata_q[6:0] == OPC_BRANCH)
-         && (im_rdata_q[14:12] != 3'h2) && (im_rdata_q[14:12] != 3'h3)
+        ((im_rdata_q[6:0] == rv_pkg::OPC_BRANCH) && rv_pkg::br_f3_ok(im_rdata_q[14:12])
          && im_rdata_q[31])
-        || (im_rdata_q[6:0] == OPC_JAL);
+        || (im_rdata_q[6:0] == rv_pkg::OPC_JAL);
 
     // no-reset: arr_word_q / arr_pc_q / arr_taken_raw_q are consumed only
     // through terms qualified by arr_valid_q (reset) — the taken verdict, the
@@ -233,16 +230,13 @@ module fetch_unit #(
     // A taken word is a JAL or a backward branch; this picks which immediate the target uses.
     logic arr_is_jal;
 
-    assign arr_is_jal = (arr_opcode == OPC_JAL);
+    assign arr_is_jal = (arr_opcode == rv_pkg::OPC_JAL);
 
-    // The B- and J-format immediates (§2.1), byte-scaled.
     logic [31:0] arr_imm_b;
     logic [31:0] arr_imm_j;
 
-    assign arr_imm_b = {{19{arr_word_q[31]}}, arr_word_q[31], arr_word_q[7],
-                        arr_word_q[30:25], arr_word_q[11:8], 1'b0};
-    assign arr_imm_j = {{11{arr_word_q[31]}}, arr_word_q[31], arr_word_q[19:12],
-                        arr_word_q[20], arr_word_q[30:21], 1'b0};
+    assign arr_imm_b = rv_pkg::imm_b(arr_word_q[31:7]);
+    assign arr_imm_j = rv_pkg::imm_j(arr_word_q[31:7]);
 
     // §4.2's policy: a backward conditional branch (sign bit set) is taken, a forward one is
     // not; JAL is taken; JALR, SETRPC, JOIN and every other word fall through. BRANCH funct3
@@ -537,17 +531,23 @@ module fetch_unit #(
     // =========================================================================
     // Round-robin pointer and scan order (§4.2)
     // =========================================================================
-    // The pointer advances every cycle, hold and skip included (§4.2); wrap-safe for a
-    // non-power-of-two NUM_WARPS. prio_d[w][v]: v precedes w in next cycle's scan order.
-    logic [WARP_W:0]                     rr_sum;
-    logic [WARP_W-1:0]                   rr_wrap;
+    // The pointer advances every cycle, hold and skip included (§4.2). prio_d[w][v]: v precedes
+    // w in next cycle's scan order.
     logic [WARP_W-1:0]                   rr_d;
     logic [NUM_WARPS-1:0][WARP_W:0]      pos_d;
     logic [NUM_WARPS-1:0][NUM_WARPS-1:0] prio_d;
 
-    assign rr_sum  = {1'b0, rr_q} + RR_ONE;
-    assign rr_wrap = rr_sum[WARP_W-1:0] - NW_S;
-    assign rr_d    = (rr_sum >= NW_X) ? rr_wrap : rr_sum[WARP_W-1:0];
+    rr_ptr #(
+        .N       (NUM_WARPS),
+        .W       (WARP_W)
+    ) u_rr (
+        .clk     (clk),
+        .rst_n   (rst_n),
+        .adv     (1'b1),
+        .clr     (1'b0),
+        .ptr_q   (rr_q),
+        .ptr_adv (rr_d)
+    );
 
     // Each warp's scan position next cycle, (w - rr_d) mod NUM_WARPS, one bit wider than an index.
     always_comb begin
@@ -565,11 +565,6 @@ module fetch_unit #(
                 prio_d[w][v] = (pos_d[v] < pos_d[w]);
             end
         end
-    end
-
-    always_ff @(posedge clk) begin
-        if (!rst_n) rr_q <= '0;
-        else        rr_q <= rr_d;
     end
 
     // =========================================================================

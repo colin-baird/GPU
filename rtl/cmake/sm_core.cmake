@@ -17,6 +17,11 @@ rtl_unit_variant(reconv_stack_shallow reconv_stack -GDEPTH=4)
 rtl_unit_variant(fetch_unit_depth2 fetch_unit -GIB_DEPTH=2)
 # A 4-lane AGEN cadence doubles the shift chain.
 rtl_unit_variant(smem_front_narrow_beat smem_front -GBEAT_LANES=4)
+# The whole SM off its default geometry: a shallow tensor FIFO, and the single
+# writeback-stall replica, the other legal STALL_REPL. NUM_WARPS is fixed by
+# the packages, whose elaboration guards reject a top-level override.
+rtl_unit_variant(sm_top_tensor_fifo_depth8 sm_top -GTENSOR_FIFO_DEPTH=8)
+rtl_unit_variant(sm_top_stall_repl1 sm_top -GSTALL_REPL=1)
 
 if(NOT RTL_TBS)
     return()

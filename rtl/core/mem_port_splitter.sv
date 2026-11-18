@@ -131,11 +131,8 @@ module mem_port_splitter #(
     localparam int unsigned BF_DEPTH = RESP_FIFO_LINES * BEATS;
     localparam int unsigned WR_CNT_W = $clog2(MAX_OUTSTANDING_WR + 1);
 
-    // Width-pinned constants in the mem_bus_wrapper idiom: apostrophe casts
-    // are outside the frontend-intersection subset outside constant contexts,
-    // so parameters are part-selected.
+    // Width-pinned constants: parameters are part-selected, never cast.
     localparam int unsigned BEATS_M1 = BEATS - 1;
-    localparam logic [BEAT_W-1:0]   BEAT_ONE  = {{(BEAT_W-1){1'b0}}, 1'b1};
     localparam logic [BEAT_W-1:0]   BEAT_LAST = BEATS_M1[BEAT_W-1:0];
     localparam logic [WR_CNT_W-1:0] WR_ONE    = {{(WR_CNT_W-1){1'b0}}, 1'b1};
     localparam logic [WR_CNT_W-1:0] WR_MAX    = MAX_OUTSTANDING_WR[WR_CNT_W-1:0];
@@ -348,13 +345,15 @@ module mem_port_splitter #(
     end
     endgenerate
 
-    always_ff @(posedge clk) begin
-        if (!rst_n) begin
-            up_beat_q <= '0;
-        end else if (bh_admit && bh_write) begin
-            up_beat_q <= (up_beat_q == BEAT_LAST) ? '0 : up_beat_q + BEAT_ONE;
-        end
-    end
+    wrap_counter #(
+        .WIDTH (BEAT_W),
+        .LAST  (BEATS_M1)
+    ) u_up_beat (
+        .clk     (clk),
+        .rst_n   (rst_n),
+        .en      (bh_admit && bh_write),
+        .count_q (up_beat_q)
+    );
 
     // =====================================================================
     // The issue-order record (I1)
@@ -364,13 +363,7 @@ module mem_port_splitter #(
 
     logic            tk_head_valid_q;
     logic [CH_W-1:0] tk_head_data_q;
-    logic            tk_full_q;
     logic            tk_pop;
-
-    // Unread occupancy outputs; at most MAX_READ_IDS reads are outstanding, so
-    // the queue never overflows.
-    logic [$clog2(TICKET_DEPTH+1)-1:0] unused_tk_size_q;
-    logic [$clog2(TICKET_DEPTH+1):0]   unused_tk_pushes_q;
 
     fifo_reg #(
         .WIDTH (CH_W),
@@ -382,15 +375,15 @@ module mem_port_splitter #(
         .push_data    (bh_ch),
         .head_valid_q (tk_head_valid_q),
         .head_data_q  (tk_head_data_q),
-        .full_q       (tk_full_q),
-        .size_q       (unused_tk_size_q),
-        .pushes_q     (unused_tk_pushes_q),
+        // PINCONNECTEMPTY waiver: at most MAX_READ_IDS reads are outstanding.
+        /* verilator lint_off PINCONNECTEMPTY */
+        .full_q       (),
+        .size_q       (),
+        .pushes_q     (),
+        /* verilator lint_on PINCONNECTEMPTY */
         .pop          (tk_pop),
         .stall        (1'b0)
     );
-
-    logic unused_tk_sink;
-    assign unused_tk_sink = tk_full_q && (|unused_tk_size_q) && (|unused_tk_pushes_q);
 
     // =====================================================================
     // Per-channel beat FIFOs and the presenter
@@ -405,10 +398,6 @@ module mem_port_splitter #(
         localparam int unsigned HC_I  = gc;
         localparam logic [CH_W-1:0] HC_ID = HC_I[CH_W-1:0];
 
-        logic bf_full_q;
-        logic [$clog2(BF_DEPTH+1)-1:0] unused_bf_size_q;
-        logic [$clog2(BF_DEPTH+1):0]   unused_bf_pushes_q;
-
         fifo_ram #(
             .WIDTH (DATA_W),
             .DEPTH (BF_DEPTH)
@@ -419,16 +408,15 @@ module mem_port_splitter #(
             .push_data    (ch_readdata[gc]),
             .head_valid_q (bf_head_valid_q[gc]),
             .head_data_q  (bf_head_data_q[gc]),
-            .full_q       (bf_full_q),
-            .size_q       (unused_bf_size_q),
-            .pushes_q     (unused_bf_pushes_q),
+            // PINCONNECTEMPTY waiver: BF_DEPTH holds MAX_READ_IDS reads' beats.
+            /* verilator lint_off PINCONNECTEMPTY */
+            .full_q       (),
+            .size_q       (),
+            .pushes_q     (),
+            /* verilator lint_on PINCONNECTEMPTY */
             .pop          (bf_pop[gc]),
             .stall        (1'b0)
         );
-
-        logic unused_bf_sink;
-        assign unused_bf_sink = bf_full_q && (|unused_bf_size_q)
-                                && (|unused_bf_pushes_q);
 
         assign hd_oh[gc] = (tk_head_data_q == HC_ID);
     end
@@ -463,15 +451,20 @@ module mem_port_splitter #(
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             pres_valid_q <= 1'b0;
-            pres_beat_q  <= '0;
         end else begin
             pres_valid_q <= pres_take;
-            if (pres_take) begin
-                pres_beat_q <= (pres_beat_q == BEAT_LAST) ? '0
-                                                         : pres_beat_q + BEAT_ONE;
-            end
         end
     end
+
+    wrap_counter #(
+        .WIDTH (BEAT_W),
+        .LAST  (BEATS_M1)
+    ) u_pres_beat (
+        .clk     (clk),
+        .rst_n   (rst_n),
+        .en      (pres_take),
+        .count_q (pres_beat_q)
+    );
 
     // no-reset: pres_data_q is only consumed when pres_valid_q (reset) is set.
     always_ff @(posedge clk) begin

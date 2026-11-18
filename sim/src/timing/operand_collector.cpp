@@ -29,14 +29,7 @@ void OperandCollector::evaluate() {
     if (!busy_.next()) return;
 
     // Single-cycle gather (spec §4.4): the slot is free again next cycle.
-    DispatchInput out;
-    out.decoded = instr_.next().decoded;
-    out.trace = instr_.next().trace;
-    out.warp_id = instr_.next().warp_id;
-    out.pc = instr_.next().pc;
-    out.prediction = instr_.next().prediction;
-    out.smem_wb_deadline = instr_.next().smem_wb_deadline;
-    output_.set_next(out);
+    output_.set_next(instr_.next());
     busy_.set_next(false);
 }
 

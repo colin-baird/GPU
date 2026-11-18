@@ -2,7 +2,9 @@
 # Harvest a finished Vivado probe job's reports and run the assertion.
 # Usage: harvest.sh <job> <rev> <expected.json>
 #   e.g. harvest.sh vv-alu-unit alu_unit alu_unit/expected.json
-# Reports land in results/<job>/ (gitignored).
+# Reports land in results/<job>/ (gitignored) beside the job's provenance.txt
+# and a summary.json; the verdict row goes to the tracked results_index.tsv,
+# which a dirty or missing provenance leaves alone unless VV_INDEX_ALLOW_DIRTY=1.
 #
 # READ-ONLY ON THE WORKER, AND MECHANICALLY REFUSED UNTIL THE FLOW IS DONE --
 # the same three mechanisms the Quartus harvest uses, for the same reasons:
@@ -52,7 +54,7 @@ esac
 # The previous round is stamped with ITS OWN time (the metrics file's mtime),
 # so the directory name names the round it holds. Only this probe's artifact
 # set rotates; unrelated files parked in the results dir stay where they are.
-if [ -n "$(find "${DEST}" -maxdepth 1 -type f \( -name "${REV}.*" -o -name run.log -o -name .flow.done \) -print -quit)" ]; then
+if [ -n "$(find "${DEST}" -maxdepth 1 -type f \( -name "${REV}.*" -o -name run.log -o -name .flow.done -o -name provenance.txt -o -name summary.json \) -print -quit)" ]; then
     if [ -f "${DEST}/${REV}.metrics.txt" ]; then
         STAMP=$(date -u -r "${DEST}/${REV}.metrics.txt" +%Y%m%dT%H%M%SZ)
     else
@@ -60,7 +62,7 @@ if [ -n "$(find "${DEST}" -maxdepth 1 -type f \( -name "${REV}.*" -o -name run.l
     fi
     rm -rf "${DEST}"/prev-*
     mkdir -p "${DEST}/prev-${STAMP}"
-    find "${DEST}" -maxdepth 1 -type f \( -name "${REV}.*" -o -name run.log -o -name .flow.done \) \
+    find "${DEST}" -maxdepth 1 -type f \( -name "${REV}.*" -o -name run.log -o -name .flow.done -o -name provenance.txt -o -name summary.json \) \
         -exec mv -t "${DEST}/prev-${STAMP}/" {} +
     echo "previous round set aside in results/${JOB}/prev-${STAMP}/"
 fi
@@ -72,4 +74,7 @@ python3 "${HERE}/common/parse_vivado.py" \
     --metrics "${DEST}/${REV}.metrics.txt" \
     --util    "${DEST}/${REV}.util.rpt" \
     --route   "${DEST}/${REV}.route.rpt" \
-    --expected "${HERE}/${EXPECTED}"
+    --expected "${HERE}/${EXPECTED}" \
+    --job "${JOB}" --provenance "${DEST}/provenance.txt" \
+    --summary "${DEST}/summary.json" --index "${HERE}/results_index.tsv" \
+    ${VV_INDEX_ALLOW_DIRTY:+--allow-dirty}

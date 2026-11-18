@@ -154,6 +154,10 @@ module cl_core #(
                                   (CH_SEL_LSB + $clog2(NUM_CHANNELS) != 31))) ? 1 : 0;
     localparam int BAD_HOLD   = (RST_HOLD_CYCLES < LINK_STAGES + 2) ? 1 : 0;
     localparam int BAD_SETTLE = (SETTLE_CYCLES <= 2 * (LINK_STAGES + 1)) ? 1 : 0;
+    localparam int BAD_BUS    = ((AXI_ADDR_W != bus_pkg::AXI3_ADDR_W) ||
+                                 (AXI_ID_W != bus_pkg::AXI3_ID_W) ||
+                                 (bus_pkg::AXI3_DATA_W != lsu_pkg::AVL_DATA_W) ||
+                                 (bus_pkg::AXI3_STRB_W != lsu_pkg::AVL_BE_W)) ? 1 : 0;
     generate
     if (BAD_REMAP != 0) begin : g_remap_guard
         $error("cl_core: SLICE_REMAP needs the channel field at address bits [30:29]");
@@ -163,6 +167,9 @@ module cl_core #(
     end
     if (BAD_SETTLE != 0) begin : g_settle_guard
         $error("cl_core: SETTLE_CYCLES must exceed the launch round trip, 2 * (LINK_STAGES + 1)");
+    end
+    if (BAD_BUS != 0) begin : g_bus_guard
+        $error("cl_core: the AXI3 port geometry must match bus_pkg");
     end
     endgenerate
 
@@ -193,7 +200,6 @@ module cl_core #(
     logic [31:0]                            tl_data;
 
     // Status planes soc_top → soc_csr.
-    logic [NUM_SMS-1:0][NUM_WARPS-1:0] active_q;
     logic [NUM_SMS-1:0] all_inactive;
     logic [NUM_SMS-1:0] lsu_idle;
     logic [NUM_SMS-1:0] mem_transport_idle;
@@ -216,19 +222,11 @@ module cl_core #(
     logic [NUM_SMS-1:0] dp_valid_q;
     logic [NUM_SMS-1:0] cmt_valid_q;
     logic [NUM_SMS-1:0] gwb_valid_q;
-    logic [NUM_SMS-1:0] gwb_accept;
     logic [NUM_SMS-1:0] swb_valid_q;
-    logic [NUM_SMS-1:0] swb_take;
     logic [NUM_SMS-1:0][dispatch_pkg::NUM_FIXED-1:0] fx_valid;
-    logic [NUM_SMS-1:0][dispatch_pkg::NUM_FIXED-1:0] fx_take;
     logic [NUM_SMS-1:0] dv_valid_q;
     logic [NUM_SMS-1:0] dv_busy_q;
-    logic [NUM_SMS-1:0] dv_take;
     logic [NUM_SMS-1:0][NUM_WARPS-1:0] hd_pop;
-    logic [NUM_SMS-1:0] rdr_valid;
-    logic [NUM_SMS-1:0] rdr_alu_valid;
-    logic [NUM_SMS-1:0] rdr_walk_valid;
-    logic [NUM_SMS-1:0] wb_stall_q;
 
     // The per-SM channel planes between soc_top and the bridges.
     logic [NUM_SMS-1:0][NUM_CHANNELS-1:0]                            ch_read;
@@ -307,36 +305,8 @@ module cl_core #(
     logic [LD_ID_W-1:0]      dat_rid;
 
     // The host window's AXI3 master face, into the shared port's mux.
-    logic                            host_arvalid;
-    logic                            host_arready;
-    logic [AXI_ADDR_W-1:0]           host_araddr;
-    logic [3:0]                      host_arlen;
-    logic [2:0]                      host_arsize;
-    logic [1:0]                      host_arburst;
-    logic [AXI_ID_W-1:0]             host_arid;
-    logic                            host_rvalid;
-    logic                            host_rready;
-    logic [lsu_pkg::AVL_DATA_W-1:0]  host_rdata;
-    logic [1:0]                      host_rresp;
-    logic                            host_rlast;
-    logic [AXI_ID_W-1:0]             host_rid;
-    logic                            host_awvalid;
-    logic                            host_awready;
-    logic [AXI_ADDR_W-1:0]           host_awaddr;
-    logic [3:0]                      host_awlen;
-    logic [2:0]                      host_awsize;
-    logic [1:0]                      host_awburst;
-    logic [AXI_ID_W-1:0]             host_awid;
-    logic                            host_wvalid;
-    logic                            host_wready;
-    logic [lsu_pkg::AVL_DATA_W-1:0]  host_wdata;
-    logic [lsu_pkg::AVL_BE_W-1:0]    host_wstrb;
-    logic                            host_wlast;
-    logic [AXI_ID_W-1:0]             host_wid;
-    logic                            host_bvalid;
-    logic                            host_bready;
-    logic [1:0]                      host_bresp;
-    logic [AXI_ID_W-1:0]             host_bid;
+    bus_pkg::axi3_req_t host_req;
+    bus_pkg::axi3_rsp_t host_rsp;
 
     // ---- The control plane ----
     soc_csr #(
@@ -571,8 +541,6 @@ module cl_core #(
         .ID_W       (LD_ID_W),
         .ADDR_W     (LD_ADDR_W),
         .WIN_BIT    (LD_WIN_BIT),
-        .HBM_ADDR_W (AXI_ADDR_W),
-        .AXI_ID_W   (AXI_ID_W),
         .AXI_ID     (HOST_AXI_ID)
     ) u_host_data (
         .clk         (clk),
@@ -611,36 +579,8 @@ module cl_core #(
         .host_allow  (host_allow),
         .idle        (host_data_idle),
         .port_idle   (host_port_idle),
-        .axi_arvalid (host_arvalid),
-        .axi_arready (host_arready),
-        .axi_araddr  (host_araddr),
-        .axi_arlen   (host_arlen),
-        .axi_arsize  (host_arsize),
-        .axi_arburst (host_arburst),
-        .axi_arid    (host_arid),
-        .axi_rvalid  (host_rvalid),
-        .axi_rready  (host_rready),
-        .axi_rdata   (host_rdata),
-        .axi_rresp   (host_rresp),
-        .axi_rlast   (host_rlast),
-        .axi_rid     (host_rid),
-        .axi_awvalid (host_awvalid),
-        .axi_awready (host_awready),
-        .axi_awaddr  (host_awaddr),
-        .axi_awlen   (host_awlen),
-        .axi_awsize  (host_awsize),
-        .axi_awburst (host_awburst),
-        .axi_awid    (host_awid),
-        .axi_wvalid  (host_wvalid),
-        .axi_wready  (host_wready),
-        .axi_wdata   (host_wdata),
-        .axi_wstrb   (host_wstrb),
-        .axi_wlast   (host_wlast),
-        .axi_wid     (host_wid),
-        .axi_bvalid  (host_bvalid),
-        .axi_bready  (host_bready),
-        .axi_bresp   (host_bresp),
-        .axi_bid     (host_bid)
+        .axi_req     (host_req),
+        .axi_rsp     (host_rsp)
     );
 
     // ---- The machine, on soc_csr's quiesce-gated reset ----
@@ -686,7 +626,6 @@ module cl_core #(
         .avl_readdatavalid      (ch_readdatavalid),
         .avl_readdata           (ch_readdata),
         .avl_wr_complete        (ch_wr_complete),
-        .active_q               (active_q),
         .all_inactive           (all_inactive),
         .lsu_idle               (lsu_idle),
         .mem_transport_idle     (mem_transport_idle),
@@ -709,63 +648,38 @@ module cl_core #(
         .dp_valid_q             (dp_valid_q),
         .cmt_valid_q            (cmt_valid_q),
         .gwb_valid_q            (gwb_valid_q),
-        .gwb_accept             (gwb_accept),
         .swb_valid_q            (swb_valid_q),
-        .swb_take               (swb_take),
         .fx_valid               (fx_valid),
-        .fx_take                (fx_take),
         .dv_valid_q             (dv_valid_q),
         .dv_busy_q              (dv_busy_q),
-        .dv_take                (dv_take),
         .hd_pop                 (hd_pop),
-        .rdr_valid              (rdr_valid),
-        .rdr_alu_valid          (rdr_alu_valid),
-        .rdr_walk_valid         (rdr_walk_valid),
-        .wb_stall_q             (wb_stall_q)
+        // PINCONNECTEMPTY waiver: no consumer here; the harness reads the CSR's join.
+        /* verilator lint_off PINCONNECTEMPTY */
+        .active_q               (),
+        .gwb_accept             (),
+        .swb_take               (),
+        .fx_take                (),
+        .dv_take                (),
+        .rdr_valid              (),
+        .rdr_alu_valid          (),
+        .rdr_walk_valid         (),
+        .wb_stall_q             ()
+        /* verilator lint_on PINCONNECTEMPTY */
     );
 
     // ---- The bridges: one per (SM, channel) ----
-    // Each AXI3 face reaches its port plane directly, except SM 0 channel 0's, which shares its
-    // port with the host data window through hbm_port_mux.
+    // SM 0 channel 0 shares its port with the host data window through hbm_port_mux.
     genvar gs;
     genvar gc;
     generate
     for (gs = 0; gs < NUM_SMS; gs++) begin : g_sm
         for (gc = 0; gc < NUM_CHANNELS; gc++) begin : g_ch
-            logic                            br_arvalid;
-            logic                            br_arready;
-            logic [AXI_ADDR_W-1:0]           br_araddr;
-            logic [3:0]                      br_arlen;
-            logic [2:0]                      br_arsize;
-            logic [1:0]                      br_arburst;
-            logic [AXI_ID_W-1:0]             br_arid;
-            logic                            br_rvalid;
-            logic                            br_rready;
-            logic [lsu_pkg::AVL_DATA_W-1:0]  br_rdata;
-            logic [1:0]                      br_rresp;
-            logic                            br_rlast;
-            logic [AXI_ID_W-1:0]             br_rid;
-            logic                            br_awvalid;
-            logic                            br_awready;
-            logic [AXI_ADDR_W-1:0]           br_awaddr;
-            logic [3:0]                      br_awlen;
-            logic [2:0]                      br_awsize;
-            logic [1:0]                      br_awburst;
-            logic [AXI_ID_W-1:0]             br_awid;
-            logic                            br_wvalid;
-            logic                            br_wready;
-            logic [lsu_pkg::AVL_DATA_W-1:0]  br_wdata;
-            logic [lsu_pkg::AVL_BE_W-1:0]    br_wstrb;
-            logic                            br_wlast;
-            logic [AXI_ID_W-1:0]             br_wid;
-            logic                            br_bvalid;
-            logic                            br_bready;
-            logic [1:0]                      br_bresp;
-            logic [AXI_ID_W-1:0]             br_bid;
+            bus_pkg::axi3_req_t br_req;
+            bus_pkg::axi3_rsp_t br_rsp;
+            bus_pkg::axi3_req_t port_req;
+            bus_pkg::axi3_rsp_t port_rsp;
 
             avl_axi3_bridge #(
-                .AXI_ADDR_W  (AXI_ADDR_W),
-                .AXI_ID_W    (AXI_ID_W),
                 .SLICE_REMAP (SLICE_REMAP)
             ) u_bridge (
                 .clk               (clk),
@@ -785,179 +699,61 @@ module cl_core #(
                 .idle              (bridge_idle[gs][gc]),
                 .axi_err_q         (bridge_err_q[gs][gc]),
                 .slice_base        (slice_base[gs][gc]),
-                .axi_arvalid       (br_arvalid),
-                .axi_arready       (br_arready),
-                .axi_araddr        (br_araddr),
-                .axi_arlen         (br_arlen),
-                .axi_arsize        (br_arsize),
-                .axi_arburst       (br_arburst),
-                .axi_arid          (br_arid),
-                .axi_rvalid        (br_rvalid),
-                .axi_rready        (br_rready),
-                .axi_rdata         (br_rdata),
-                .axi_rresp         (br_rresp),
-                .axi_rlast         (br_rlast),
-                .axi_rid           (br_rid),
-                .axi_awvalid       (br_awvalid),
-                .axi_awready       (br_awready),
-                .axi_awaddr        (br_awaddr),
-                .axi_awlen         (br_awlen),
-                .axi_awsize        (br_awsize),
-                .axi_awburst       (br_awburst),
-                .axi_awid          (br_awid),
-                .axi_wvalid        (br_wvalid),
-                .axi_wready        (br_wready),
-                .axi_wdata         (br_wdata),
-                .axi_wstrb         (br_wstrb),
-                .axi_wlast         (br_wlast),
-                .axi_wid           (br_wid),
-                .axi_bvalid        (br_bvalid),
-                .axi_bready        (br_bready),
-                .axi_bresp         (br_bresp),
-                .axi_bid           (br_bid)
+                .axi_req           (br_req),
+                .axi_rsp           (br_rsp)
             );
 
             if ((gs == 0) && (gc == 0)) begin : g_host_shared
-                hbm_port_mux #(
-                    .AXI_ADDR_W (AXI_ADDR_W),
-                    .AXI_ID_W   (AXI_ID_W)
-                ) u_mux (
-                    .axi_clk     (axi_clk),
-                    .axi_rst_n   (axi_rst_n),
-                    .bridge_idle (bridge_idle[gs][gc]),
+                hbm_port_mux u_mux (
+                    .axi_clk        (axi_clk),
+                    .axi_rst_n      (axi_rst_n),
+                    .bridge_idle    (bridge_idle[gs][gc]),
                     .host_port_idle (host_port_idle),
-                    .b_arvalid   (br_arvalid),
-                    .b_arready   (br_arready),
-                    .b_araddr    (br_araddr),
-                    .b_arlen     (br_arlen),
-                    .b_arsize    (br_arsize),
-                    .b_arburst   (br_arburst),
-                    .b_arid      (br_arid),
-                    .b_rvalid    (br_rvalid),
-                    .b_rready    (br_rready),
-                    .b_rdata     (br_rdata),
-                    .b_rresp     (br_rresp),
-                    .b_rlast     (br_rlast),
-                    .b_rid       (br_rid),
-                    .b_awvalid   (br_awvalid),
-                    .b_awready   (br_awready),
-                    .b_awaddr    (br_awaddr),
-                    .b_awlen     (br_awlen),
-                    .b_awsize    (br_awsize),
-                    .b_awburst   (br_awburst),
-                    .b_awid      (br_awid),
-                    .b_wvalid    (br_wvalid),
-                    .b_wready    (br_wready),
-                    .b_wdata     (br_wdata),
-                    .b_wstrb     (br_wstrb),
-                    .b_wlast     (br_wlast),
-                    .b_wid       (br_wid),
-                    .b_bvalid    (br_bvalid),
-                    .b_bready    (br_bready),
-                    .b_bresp     (br_bresp),
-                    .b_bid       (br_bid),
-                    .h_arvalid   (host_arvalid),
-                    .h_arready   (host_arready),
-                    .h_araddr    (host_araddr),
-                    .h_arlen     (host_arlen),
-                    .h_arsize    (host_arsize),
-                    .h_arburst   (host_arburst),
-                    .h_arid      (host_arid),
-                    .h_rvalid    (host_rvalid),
-                    .h_rready    (host_rready),
-                    .h_rdata     (host_rdata),
-                    .h_rresp     (host_rresp),
-                    .h_rlast     (host_rlast),
-                    .h_rid       (host_rid),
-                    .h_awvalid   (host_awvalid),
-                    .h_awready   (host_awready),
-                    .h_awaddr    (host_awaddr),
-                    .h_awlen     (host_awlen),
-                    .h_awsize    (host_awsize),
-                    .h_awburst   (host_awburst),
-                    .h_awid      (host_awid),
-                    .h_wvalid    (host_wvalid),
-                    .h_wready    (host_wready),
-                    .h_wdata     (host_wdata),
-                    .h_wstrb     (host_wstrb),
-                    .h_wlast     (host_wlast),
-                    .h_wid       (host_wid),
-                    .h_bvalid    (host_bvalid),
-                    .h_bready    (host_bready),
-                    .h_bresp     (host_bresp),
-                    .h_bid       (host_bid),
-                    .m_arvalid   (hbm_arvalid[gs][gc]),
-                    .m_arready   (hbm_arready[gs][gc]),
-                    .m_araddr    (hbm_araddr[gs][gc]),
-                    .m_arlen     (hbm_arlen[gs][gc]),
-                    .m_arsize    (hbm_arsize[gs][gc]),
-                    .m_arburst   (hbm_arburst[gs][gc]),
-                    .m_arid      (hbm_arid[gs][gc]),
-                    .m_rvalid    (hbm_rvalid[gs][gc]),
-                    .m_rready    (hbm_rready[gs][gc]),
-                    .m_rdata     (hbm_rdata[gs][gc]),
-                    .m_rresp     (hbm_rresp[gs][gc]),
-                    .m_rlast     (hbm_rlast[gs][gc]),
-                    .m_rid       (hbm_rid[gs][gc]),
-                    .m_awvalid   (hbm_awvalid[gs][gc]),
-                    .m_awready   (hbm_awready[gs][gc]),
-                    .m_awaddr    (hbm_awaddr[gs][gc]),
-                    .m_awlen     (hbm_awlen[gs][gc]),
-                    .m_awsize    (hbm_awsize[gs][gc]),
-                    .m_awburst   (hbm_awburst[gs][gc]),
-                    .m_awid      (hbm_awid[gs][gc]),
-                    .m_wvalid    (hbm_wvalid[gs][gc]),
-                    .m_wready    (hbm_wready[gs][gc]),
-                    .m_wdata     (hbm_wdata[gs][gc]),
-                    .m_wstrb     (hbm_wstrb[gs][gc]),
-                    .m_wlast     (hbm_wlast[gs][gc]),
-                    .m_wid       (hbm_wid[gs][gc]),
-                    .m_bvalid    (hbm_bvalid[gs][gc]),
-                    .m_bready    (hbm_bready[gs][gc]),
-                    .m_bresp     (hbm_bresp[gs][gc]),
-                    .m_bid       (hbm_bid[gs][gc])
+                    .b_req          (br_req),
+                    .b_rsp          (br_rsp),
+                    .h_req          (host_req),
+                    .h_rsp          (host_rsp),
+                    .m_req          (port_req),
+                    .m_rsp          (port_rsp)
                 );
             end else begin : g_direct
-                assign hbm_arvalid[gs][gc] = br_arvalid;
-                assign br_arready          = hbm_arready[gs][gc];
-                assign hbm_araddr[gs][gc]  = br_araddr;
-                assign hbm_arlen[gs][gc]   = br_arlen;
-                assign hbm_arsize[gs][gc]  = br_arsize;
-                assign hbm_arburst[gs][gc] = br_arburst;
-                assign hbm_arid[gs][gc]    = br_arid;
-                assign br_rvalid           = hbm_rvalid[gs][gc];
-                assign hbm_rready[gs][gc]  = br_rready;
-                assign br_rdata            = hbm_rdata[gs][gc];
-                assign br_rresp            = hbm_rresp[gs][gc];
-                assign br_rlast            = hbm_rlast[gs][gc];
-                assign br_rid              = hbm_rid[gs][gc];
-                assign hbm_awvalid[gs][gc] = br_awvalid;
-                assign br_awready          = hbm_awready[gs][gc];
-                assign hbm_awaddr[gs][gc]  = br_awaddr;
-                assign hbm_awlen[gs][gc]   = br_awlen;
-                assign hbm_awsize[gs][gc]  = br_awsize;
-                assign hbm_awburst[gs][gc] = br_awburst;
-                assign hbm_awid[gs][gc]    = br_awid;
-                assign hbm_wvalid[gs][gc]  = br_wvalid;
-                assign br_wready           = hbm_wready[gs][gc];
-                assign hbm_wdata[gs][gc]   = br_wdata;
-                assign hbm_wstrb[gs][gc]   = br_wstrb;
-                assign hbm_wlast[gs][gc]   = br_wlast;
-                assign hbm_wid[gs][gc]     = br_wid;
-                assign br_bvalid           = hbm_bvalid[gs][gc];
-                assign hbm_bready[gs][gc]  = br_bready;
-                assign br_bresp            = hbm_bresp[gs][gc];
-                assign br_bid              = hbm_bid[gs][gc];
+                assign port_req = br_req;
+                assign br_rsp   = port_rsp;
             end
+
+            // The port's bundle onto the flat planes.
+            assign hbm_arvalid[gs][gc] = port_req.ar_valid;
+            assign hbm_araddr[gs][gc]  = port_req.ar.addr;
+            assign hbm_arlen[gs][gc]   = port_req.ar.len;
+            assign hbm_arsize[gs][gc]  = port_req.ar.size;
+            assign hbm_arburst[gs][gc] = port_req.ar.burst;
+            assign hbm_arid[gs][gc]    = port_req.ar.id;
+            assign hbm_awvalid[gs][gc] = port_req.aw_valid;
+            assign hbm_awaddr[gs][gc]  = port_req.aw.addr;
+            assign hbm_awlen[gs][gc]   = port_req.aw.len;
+            assign hbm_awsize[gs][gc]  = port_req.aw.size;
+            assign hbm_awburst[gs][gc] = port_req.aw.burst;
+            assign hbm_awid[gs][gc]    = port_req.aw.id;
+            assign hbm_wvalid[gs][gc]  = port_req.w_valid;
+            assign hbm_wdata[gs][gc]   = port_req.w.data;
+            assign hbm_wstrb[gs][gc]   = port_req.w.strb;
+            assign hbm_wlast[gs][gc]   = port_req.w.last;
+            assign hbm_wid[gs][gc]     = port_req.w.id;
+            assign hbm_rready[gs][gc]  = port_req.r_ready;
+            assign hbm_bready[gs][gc]  = port_req.b_ready;
+            assign port_rsp.ar_ready = hbm_arready[gs][gc];
+            assign port_rsp.aw_ready = hbm_awready[gs][gc];
+            assign port_rsp.w_ready  = hbm_wready[gs][gc];
+            assign port_rsp.r_valid  = hbm_rvalid[gs][gc];
+            assign port_rsp.r.data   = hbm_rdata[gs][gc];
+            assign port_rsp.r.resp   = hbm_rresp[gs][gc];
+            assign port_rsp.r.last   = hbm_rlast[gs][gc];
+            assign port_rsp.r.id     = hbm_rid[gs][gc];
+            assign port_rsp.b_valid  = hbm_bvalid[gs][gc];
+            assign port_rsp.b.resp   = hbm_bresp[gs][gc];
+            assign port_rsp.b.id     = hbm_bid[gs][gc];
         end
     end
     endgenerate
-
-    // Observability planes with no consumer at this node (the harness reads
-    // the CSR's join instead), sunk by name.
-    logic unused_sink;
-    assign unused_sink = ^{active_q, gwb_accept, swb_take, fx_take, dv_take,
-                           rdr_valid, rdr_alu_valid, rdr_walk_valid,
-                           wb_stall_q};
 
 endmodule

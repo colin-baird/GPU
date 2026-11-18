@@ -83,10 +83,10 @@ module synth_probe_warp_scheduler (
     localparam int unsigned PD_W     = issue_pkg::IB_PEND_W;      // 3
 
     localparam int unsigned GATHER_ENTRIES    = 4;
-    localparam int unsigned LDST_FIFO_ENTRIES = 4;
-    localparam int unsigned SMEM_FIFO_DEPTH   = 4;
-    localparam int unsigned TENSOR_FIFO_DEPTH = 128;
-    localparam int unsigned COPY_FIFO_DEPTH   = 16;
+    localparam int unsigned LDST_FIFO_ENTRIES = issue_pkg::LDST_FIFO_ENTRIES;
+    localparam int unsigned SMEM_FIFO_DEPTH   = issue_pkg::SMEM_FIFO_DEPTH;
+    localparam int unsigned TENSOR_FIFO_DEPTH = issue_pkg::TENSOR_FIFO_DEPTH;
+    localparam int unsigned COPY_FIFO_DEPTH   = issue_pkg::COPY_FIFO_DEPTH;
     localparam int unsigned LC_W              = 16;
 
     localparam int unsigned TSZ_W = $clog2(TENSOR_FIFO_DEPTH + 1);      // 8

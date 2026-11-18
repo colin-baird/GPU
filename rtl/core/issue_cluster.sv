@@ -21,15 +21,13 @@
 //   is_*, diag_q, pf_*, sb_*, pending_q, outstanding_*_q out: issue and scoreboard state.
 //
 // Parameters: NUM_WARPS must equal dispatch_pkg::NUM_WARPS (the spine reads that copy).
-// STALL_REPL is 1 (one flop for the whole freeze domain) or >= 17 (guarded below).
+// STALL_REPL is 1 (one flop for the whole freeze domain) or covers this node's indices.
 //
-// Stall map (§4.7): `wb_arbiter` emits STALL_REPL identical replicas; each freeze consumer
-// anywhere in the composition takes one absolute index, never a re-registered copy (which
-// would lag two cycles, past the skid rank's depth). Here: 0 `opcol` (also the index outer
-// levels export as the single-bit stall), 1 `warp_scheduler`, 2 `alu_unit`, 3 `divide_unit`
-// (its dv_take clear is exempt), 4 the TMEM row rank, 13..16 the ALU skid select.
-// `sm_outer_cluster` takes 5..7 and 17..24, `sm_top` 8..12 and 25 upward. With
-// STALL_REPL == 1 every index resolves to 0 through stall_idx().
+// Stall map (§4.7, `dispatch_pkg::wb_stall_bank_t`): `wb_arbiter` emits STALL_REPL identical
+// replicas; each freeze consumer in the composition takes its own field, never a
+// re-registered copy (which would lag two cycles, past the skid rank's depth). Bit 0,
+// `opcol`'s, is also the single-bit stall outer levels export; `divide_unit`'s dv_take
+// clear is exempt.
 //
 // Invariants:
 //   1. fx_valid is one-hot-or-zero per logical cycle, and meets a due divide only while
@@ -43,15 +41,15 @@ module issue_cluster #(
     // The scheduler's §4.3 gate geometry, forwarded to `warp_scheduler`; each
     // occupancy cap must track its producer's depth.
     parameter int unsigned GATHER_ENTRIES    = 4,
-    parameter int unsigned LDST_FIFO_ENTRIES = 4,
-    parameter int unsigned SMEM_FIFO_DEPTH   = 4,
-    parameter int unsigned TENSOR_FIFO_DEPTH = 128,
-    parameter int unsigned COPY_FIFO_DEPTH   = 16,
+    parameter int unsigned LDST_FIFO_ENTRIES = issue_pkg::LDST_FIFO_ENTRIES,
+    parameter int unsigned SMEM_FIFO_DEPTH   = issue_pkg::SMEM_FIFO_DEPTH,
+    parameter int unsigned TENSOR_FIFO_DEPTH = issue_pkg::TENSOR_FIFO_DEPTH,
+    parameter int unsigned COPY_FIFO_DEPTH   = issue_pkg::COPY_FIFO_DEPTH,
     parameter int unsigned LC_W              = 16,
 
     // Stall-flop replicas (§4.7), forwarded to `wb_arbiter`: 1, or wide enough
     // for every absolute index in the stall map.
-    parameter int unsigned STALL_REPL        = 17
+    parameter int unsigned STALL_REPL        = dispatch_pkg::WB_STALL_ISSUE_FLOOR
 ) (
     input  logic                                   clk,
     input  logic                                   rst_n,
@@ -288,24 +286,8 @@ module issue_cluster #(
     logic [dispatch_pkg::LANES-1:0]     gw_mask;
     logic [dispatch_pkg::OPERAND_W-1:0] gw_data;
 
-    // ---- this node's §4.7 stall-map indices -----------------------------
-    localparam int unsigned WB_STALL_OPCOL = 0;
-    localparam int unsigned WB_STALL_WS    = 1;
-    localparam int unsigned WB_STALL_ALU   = 2;
-    localparam int unsigned WB_STALL_DIV   = 3;
-    localparam int unsigned WB_STALL_TMROW = 4;
-    // Base of the ALU's WB_SKID_REPL skid-select replicas (13..16).
-    localparam int unsigned WB_STALL_ALU_SKID = 13;
-
-    // The absolute index, or 0 when STALL_REPL == 1. The outer clusters define the
-    // same name; the VARHIDDEN waiver covers this copy nesting under theirs.
-    /* verilator lint_off VARHIDDEN */
-    function automatic int unsigned stall_idx(input int unsigned idx);
-    /* verilator lint_on VARHIDDEN */
-        stall_idx = (STALL_REPL == 1) ? 0 : idx;
-    endfunction
-
-    localparam int BAD_STALL_REPL = (STALL_REPL != 1 && STALL_REPL < 17) ? 1 : 0;
+    localparam int unsigned ISSUE_FLOOR = dispatch_pkg::WB_STALL_ISSUE_FLOOR;
+    localparam int BAD_STALL_REPL = (STALL_REPL != 1 && STALL_REPL < ISSUE_FLOOR) ? 1 : 0;
     // Package constants against each other; Yosys takes $bits of a value, not a type.
     localparam issue_pkg::ib_entry_t IB_ENTRY_ZERO = '0;
     localparam int BAD_OP_W     = (issue_pkg::OP_W != dispatch_pkg::OP_W) ? 1 : 0;
@@ -359,6 +341,20 @@ module issue_cluster #(
     end
     endgenerate
 
+    // The bank by consumer name; STALL_REPL == 1 fans the one flop out to every name.
+    // UNUSEDSIGNAL waiver: the outer levels' fields are zero and unread here.
+    /* verilator lint_off UNUSEDSIGNAL */
+    dispatch_pkg::wb_stall_bank_t stall_bank;
+    /* verilator lint_on UNUSEDSIGNAL */
+    generate
+    if (STALL_REPL == 1) begin : g_bank_one
+        assign stall_bank = {dispatch_pkg::WB_STALL_W{wb_stall_q[0]}};
+    end else begin : g_bank
+        assign stall_bank = {{(dispatch_pkg::WB_STALL_W - ISSUE_FLOOR){1'b0}},
+                             wb_stall_q[ISSUE_FLOOR-1:0]};
+    end
+    endgenerate
+
     // ---- alu_unit → wb_arbiter, the FIXED_ALU client slice -----------------
     // The unit's selected face (§4.7).
     logic                               alu_fx_valid;
@@ -373,18 +369,27 @@ module issue_cluster #(
     logic [dispatch_pkg::LANES-1:0]     dv_mask_q;
     logic [dispatch_pkg::OPERAND_W-1:0] dv_data_q;
 
-    // The arbiter's packed fixed-client vectors (§4.7): client i at [i*W +: W], so
-    // the concatenation order SFU, MUL, ALU matches dispatch_pkg::FIXED_* = 2/1/0.
-    logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::WARP_W-1:0]    fx_warp;
-    logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::DEST_W-1:0]    fx_dest;
-    logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::LANES-1:0]     fx_mask;
-    logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::OPERAND_W-1:0] fx_data;
+    // The arbiter's packed fixed-client vectors (§4.7): client i at [i*W +: W].
+    logic [dispatch_pkg::NUM_FIXED-1:0][dispatch_pkg::WARP_W-1:0]    fx_warp;
+    logic [dispatch_pkg::NUM_FIXED-1:0][dispatch_pkg::DEST_W-1:0]    fx_dest;
+    logic [dispatch_pkg::NUM_FIXED-1:0][dispatch_pkg::LANES-1:0]     fx_mask;
+    logic [dispatch_pkg::NUM_FIXED-1:0][dispatch_pkg::OPERAND_W-1:0] fx_data;
 
-    assign fx_valid = {sfu_fx_valid, mul_fx_valid, alu_fx_valid};
-    assign fx_warp  = {sfu_fx_warp,  mul_fx_warp,  alu_fx_warp};
-    assign fx_dest  = {sfu_fx_dest,  mul_fx_dest,  alu_fx_dest};
-    assign fx_mask  = {sfu_fx_mask,  mul_fx_mask,  alu_fx_mask};
-    assign fx_data  = {sfu_fx_data,  mul_fx_data,  alu_fx_data};
+    assign fx_valid[dispatch_pkg::FIXED_ALU] = alu_fx_valid;
+    assign fx_valid[dispatch_pkg::FIXED_MUL] = mul_fx_valid;
+    assign fx_valid[dispatch_pkg::FIXED_SFU] = sfu_fx_valid;
+    assign fx_warp[dispatch_pkg::FIXED_ALU]  = alu_fx_warp;
+    assign fx_warp[dispatch_pkg::FIXED_MUL]  = mul_fx_warp;
+    assign fx_warp[dispatch_pkg::FIXED_SFU]  = sfu_fx_warp;
+    assign fx_dest[dispatch_pkg::FIXED_ALU]  = alu_fx_dest;
+    assign fx_dest[dispatch_pkg::FIXED_MUL]  = mul_fx_dest;
+    assign fx_dest[dispatch_pkg::FIXED_SFU]  = sfu_fx_dest;
+    assign fx_mask[dispatch_pkg::FIXED_ALU]  = alu_fx_mask;
+    assign fx_mask[dispatch_pkg::FIXED_MUL]  = mul_fx_mask;
+    assign fx_mask[dispatch_pkg::FIXED_SFU]  = sfu_fx_mask;
+    assign fx_data[dispatch_pkg::FIXED_ALU]  = alu_fx_data;
+    assign fx_data[dispatch_pkg::FIXED_MUL]  = mul_fx_data;
+    assign fx_data[dispatch_pkg::FIXED_SFU]  = sfu_fx_data;
 
     // ==== The issue stage (§4.3) and its state block (§8) ====================================
 
@@ -459,7 +464,7 @@ module issue_cluster #(
         .pf_warp_q                 (pf_warp_q),
         .pf_cause_q                (pf_cause_q),
         .diag_q                    (diag_q),
-        .wb_stall_q                (wb_stall_q[stall_idx(WB_STALL_WS)])
+        .wb_stall_q                (stall_bank.ws)
     );
 
     scoreboard #(
@@ -508,7 +513,7 @@ module issue_cluster #(
         .dp_bundle_q   (dp_bundle_q),
         .deact_valid_q (deact_valid_q),
         .deact_warp_q  (deact_warp_q),
-        .wb_stall_q    (wb_stall_q[stall_idx(WB_STALL_OPCOL)])
+        .wb_stall_q    (stall_bank.opcol)
     );
 
     // ---- host preload → gprf_file write mux --------------------------------
@@ -628,20 +633,10 @@ module issue_cluster #(
         .DEPTH (1)
     ) u_tmrow_delay (
         .clk (clk),
-        .en  (!wb_stall_q[stall_idx(WB_STALL_TMROW)]),
+        .en  (!stall_bank.tmrow),
         .d   (tmrow_q),
         .q   (tmrow_dp_q)
     );
-    // The ALU's skid-select replicas, or the single flop replicated when STALL_REPL == 1.
-    logic [dispatch_pkg::WB_SKID_REPL-1:0] alu_stall_skid;
-    generate
-    if (STALL_REPL == 1) begin : g_alu_skid_one
-        assign alu_stall_skid = {dispatch_pkg::WB_SKID_REPL{wb_stall_q[0]}};
-    end else begin : g_alu_skid_bank
-        assign alu_stall_skid = wb_stall_q[WB_STALL_ALU_SKID +: dispatch_pkg::WB_SKID_REPL];
-    end
-    endgenerate
-
 
     alu_unit u_alu (
         .clk                  (clk),
@@ -675,8 +670,8 @@ module issue_cluster #(
         .fx_dest              (alu_fx_dest),
         .fx_mask              (alu_fx_mask),
         .fx_data              (alu_fx_data),
-        .wb_stall_q           (wb_stall_q[stall_idx(WB_STALL_ALU)]),
-        .wb_stall_skid_q      (alu_stall_skid),
+        .wb_stall_q           (stall_bank.alu),
+        .wb_stall_skid_q      (stall_bank.alu_skid),
         .was_frozen_q         (was_frozen_q)
     );
 
@@ -695,7 +690,7 @@ module issue_cluster #(
         .dv_data_q   (dv_data_q),
         .busy_q      (dv_busy_q),
         .dv_take     (dv_take),
-        .wb_stall_q  (wb_stall_q[stall_idx(WB_STALL_DIV)])
+        .wb_stall_q  (stall_bank.div)
     );
 
 endmodule

@@ -81,6 +81,7 @@ if(Python3_Interpreter_FOUND)
                      --unit lsu_mem_cluster
                      --core ${RTL_ROOT}/core/lsu_mem_cluster.sv
                      --mutant ${RTL_ROOT}/tb/lsu_mem_if/mutants/lsu_mem_cluster_mut.sv)
+    rtl_label(rtl_mut rtl_mutant_drift_lsu_mem_cluster)
 endif()
 
 # The L1 and the LSU front end: SMOKE coverage only, each against a
@@ -109,6 +110,7 @@ foreach(xmode IN ITEMS 0 unique)
     rtl_tb_model(${_tb} ${xmode} FLIST lsu_addr_fifo.f)
     rtl_tb_model(${_tb} ${xmode} FLIST lsu_agen.f)
     add_test(NAME rtl_tb_lsu_addr_fifo_x${xmode} COMMAND ${_tb})
+    rtl_label(rtl_l1 rtl_tb_lsu_addr_fifo_x${xmode})
 endforeach()
 # The composed LSU end to end against an architectural machine (spec 5.1-5.3).
 add_rtl_tb(lsu_cluster INCLUDES mem_common)

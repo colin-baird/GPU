@@ -205,13 +205,12 @@ module lsu_mem_if_mut (
     localparam int unsigned WQ_PTR_W = $clog2(WR_DEPTH);
     localparam logic [WQ_PTR_W-1:0] WQ_PTR_ONE = {{(WQ_PTR_W-1){1'b0}}, 1'b1};
 
-    // Occupancy-output widths, per fifo_reg's port list.
     localparam int unsigned RD_CNT_W = $clog2(MAX_READS + 1);
     localparam int unsigned WR_CNT_W = $clog2(WR_DEPTH + 1);
 
-    // Beat indexing, in the mem_bus_wrapper idiom: apostrophe casts are outside
-    // the frontend-intersection subset (rtl_coding_standard.md § The subset is
-    // pinned empirically), so constants are part-selected.
+    // Beat indexing: apostrophe casts are outside the frontend-intersection subset
+    // (rtl_coding_standard.md § The subset is pinned empirically), so constants are
+    // part-selected.
     localparam int unsigned BEAT_W    = $clog2(BEATS);
     localparam int unsigned BEATS_M1  = BEATS - 1;
     localparam int unsigned BEATS_M2  = (BEATS >= 2) ? (BEATS - 2) : 0;
@@ -243,9 +242,7 @@ module lsu_mem_if_mut (
     // -----------------------------------------------------------------
     logic                 rd_q_head_valid_q;
     logic [RD_REC_W-1:0]  rd_q_head_q;
-    logic                 rd_q_full_q;
     logic [RD_CNT_W-1:0]  rd_q_size_q;
-    logic [RD_CNT_W:0]    rd_q_pushes_q;
     logic                 rd_q_pop;
 
     fifo_reg #(
@@ -258,9 +255,12 @@ module lsu_mem_if_mut (
         .push_data    ({rd_req_id_q, rd_req_addr_q}),
         .head_valid_q (rd_q_head_valid_q),
         .head_data_q  (rd_q_head_q),
-        .full_q       (rd_q_full_q),
         .size_q       (rd_q_size_q),
-        .pushes_q     (rd_q_pushes_q),
+        // PINCONNECTEMPTY waiver: bounded by invariant 2.
+        /* verilator lint_off PINCONNECTEMPTY */
+        .full_q       (),
+        .pushes_q     (),
+        /* verilator lint_on PINCONNECTEMPTY */
         .pop          (rd_q_pop),
         .stall        (1'b0)
     );
@@ -280,9 +280,7 @@ module lsu_mem_if_mut (
     // The write buffer: the record queue and its line-address field
     // -----------------------------------------------------------------
     logic                 wr_q_head_valid_q;
-    logic                 wr_q_ctl_head_q;
     logic [WR_CNT_W-1:0]  wr_q_size_q;
-    logic [WR_CNT_W:0]    wr_q_pushes_q;
     logic                 wr_q_push;
     logic                 wr_q_pop;
 
@@ -313,10 +311,16 @@ module lsu_mem_if_mut (
         .push         (wr_q_push),
         .push_data    (1'b0),
         .head_valid_q (wr_q_head_valid_q),
-        .head_data_q  (wr_q_ctl_head_q),
+        // PINCONNECTEMPTY waiver: tie-off payload.
+        /* verilator lint_off PINCONNECTEMPTY */
+        .head_data_q  (),
+        /* verilator lint_on PINCONNECTEMPTY */
         .full_q       (wr_req_stall),
         .size_q       (wr_q_size_q),
-        .pushes_q     (wr_q_pushes_q),
+        // PINCONNECTEMPTY waiver: the push count is unread.
+        /* verilator lint_off PINCONNECTEMPTY */
+        .pushes_q     (),
+        /* verilator lint_on PINCONNECTEMPTY */
         .pop          (wr_q_pop),
         .stall        (1'b0)
     );
@@ -377,7 +381,7 @@ module lsu_mem_if_mut (
 
     // no-reset: wq_line_q[i] is consulted only at indices below wr_q_size_q
     // (reset inside the queue instance), and every slot is loaded in full by
-    // the push that validates it.
+    // its validating push.
     always_ff @(posedge clk) begin
         for (int unsigned i = 0; i < WR_DEPTH; i++) begin
             if (wq_ins_oh[i]) begin
@@ -576,11 +580,8 @@ module lsu_mem_if_mut (
 
     assign resp_line_done = resp_beat_valid_q && (resp_beat_idx_q == BEAT_LAST);
 
-    logic                rd_iss_head_valid_q;
     logic [ADDR_W-1:0]   rd_iss_head_q;
-    logic                rd_iss_full_q;
     logic [RD_CNT_W-1:0] rd_iss_size_q;
-    logic [RD_CNT_W:0]   rd_iss_pushes_q;
 
     fifo_reg #(
         .WIDTH (ADDR_W),
@@ -590,11 +591,14 @@ module lsu_mem_if_mut (
         .rst_n        (rst_n),
         .push         (cmd_taken && !req_write_q),
         .push_data    (req_addr_q),
-        .head_valid_q (rd_iss_head_valid_q),
         .head_data_q  (rd_iss_head_q),
-        .full_q       (rd_iss_full_q),
         .size_q       (rd_iss_size_q),
-        .pushes_q     (rd_iss_pushes_q),
+        // PINCONNECTEMPTY waiver: the pop is unconditional.
+        /* verilator lint_off PINCONNECTEMPTY */
+        .head_valid_q (),
+        .full_q       (),
+        .pushes_q     (),
+        /* verilator lint_on PINCONNECTEMPTY */
         .pop          (resp_line_done),
         .stall        (1'b0)
     );
@@ -602,9 +606,7 @@ module lsu_mem_if_mut (
     // -----------------------------------------------------------------
     // Read-response metadata queue + the single-presentation data forward
     // -----------------------------------------------------------------
-    logic                rd_meta_full_q;
     logic [RD_CNT_W-1:0] rd_meta_size_q;
-    logic [RD_CNT_W:0]   rd_meta_pushes_q;
     logic [RD_REC_W-1:0] rd_meta_head_q;
 
     fifo_reg #(
@@ -621,9 +623,12 @@ module lsu_mem_if_mut (
 `endif
         .head_valid_q (rd_resp_valid_q),
         .head_data_q  (rd_meta_head_q),
-        .full_q       (rd_meta_full_q),
         .size_q       (rd_meta_size_q),
-        .pushes_q     (rd_meta_pushes_q),
+        // PINCONNECTEMPTY waiver: bounded by invariant 2.
+        /* verilator lint_off PINCONNECTEMPTY */
+        .full_q       (),
+        .pushes_q     (),
+        /* verilator lint_on PINCONNECTEMPTY */
         .pop          (rd_resp_pop),
         .stall        (1'b0)
     );
@@ -664,26 +669,8 @@ module lsu_mem_if_mut (
                             && (wr_q_size_q    == '0)
                             && !req_valid_q;
 
-    // -----------------------------------------------------------------
-    // Occupancy outputs this transport does not read
-    // -----------------------------------------------------------------
-    // Every queue but the write queue (whose full_q IS wr_req_stall, and whose
-    // size_q the screen's thermometer reads) is bounded by construction, so its
-    // FULL and PUSH-TOTAL outputs steer nothing — the occupancies themselves
-    // are read by the idle reduction above. They are sunk here rather than left
-    // dangling so the lint gate keeps its teeth everywhere else — the same
-    // idiom mem_bus_wrapper uses.
-    // The write address's low OFF_W bits join them: a line address has them
-    // zero by contract, so the queue carries only the line field. So does the
-    // write queue's placeholder head payload — its control half is instantiated
-    // for the occupancy, and the records are in the ring.
-    logic unused_occupancy_sink;
-    assign unused_occupancy_sink =
-          rd_q_full_q     && (|rd_q_pushes_q)
-       && rd_iss_full_q   && (|rd_iss_pushes_q)
-       && rd_iss_head_valid_q
-       && rd_meta_full_q  && (|rd_meta_pushes_q)
-       && (|wr_q_pushes_q) && wr_q_ctl_head_q
-       && (|wr_req_addr_q[OFF_W-1:0]);
+    // Zero by contract (line-address geometry above).
+    logic unused_addr_sink;
+    assign unused_addr_sink = |wr_req_addr_q[OFF_W-1:0];
 
 endmodule

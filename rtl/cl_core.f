@@ -10,6 +10,8 @@ core/issue_pkg.sv
 core/lsu_pkg.sv
 core/smem_pkg.sv
 core/tensor_pkg.sv
+core/bus_pkg.sv
+core/rv_pkg.sv
 prim/prim_ram_sdp.sv
 prim/prim_ram_sdp_be.sv
 prim/prim_ram_mlab.sv
@@ -23,6 +25,9 @@ common/fifo_mlab.sv
 common/ctrl_pipe.sv
 common/fifo_reg.sv
 common/fifo_ram.sv
+common/skid_reg.sv
+common/wrap_counter.sv
+common/rr_ptr.sv
 core/gprf_file.sv
 core/opcol.sv
 core/wb_arbiter.sv

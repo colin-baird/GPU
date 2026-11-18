@@ -100,9 +100,7 @@ module mem_port_link_far #(
     // ---------------------------------------------------------------------
     logic               fq_head_valid_q;
     logic [ENTRY_W-1:0] fq_head_q;
-    logic               fq_full_q;
     logic [CNT_W-1:0]   fq_size_q;
-    logic [CNT_W:0]     unused_fq_pushes_q;
     logic               fq_pop;
 
     fifo_mlab #(
@@ -115,15 +113,15 @@ module mem_port_link_far #(
         .push_data    (cap_entry_q),
         .head_valid_q (fq_head_valid_q),
         .head_data_q  (fq_head_q),
-        .full_q       (fq_full_q),
         .size_q       (fq_size_q),
-        .pushes_q     (unused_fq_pushes_q),
+        // PINCONNECTEMPTY waiver: the stop reads occupancy from size_q.
+        /* verilator lint_off PINCONNECTEMPTY */
+        .full_q       (),
+        .pushes_q     (),
+        /* verilator lint_on PINCONNECTEMPTY */
         .pop          (fq_pop),
         .stall        (1'b0)
     );
-
-    logic unused_fq_sink;
-    assign unused_fq_sink = fq_full_q && (|unused_fq_pushes_q);
 
     // fq_size_d: the FIFO's occupancy after this cycle's push and pop, i.e.
     // its size_q next state. The stop registers off it at CNT_STOP.
@@ -148,50 +146,24 @@ module mem_port_link_far #(
     logic               pr_valid_q;
     logic [ENTRY_W-1:0] pr_entry_q;
     logic               sk_valid_q;
-    logic [ENTRY_W-1:0] sk_entry_q;
 
     // The pop reads registered terms only, never `dn_waitrequest`: popping on
     // the stall would join the FIFO's pop logic and the splitter's stall in
     // one cone.
     assign fq_pop = fq_head_valid_q && !sk_valid_q;
 
-    // The one term that reads the splitter's stall; it steers only the two
-    // registers below.
-    logic pr_accept;
-    assign pr_accept = pr_valid_q && !dn_waitrequest;
-
-    always_ff @(posedge clk) begin
-        if (!rst_n) begin
-            pr_valid_q <= 1'b0;
-            sk_valid_q <= 1'b0;
-        end else if (sk_valid_q) begin
-            // The skid holds the next entry; no pop this cycle. It advances
-            // into the presentation on acceptance.
-            if (pr_accept) begin
-                pr_valid_q <= 1'b1;
-                sk_valid_q <= 1'b0;
-            end
-        end else if (!pr_valid_q || pr_accept) begin
-            // The presentation is free (or freeing): the popped entry, if
-            // any, goes straight in.
-            pr_valid_q <= fq_pop;
-        end else begin
-            // Stalled with an entry popped this cycle: park it in the skid.
-            sk_valid_q <= fq_pop;
-        end
-    end
-
-    // no-reset: each register is consumed only under its valid (reset
-    // above) and loaded in full whenever that valid is set.
-    always_ff @(posedge clk) begin
-        if (sk_valid_q) begin
-            if (pr_accept) pr_entry_q <= sk_entry_q;
-        end else if (!pr_valid_q || pr_accept) begin
-            pr_entry_q <= fq_head_q;
-        end else begin
-            sk_entry_q <= fq_head_q;
-        end
-    end
+    skid_reg #(
+        .WIDTH (ENTRY_W)
+    ) u_skid (
+        .clk         (clk),
+        .rst_n       (rst_n),
+        .in_valid    (fq_pop),
+        .in_data     (fq_head_q),
+        .in_stop_q   (sk_valid_q),
+        .out_valid_q (pr_valid_q),
+        .out_data_q  (pr_entry_q),
+        .out_stall   (dn_waitrequest)
+    );
 
     logic              pr_write;
     logic [ADDR_W-1:0] pr_address;

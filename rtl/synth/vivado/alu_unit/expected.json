@@ -1,32 +1,13 @@
 {
-  "impl_status": {
-    "eq": "Successful",
-    "expect": "The only HARD gate on this job. Vivado's analogue of `fitter_status == Successful`: the router left zero unrouted nets and zero nets with routing errors (common/parse_vivado.py derives it from report_route_status). If this fails, no other number in the set means anything.  ROUND 1 HARVESTED 2026-08-30: Successful -- 0 unrouted nets, 0 nets with routing errors. THE FLOW'S FIRST END-TO-END RUN: read, synthesize out-of-context, place, route, report, assert."
+  "checks": {
+    "impl_status": {"eq": "Successful"},
+    "bram_tile": {"eq": 0},
+    "uram": {"eq": 0},
+    "lut_mem": {"eq": 0},
+    "dsp": {"eq": 0},
+    "worst_setup_slack_ns": {"ge": 0},
+    "lut": {},
+    "ff": {}
   },
-  "bram_tile": {
-    "eq": 0,
-    "expect": "Design rule, the same one the Quartus probe states as `m10k == 0`: the ALU is pure logic plus the EX0/EX1/EX2 ranks, the 1,065-bit result rank, its skid rank and 8 bits of JOIN drain state. A block RAM appearing means Vivado inferred storage behind the design's back -- the finding, not the fit, is what matters then.  ROUND 1 HARVESTED 2026-08-30: 0, as the rule requires."
-  },
-  "uram": {
-    "eq": 0,
-    "expect": "As bram_tile. UltraScale+ UltraRAM has no Cyclone V counterpart at all, so this row exists purely to catch an inference the Quartus flow could not have shown us.  ROUND 1 HARVESTED 2026-08-30: 0, as the rule requires."
-  },
-  "lut_mem": {
-    "eq": 0,
-    "expect": "The MLAB analogue (`mlab == 0` on the Quartus probe): LUTs configured as distributed RAM/SRL. Vivado infers SRLs from shift registers far more readily than Quartus infers MLABs, and this harness IS a shift chain -- so a nonzero value here is most likely the STIMULUS chain collapsing into SRLs, which would make the measured logic cost meaningless. That is a finding about the harness under Vivado, and the first thing to check if this row goes red.  ROUND 1 HARVESTED 2026-08-30: 0, as the rule requires."
-  },
-  "dsp": {
-    "eq": 0,
-    "expect": "Design rule: adders and compares are carry chains, shifters are LUT networks, no multiply exists in this unit. A DSP48 means arithmetic was inferred that should not have been.  ROUND 1 HARVESTED 2026-08-30: 0, as the rule requires."
-  },
-  "worst_setup_slack_ns": {
-    "ge": 0,
-    "expect": "Informational as a NUMBER, gate-shaped only because a red result would mean something is structurally wrong with the constraint or the netlist. 150 MHz is the DE-10 Nano target; a Kintex UltraScale+ -2 part meeting it is not news and closes nothing. The project's timing authority is Quartus on the A6, where this unit's shipped shape measures +0.192 ns (area-campaign round B, standard effort, --parallel=1).  ROUND 1 HARVESTED 2026-08-30: +0.801 ns setup / +0.040 hold at 150 MHz. As predicted, not news."
-  },
-  "lut": {
-    "expect": "Measured, no bracket -- and NOT comparable to the Quartus ALM number by any conversion. The Quartus reference for the same netlist is 10,876 ALM / 17,440 registers (2026-08-27, job rtl-alu-unit-shsh). An ALM is a fractured 8-input adaptive cell and a CLB LUT is a 6-input one; what a cross-tool pair like this can say is whether one mapping is dramatically worse than the other and where, via the hierarchical utilization report, not what the ratio 'should' be.  ROUND 1 HARVESTED 2026-08-30: 12,374 total LUTs, all logic (0 LUTRAM, 0 SRL), 334 CARRY8 -- harness 252, DUT `u_alu` 12,123. Quote it only against the caveat in the `ff` row: the merged re-rank means this is not bit-for-bit the netlist Quartus measured at 10,876 ALM."
-  },
-  "ff": {
-    "expect": "Registers are design-determined, so this is the one row that SHOULD land close to the Quartus number (17,440) whatever the LUT mapping does: the harness's shift chain and dont_merge re-rank plus the DUT's e0/e1/e2/fx ranks. A large shortfall means flops were absorbed -- into SRLs (see lut_mem) or trimmed because something upstream was optimized away -- and the netlist being measured is not the one intended.  ROUND 1 HARVESTED 2026-08-30 (vv-alu-unit, xcku5p-ffvb676-2-e, ooc, 8 threads, 4.5 min wall): 13,422 -- 4,018 SHORT of the Quartus 17,440, and the shortfall is the pre-registered failure mode with a named cause. `lut_mem == 0`, so it is NOT SRL absorption. The hierarchical report splits it: harness 4,343 FFs against the ~7.9K the Quartus harness carries (~3.1K data chain + ~170 control + ~3.2K input re-rank + ~1.4K capture/fold), DUT `u_alu` 9,079 against ~9.5K. **`(* dont_merge *)` IS A QUARTUS ATTRIBUTE AND VIVADO IGNORES IT SILENTLY** -- no warning anywhere in the log -- so every rank whose flops share D inputs collapses: the harness's parallel input re-rank (~3.5K flops, the whole harness delta) and the ALU's own LANE_REPL=4 control bands (~400 flops, the whole DUT delta). CONSEQUENCE FOR READING THE OTHER NUMBERS: the 12,374 LUTs are a slightly different netlist's, and the fan-out banding the Quartus timing campaign adopted as its rounds 7/11 levers is PHYSICALLY ABSENT here. The remedy, unspent because it is RTL work and not flow work: `(* dont_touch = \"yes\" *)` beside the existing attribute, which Vivado honours and Quartus ignores."
-  }
+  "note": "V1, the flow's reference job: no wrapper, inferred RAM or multiply, so every storage and DSP row is zero by design; slack is a sanity gate. Record and reasons: README.md, probe V1."
 }

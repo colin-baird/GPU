@@ -263,13 +263,11 @@ struct Stats {
     uint64_t tensor_stage_fetch_cycles = 0;
     uint64_t tensor_stage_start_stall_cycles = 0;
 
-    // Streamer bank model (spec §4.6.1 operand contract C1-C3), observation only: ops
-    // breaking each clause, and the uncharged summed (degree - 1); tensor_unit.cpp.
+    // Streamer bank model (spec §4.6.1 operand contract C1, C3), observation only: ops
+    // breaking each clause, and either; tensor_unit.cpp.
     uint64_t tensor_stream_align_violations = 0;
-    uint64_t tensor_stream_interstream_violations = 0;
     uint64_t tensor_stream_intrastream_violations = 0;
     uint64_t tensor_stream_contract_violations = 0;
-    uint64_t tensor_stream_bank_conflict_cycles = 0;
     // Index N-1 counts ops whose worst per-cycle degree was N; tensor_unit.cpp.
     std::array<uint64_t, WARP_SIZE> tensor_stream_conflict_histogram{};
 

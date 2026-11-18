@@ -56,9 +56,9 @@ module lsu_cluster #(
     // Opaque per-command tag on the cache's client face.
     parameter int unsigned CLIENT_TAG_W    = 16,
     // Derived record widths on the exported shared-memory push face: parameters because the
-    // port list needs them; the elaboration guards below pin them to their derivations.
+    // port list needs them; lsu_agen and lsu_addr_fifo pin them to their derivations.
     parameter int unsigned BEAT_REC_W      = 2 * AGEN_BEAT_LANES * WORD_W,
-    parameter int unsigned META_W          = LANES + 1 + 2 + 1 + DEST_W + WARP_W
+    parameter int unsigned META_W          = lsu_pkg::AGEN_META_W + WARP_W
 ) (
     input  logic                             clk,
     input  logic                             rst_n,
@@ -109,7 +109,7 @@ module lsu_cluster #(
     output logic                             cache_rd_req_valid_q,
 
     // `copy_resp_addr_q` has no consumer: the copy client routes a response by its id alone,
-    // and copy_mem_smem_cluster sinks the pin.
+    // and copy_mem_smem_cluster leaves the pin open.
     output logic                             copy_resp_valid_q,
     output logic [lsu_pkg::MEM_ID_W-1:0]     copy_resp_id_q,
     output logic [lsu_pkg::ADDR_W-1:0]       copy_resp_addr_q,
@@ -187,7 +187,7 @@ module lsu_cluster #(
     // Only relations between two leaves are guarded here; each leaf guards its own.
     localparam int BAD_WARPS      = ((1 << WARP_W) != NUM_WARPS) ? 1 : 0;
     localparam int BAD_TAG_WIDTH  = (CLIENT_TAG_W < (WARP_W + ENTRY_W)) ? 1 : 0;
-    localparam int BAD_DEST_W     = (DEST_W != 5) ? 1 : 0;
+    localparam int BAD_DEST_W     = (DEST_W != lsu_pkg::DEST_W) ? 1 : 0;
     localparam int BAD_BEAT_REC_W = (BEAT_REC_W != (2 * AGEN_BEAT_LANES * WORD_W))
                                     ? 1 : 0;
     // The store payload beat bus: the coalescer stores a warp's store words one row per FIFO
@@ -195,8 +195,6 @@ module lsu_cluster #(
     // be the same row or the payload truncates. l1_cluster pins BEAT_LANES * WORD_W to the
     // Avalon data width.
     localparam int BAD_BEAT_MATCH = (AGEN_BEAT_LANES != BEAT_LANES) ? 1 : 0;
-    localparam int BAD_META_W     = (META_W != (LANES + 1 + 2 + 1 + DEST_W + WARP_W))
-                                    ? 1 : 0;
     generate
     if (BAD_WARPS != 0) begin : g_warps_guard
         lsu_cluster_num_warps_must_be_a_power_of_two_named_by_warp_w u_static_assert ();
@@ -212,9 +210,6 @@ module lsu_cluster #(
     end
     if (BAD_BEAT_MATCH != 0) begin : g_beat_match_guard
         lsu_cluster_payload_beat_lanes_must_match_the_line_port_beat u_static_assert ();
-    end
-    if (BAD_META_W != 0) begin : g_meta_w_guard
-        lsu_cluster_meta_width_must_equal_the_sum_of_its_fields u_static_assert ();
     end
     endgenerate
 

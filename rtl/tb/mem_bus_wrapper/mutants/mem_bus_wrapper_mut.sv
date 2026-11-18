@@ -230,15 +230,8 @@ module mem_bus_wrapper_mut (
     // -----------------------------------------------------------------
     // Pending-read-id queue (in-order returns, §5.6.1)
     // -----------------------------------------------------------------
-    logic             pend_head_valid_q;
     logic [ID_W-1:0]  pend_head_id_q;
-    logic             pend_full_q;
     logic             rd_last_beat;
-
-    // Unread occupancy outputs; the queue's legality is by construction
-    // (header note: ids are unique, so occupancy <= MAX_READS).
-    logic [$clog2(MAX_READS+1)-1:0] unused_pend_size_q;
-    logic [$clog2(MAX_READS+1):0]   unused_pend_pushes_q;
 
     fifo_reg #(
         .WIDTH (ID_W),
@@ -248,18 +241,17 @@ module mem_bus_wrapper_mut (
         .rst_n        (rst_n),
         .push         (rd_issued),
         .push_data    (cmd_id_q),
-        .head_valid_q (pend_head_valid_q),
+        // PINCONNECTEMPTY waiver: only the head id is read; the header bounds the occupancy.
+        /* verilator lint_off PINCONNECTEMPTY */
+        .head_valid_q (),
+        .full_q       (),
+        .size_q       (),
+        .pushes_q     (),
+        /* verilator lint_on PINCONNECTEMPTY */
         .head_data_q  (pend_head_id_q),
-        .full_q       (pend_full_q),
-        .size_q       (unused_pend_size_q),
-        .pushes_q     (unused_pend_pushes_q),
         .pop          (rd_last_beat),
         .stall        (1'b0)
     );
-
-    logic unused_pend_sink;
-    assign unused_pend_sink = pend_full_q && pend_head_valid_q
-                              && (|unused_pend_size_q) && (|unused_pend_pushes_q);
 
     // -----------------------------------------------------------------
     // Read-return beat presentation

@@ -56,14 +56,13 @@ module warp_scheduler #(
     // (`SimConfig::gather_entries`). 0 disables the gate.
     parameter int unsigned GATHER_ENTRIES = 4,
 
-    // The four §4.3 occupancy caps. Each must equal its producer's depth:
-    // `lsu_cluster.FIFO_ENTRIES`, `smem_pkg::FIFO_DEPTH`, `tensor_pkg::TENSOR_FIFO_DEPTH`,
-    // `copy_engine.FIFO_DEPTH`. Parameters rather than package references so the file list stays
-    // `dispatch_pkg`, `issue_pkg` and `prio_lowest_oh`; a mismatch shows as a port-width warning.
-    parameter int unsigned LDST_FIFO_ENTRIES = 4,
-    parameter int unsigned SMEM_FIFO_DEPTH   = 4,
-    parameter int unsigned TENSOR_FIFO_DEPTH = 128,
-    parameter int unsigned COPY_FIFO_DEPTH   = 16,
+    // The four §4.3 occupancy caps, each equal to its producer's depth (named beside the
+    // `issue_pkg` defaults). Parameters rather than producer-package references, so the file
+    // list carries no producer package; a mismatch shows as a port-width warning.
+    parameter int unsigned LDST_FIFO_ENTRIES = issue_pkg::LDST_FIFO_ENTRIES,
+    parameter int unsigned SMEM_FIFO_DEPTH   = issue_pkg::SMEM_FIFO_DEPTH,
+    parameter int unsigned TENSOR_FIFO_DEPTH = issue_pkg::TENSOR_FIFO_DEPTH,
+    parameter int unsigned COPY_FIFO_DEPTH   = issue_pkg::COPY_FIFO_DEPTH,
     // TMEM row width, fixed by the 12-bit immediate; `tensor_pkg::TMEM_ROW_W` mirrors it.
     localparam int unsigned TMEM_ROW_W       = 12,
 
@@ -356,8 +355,6 @@ module warp_scheduler #(
     localparam logic [BM_LEN-1:0]    BM_ONE   = {{(BM_LEN-1){1'b0}}, 1'b1};
     localparam logic [WARP_W:0]      WCNT_ONE = 1;
     localparam logic [NUM_WARPS-1:0] WARP_BIT = {{(NUM_WARPS-1){1'b0}}, 1'b1};
-    localparam logic [WARP_W:0]      NW_X     = (WARP_W+1)'(NUM_WARPS);
-    localparam logic [WARP_W-1:0]    NW_S     = WARP_W'(NUM_WARPS);
 
     // `pf_cause_q` codes (§4.8.3). CAUSE_EBREAK is a placeholder: EBREAK's cause is `r31` lane 0,
     // which this stage cannot read.
@@ -479,7 +476,6 @@ module warp_scheduler #(
     logic                       eq_arr_q;   // ...with the winner's possible arrival
     logic [NUM_WARPS-1:0]       arr_oh_q;   // ...and which warp, if any, arrived
     logic [NUM_WARPS-1:0][TMEM_ROW_W-1:0] tmem_base_q;
-    logic [WARP_W-1:0]          rr_ptr_q;
     logic [NUM_WARPS-1:0]       rr_mask_q;  // warp w is at or past the pointer
 
     // The warp the previous selection popped: its live entry is the one the ELIG rank evaluated as
@@ -913,7 +909,7 @@ module warp_scheduler #(
             // §4.7's x0 rule: an op with no rd, or rd == x0, writes nothing,
             // reserves no bitmap slot and marks no pending bit.
             logic wb;
-            assign wb = e.has_rd && (e.rd != {DEST_W{1'b0}});
+            assign wb = dispatch_pkg::writes_rd(e.has_rd, e.rd);
 
             // §2.4/§5.2: direction and path are separate decoded facts, so a
             // GLOBAL op is exactly "a memory op that is not shared".
@@ -1207,7 +1203,7 @@ module warp_scheduler #(
                                   e1.is_tmemrd,
                                   e1.imm[31:12]};
         logic h1_wb;
-        assign h1_wb = e1.has_rd && (e1.rd != {DEST_W{1'b0}});
+        assign h1_wb = dispatch_pkg::writes_rd(e1.has_rd, e1.rd);
         logic h1_glob;
         assign h1_glob = (e1.is_load || e1.is_store) && !e1.is_shared
                       && (e1.unit == dispatch_pkg::UNIT_LDST);
@@ -1945,28 +1941,31 @@ module warp_scheduler #(
     endgenerate
 
     // Round-robin pointer: +1 every run cycle, idle and issue-consumed cycles included (§4.3).
-    // `rr_mask_q` (warps at or past the pointer) is committed beside it from the same next value;
-    // pointer zero is mask all-ones.
-    logic [WARP_W:0]      rr_sum;
-    logic [WARP_W-1:0]    rr_wrap;
+    // `rr_mask_q` (warps at or past the pointer) is committed from `ptr_adv`.
     logic [WARP_W-1:0]    rr_ptr_d;
     logic [NUM_WARPS-1:0] rr_mask_d;
-    assign rr_sum   = {1'b0, rr_ptr_q} + WCNT_ONE;
-    assign rr_wrap  = rr_sum[WARP_W-1:0] - NW_S;
-    assign rr_ptr_d = (rr_sum >= NW_X) ? rr_wrap : rr_sum[WARP_W-1:0];
+    rr_ptr #(
+        .N       (NUM_WARPS),
+        .W       (WARP_W)
+    ) u_rr (
+        .clk     (clk),
+        .rst_n   (rst_n),
+        .adv     (run),
+        .clr     (fl_flush),
+        // PINCONNECTEMPTY waiver: only `ptr_adv` is read.
+        /* verilator lint_off PINCONNECTEMPTY */
+        .ptr_q   (),
+        /* verilator lint_on PINCONNECTEMPTY */
+        .ptr_adv (rr_ptr_d)
+    );
     always_comb begin
         for (int unsigned w = 0; w < NUM_WARPS; w++) begin
             rr_mask_d[w] = (WARP_W'(w) >= rr_ptr_d);
         end
     end
     always_ff @(posedge clk) begin
-        if (!rst_n || fl_flush) begin
-            rr_ptr_q  <= '0;
-            rr_mask_q <= {NUM_WARPS{1'b1}};
-        end else if (run) begin
-            rr_ptr_q  <= rr_ptr_d;
-            rr_mask_q <= rr_mask_d;
-        end
+        if (!rst_n || fl_flush) rr_mask_q <= {NUM_WARPS{1'b1}};
+        else if (run)           rr_mask_q <= rr_mask_d;
     end
 
     // Per-warp diagnostics in two ranks. The scan outcome and per-warp arrivals register in the
@@ -2118,7 +2117,7 @@ module warp_scheduler #(
     assign ar_warp   = a_warp;
     assign ar_setrpc = ae.is_setrpc;
     assign ar_hold   = (ae.unit == dispatch_pkg::UNIT_ALU)
-                    && (ae.op[9:8] == dispatch_pkg::ALU_CLS_BRANCH);
+                    && (dispatch_pkg::alu_cls(ae.op) == dispatch_pkg::ALU_CLS_BRANCH);
     assign ar_pc     = ae.pc;
     assign ar_imm    = ae.imm;
 

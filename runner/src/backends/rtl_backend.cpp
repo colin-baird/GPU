@@ -1,5 +1,6 @@
 #include "runner/backends/rtl_backend.h"
 
+#include "gpu_sim/types.h"
 #include "rtl_backend_common.h"
 #include "runner/exit_codes.h"
 #include "runner/memory_dump.h"
@@ -69,17 +70,7 @@ void print_panic_diagnostic(const SmTopHarness& machine) {
 
 // dispatch_pkg::exec_unit_e as a trace label.
 const char* unit_name(uint32_t unit) {
-    switch (unit) {
-        case 0: return "alu";
-        case 1: return "mul";
-        case 2: return "div";
-        case 3: return "ldst";
-        case 4: return "sfu";
-        case 5: return "sys";
-        case 6: return "tensor";
-        case 7: return "copy";
-        default: return "?";
-    }
+    return unit < NUM_REAL_EXEC_UNITS ? kExecUnitNames[unit].rtl : "?";
 }
 
 // The `--trace` line, one per cycle on stderr from the launch pulse: the RTL peer of

@@ -52,7 +52,7 @@ which is the authority for anything this file does not answer.
    belongs on this side, never on the worker's.
 
    ```
-   cd rtl/synth/vivado && ./submit_alu_unit.sh          # run_in_background
+   cd rtl/synth/vivado && ./submit.sh alu_unit          # run_in_background
    ```
 
    **A job longer than ten minutes must be launched DETACHED.** The harness
@@ -60,7 +60,7 @@ which is the authority for anything this file does not answer.
    the remote session. Unit probes finish inside that; the whole SM does not:
 
    ```
-   VIVADO_THREADS=1 setsid nohup ./submit_sm_top.sh > <scratchpad>/vv-sm-top.log 2>&1 < /dev/null &
+   setsid nohup ./submit.sh sm_top > <scratchpad>/vv-sm-top.log 2>&1 < /dev/null &
    ```
 
    then watch `run.log` on the worker (a Monitor on
@@ -68,15 +68,16 @@ which is the authority for anything this file does not answer.
    completed|Number of Unrouted Nets|^status=`). **Pin threads low on a big
    job**: each synthesis thread is a ~4 GB helper process under Rosetta (2
    threads = three processes = 12 GB), and 8 threads on the SM OOM-killed the
-   VM (worker doc rule V1). `VIVADO_THREADS=1` is the safe whole-SM setting.
+   VM (worker doc rule V1). `VIVADO_THREADS=1` is the safe whole-SM setting,
+   and `probes.tsv` sets it for `sm_top`, `soc_top` and `cl_core`.
 
    Useful environment overrides: `VV_PART` (default `xcku5p-ffvb676-2-e`),
    `VV_MODE` (`ooc` default / `top`), `VV_XDC` (a different constraint file —
    the whole-SM Fmax rounds use `sm_top/fmax.xdc`, 3.2 ns), `VV_PHYSOPT=1`
    (`phys_opt_design` post-place and post-route; off by default so earlier
    rounds stay comparable), `VIVADO_THREADS` (pins the thread count),
-   `ALU_JOB`-style job overrides so a variant fits beside its baseline in a
-   distinct job dir.
+   `VV_JOB=vv-<name>` (one override for every probe) so a variant fits beside
+   its baseline in a distinct job dir.
 
 3. **Poll.** `./worker_status.sh`, or
    `ssh quartus-vm 'tail -3 builds/<job>/run.log'`. A Vivado job is ONE process
@@ -93,13 +94,17 @@ which is the authority for anything this file does not answer.
    The harvest is read-only on the worker and refuses a flow that is still
    running (exit 3), unmarked (74), failed (75) or incomplete (76). Do not
    work around a refusal — it is the mechanism that stops a harvest from
-   destroying a round. Reports land in `results/<job>/`, with exactly one prior
-   round kept under `prev-<stamp>/`.
+   destroying a round. Reports land in `results/<job>/` with the job's
+   `provenance.txt` (commit, dirty flag, source hashes, constraint file) and a
+   `summary.json`, with exactly one prior round kept under `prev-<stamp>/`. The
+   harvest also upserts the job's row in the tracked `results_index.tsv`; it
+   leaves the index alone for a dirty or missing provenance unless
+   `VV_INDEX_ALLOW_DIRTY=1`. Commit that file with the result.
 
 5. **Report what the numbers mean, not just what they are.** `impl_status` is
    the one hard gate. Quote `lut` / `ff` / `bram_tile` / `dsp` / `lut_mem`
-   against the probe's `expected.json` prose and the previous harvested round
-   of the same probe. If slack looks
+   against the probe's row in `rtl/synth/vivado/README.md` (the reasons behind
+   each number) and the previous harvested round of the same probe. If slack looks
    impossibly good, check that the XDC was actually read (`WNS 1e+30` and
    "Timing had been disabled during Placer" mean no clock was defined).
 
@@ -110,17 +115,22 @@ file; where a probe top already exists under `rtl/synth/probes/<unit>/` (the
 shelved Quartus flow's directory, still the home of the shared probe tops),
 read it from there.
 
-1. Copy `submit_alu_unit.sh`; point `RTL_DIR`-relative paths at the unit's
-   sources **in compile order** (packages first — `vv_stage` writes `sources.f`
-   from that order), set `JOB` (must start with `vv-`), `REV` and `TOP`.
+1. Add a row to `rtl/synth/vivado/probes.tsv`: the probe name (also the rev
+   and the probe directory), the top, the timeout, the thread count (`-` for
+   by-occupancy), the constraint file (`-` for the 6.667 ns fallback), and the
+   sources relative to `rtl/` **in compile order** (the unit's `.f`, or
+   explicit files, packages first — `vv_stage` writes `sources.f` from that
+   order). The job directory is `vv-<probe>` unless `VV_JOB` names another.
 2. **Read an existing probe top from `rtl/synth/probes/<unit>/` — do not copy
    it.** The harness idiom (parallel input re-rank, direct output capture
    rank, shift-chain stimulus) is a physical-measurement idiom, not a vendor
    one. A unit with no probe top there either is the top itself (when its
    boundary is already functional faces only) or gets a new top written to
    the same idiom.
-3. Write `<unit>/expected.json` **before the run**, pre-registering what you
-   expect and why (`eq`/`le`/`ge` gates, `expect` prose). At minimum: `impl_status eq Successful`, and the
+3. Write `<unit>/expected.json` **before the run**, pre-registering the gates
+   as `{"checks": {<key>: {<op>: <value>}}, "note": "<at most 200 characters>"}`
+   (`eq`/`le`/`ge`; `{}` for a key the reports must carry without a gate), and
+   put the reasons in the probe's README row. At minimum: `impl_status eq Successful`, and the
    inference rules the unit's design implies (`bram_tile`, `uram`, `dsp`,
    `lut_mem`).
 4. Pick the timeout from the unit's size. The ALU probe (~12K LUTs) uses
@@ -128,7 +138,7 @@ read it from there.
 
 **Every `rtl/prim/` wrapper carries its Xilinx steering attribute**
 (`ram_style` / `use_dsp`), so units with wrappers map by intent -- the
-whole SM does (`submit_sm_top.sh`, probe V2). Read the synthesis log's
+whole SM does (`./submit.sh sm_top`, probe V2). Read the synthesis log's
 `Block RAM: Final Mapping Report` / `Distributed RAM` / `DSP` tables for the
 census, and grep it for `Synth 8-7186` ("attribute ... ignored, not inferred
 as ram due to incorrect usage"): that is the signature of a storage shape

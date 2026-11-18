@@ -54,11 +54,14 @@ fold this node forms):
    width, lane geometry, the scratchpad queue depth, the TMEM row (one GPRF
    row at a 12-bit index) and the streamer port geometry are pinned across
    member packages. Checked: the elaboration guards in `sm_top.sv`.
-2. **The stall bank covers the whole map or is one flop.** The indices are
-   the `WB_STALL_*` localparams of `issue_cluster` (0..4, ALU skid slice
-   from 13), `sm_outer_cluster` (5..7, multiply and SFU skid slices) and
-   `sm_top` (8..12, tensor slice from 25). Checked: the `STALL_REPL` guards
-   in all three and `tensor_core_cluster`'s `TC_STALL_REPL` guard.
+2. **The stall bank covers the whole map or is one flop.** The map is the
+   packed struct `dispatch_pkg::wb_stall_bank_t`, one named field per
+   consumer: `issue_cluster`'s five scalars at bits 0..4 and its ALU skid
+   slice, `sm_outer_cluster`'s three at 5..7 and the multiply and SFU skid
+   slices, `sm_top`'s five at 8..12; the tensor slice follows the struct,
+   from `dispatch_pkg::WB_STALL_W`. Each level reads the bank through a
+   `stall_bank` view of that type. Checked: the `STALL_REPL` guards in all
+   three and `tensor_core_cluster`'s `TC_STALL_REPL` guard.
 3. **Each consumer reads its replica(s) directly.** A re-registered copy
    would lag two cycles and break the depth each unit's skid rank is sized
    for. Unchecked.
@@ -90,9 +93,9 @@ fold this node forms):
   consumer keeps each clock-enable fan-out small. The lag is covered inside
   each fixed unit by a skid rank behind its result rank, selected under the
   unit's own `WB_SKID_REPL`-wide skid slice of the bank. `STALL_REPL == 1` is the other legal shape: one flop
-  on a dedicated high-fan-out network; `stall_idx()` resolves every scalar
-  index to 0 and the tensor slice becomes a fan-out of replica 0, so the
-  map is written once. `wb_arbiter` keeps the stall equation as a named
+  on a dedicated high-fan-out network; each level's `stall_bank` view
+  replicates replica 0 into every field and the tensor slice becomes a
+  fan-out of replica 0, so the map is written once. `wb_arbiter` keeps the stall equation as a named
   node in both shapes so a physical assignment can target it.
 - **The freeze is deliberately uneven.** `lsu_cluster` has no freeze port:
   its producer spaces presentations (§4.3's LDST countdown), and a freeze

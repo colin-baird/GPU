@@ -96,7 +96,7 @@ module divide_unit (
                       || (face_v == dispatch_pkg::DIV_V_REMU);
 
     logic face_wb;
-    assign face_wb = dp_bundle_q.has_rd && (dp_bundle_q.rd != 5'd0);
+    assign face_wb = dispatch_pkg::writes_rd(dp_bundle_q.has_rd, dp_bundle_q.rd);
 
     // A group participates iff it has an active lane; a warp with none runs group 0 alone,
     // whose cursors load empty, so it spends INIT + 1 iterate + FIXUP (K = 3).

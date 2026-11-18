@@ -214,6 +214,9 @@ if(BUILD_TESTS)
                          ${CMAKE_SOURCE_DIR}/tools/lint_timing_naming.py
                          --compile-db ${CMAKE_BINARY_DIR}/compile_commands.json
                          --sim-root ${CMAKE_SOURCE_DIR}/sim)
+        add_test(NAME timing_naming_lint_selftest
+                 COMMAND ${Python3_EXECUTABLE}
+                         ${CMAKE_SOURCE_DIR}/tools/test_lint_timing_naming.py)
         # No plan-document references in source files: comments must be
         # timeless (rationale stated in place or in the spec, never a pointer
         # into project-plans/). Use `tools/lint_no_plan_refs.py --report-only`
@@ -270,6 +273,22 @@ if(BUILD_TESTS)
                          ${CMAKE_SOURCE_DIR}/tools/test_check_sim_rtl_constants.py)
         set_tests_properties(sim_rtl_constants_selftest PROPERTIES
                              ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
+        # Each rtl/*.f against the closure of its top's instantiations and
+        # package imports, with every package listed before its users.
+        add_test(NAME rtl_filelists
+                 COMMAND ${Python3_EXECUTABLE}
+                         ${CMAKE_SOURCE_DIR}/tools/gen_rtl_filelists.py --check)
+        add_test(NAME rtl_filelists_selftest
+                 COMMAND ${Python3_EXECUTABLE}
+                         ${CMAKE_SOURCE_DIR}/tools/test_gen_rtl_filelists.py)
+        # The RTL style rules slang-tidy does not check, reported without
+        # failing until the tree is clean.
+        add_test(NAME rtl_style_lint
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/lint_rtl_style.py
+                         --report-only --summary)
+        add_test(NAME rtl_style_lint_selftest
+                 COMMAND ${Python3_EXECUTABLE}
+                         ${CMAKE_SOURCE_DIR}/tools/test_lint_rtl_style.py)
         set_tests_properties(signal_diagram_ast_snapshot PROPERTIES
                              ENVIRONMENT "GPU_SIGNAL_COMPILE_DB=${CMAKE_BINARY_DIR}/compile_commands.json")
         # Divergence instrumentation pass: CFG/IPDOM/insertion snapshots,
@@ -302,6 +321,15 @@ if(BUILD_TESTS)
         add_test(NAME gpt2_model_selftest
                  COMMAND ${Python3_EXECUTABLE}
                          ${CMAKE_SOURCE_DIR}/tools/gpt2_model.py selftest)
+        # `ctest -L lint`: the source-tree checks and their self-tests.
+        set_property(TEST timing_naming_lint timing_naming_lint_selftest
+                          no_plan_refs_lint check_comment_only
+                          history_vocab_lint comment_budget_lint comment_refs_lint
+                          history_vocab_lint_selftest comment_budget_lint_selftest
+                          comment_refs_lint_selftest sim_rtl_constants
+                          sim_rtl_constants_selftest rtl_filelists rtl_filelists_selftest
+                          rtl_style_lint rtl_style_lint_selftest
+                     APPEND PROPERTY LABELS lint)
     endif()
 
     # RTL workload trace replay (ladder rung L2): the capture fixtures name the
@@ -313,6 +341,23 @@ if(BUILD_TESTS)
     # it links that harness's support library rather than duplicating the
     # seeded operand generator and the divergence report shape.
     add_subdirectory(rtl/tb/lockstep)
+
+    # Labels for the tests registered in other directories: the simulator's
+    # Catch2 suites and the RTL replay (L2) and lockstep (L3) rungs. Setting a
+    # property on another directory's tests needs CMake 3.28.
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.28)
+        foreach(_dir_label IN ITEMS "sim/tests|sim_unit" "rtl/tb/replay|rtl_l2"
+                                    "rtl/tb/lockstep|rtl_l3")
+            string(REPLACE "|" ";" _dir_label "${_dir_label}")
+            list(GET _dir_label 0 _dir)
+            list(GET _dir_label 1 _label)
+            get_property(_dir_tests DIRECTORY ${_dir} PROPERTY TESTS)
+            if(_dir_tests)
+                set_property(TEST ${_dir_tests} DIRECTORY ${_dir}
+                             APPEND PROPERTY LABELS ${_label})
+            endif()
+        endforeach()
+    endif()
 
     # `cmake --build build --target check` — the parallel test sweep. Every
     # test is one single-threaded simulator process and every number the suite

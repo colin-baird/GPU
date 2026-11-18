@@ -295,10 +295,6 @@ public:
     void claim_port() { port_claimed_ = true; }
 
     void seed() override {
-        // Discard staging left by a commit() the owning stage skipped under
-        // the writeback-stall freeze (spec §4.7), so the re-evaluated cycle
-        // re-derives identically instead of re-stacking its push or pop. After
-        // a normal commit() the staging is already empty.
         staged_pushes_.clear();
         pops_ = 0;
         port_claimed_ = false;
@@ -356,7 +352,9 @@ private:
 
 // Mixin for a timing-model class that owns Reg / PulseReg / RegFifo state.
 // The class calls register_state(&r1, &r2, ...) once in its constructor body;
-// seed_all() / commit_all() / reset_all() then drive every enrolled primitive.
+// seed_all() / reset_all() drive every enrolled primitive, commit_all() the
+// gated ones. register_state(Ungated{}, ...) enrolls state outside the
+// writeback-stall freeze (spec §4.7), which commit_ungated() latches.
 // Non-copyable and non-movable: the enrolled pointers refer into this object.
 class RegisteredStage {
 public:
@@ -366,20 +364,38 @@ public:
     RegisteredStage(RegisteredStage&&) = delete;
     RegisteredStage& operator=(RegisteredStage&&) = delete;
 
-    void seed_all()   { for (RegBase* r : regs_) r->seed(); }
-    void commit_all() { for (RegBase* r : regs_) r->commit(); }
-    void reset_all()  { for (RegBase* r : regs_) r->reset(); }
+    void seed_all() {
+        for (RegBase* r : regs_.gated) r->seed();
+        for (RegBase* r : regs_.ungated) r->seed();
+    }
+    void commit_all()     { for (RegBase* r : regs_.gated) r->commit(); }
+    void commit_ungated() { for (RegBase* r : regs_.ungated) r->commit(); }
+    void reset_all() {
+        for (RegBase* r : regs_.gated) r->reset();
+        for (RegBase* r : regs_.ungated) r->reset();
+    }
 
 protected:
     ~RegisteredStage() = default;
 
+    struct Ungated {};
+
     template <typename... Regs>
     void register_state(Regs*... regs) {
-        (regs_.push_back(regs), ...);
+        (regs_.gated.push_back(regs), ...);
+    }
+
+    template <typename... Regs>
+    void register_state(Ungated, Regs*... regs) {
+        (regs_.ungated.push_back(regs), ...);
     }
 
 private:
-    std::vector<RegBase*> regs_;   // timing-naming-allow: RegisteredStage internal registry
+    struct Registry {
+        std::vector<RegBase*> gated;
+        std::vector<RegBase*> ungated;
+    };
+    Registry regs_;   // timing-naming-allow: RegisteredStage internal registry
 };
 
 } // namespace gpu_sim

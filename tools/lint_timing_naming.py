@@ -74,24 +74,20 @@ State-shape rules:
 
   *Cross-module-read layer* — a libclang pass over the timing `.cpp`
   translation units. It finds every cross-module `other->next_*()`
-  member-call read and classifies it by dataflow direction against the
-  shared `MODULE_ORDER`:
+  member-call read and checks it against the real evaluation order:
+  the `TickStage` arrays `tick()` passes to `evaluate_stage()`
+  (`pipeline_order.derive_evaluation_order`). In every evaluate sweep
+  that runs both classes, the producer's first evaluate step must come
+  before the reader's step (the stage that calls the enclosing method,
+  or the reader's first step when a helper holds the read). A reader
+  that runs first does not see what the producer stages this cycle.
 
-    - reader upstream of producer  → COMBINATIONAL backward → OK
-      (legitimate back-pressure / stall — the expected first-class use
-      of a `next_*` cross-module read).
-    - reader downstream of producer → COMBINATIONAL forward → VIOLATION
-      (collapses pipeline depth; no such edge is legitimate).
-    - reader == producer → self-read of an own staging field → exempt.
-
-  There is no allowlist of legitimate back edges — direction is
-  structural. Control-cluster orchestrators (`TimingModel`,
-  `PanicController`) are exempt as *readers*: they observe arbitrary
-  module state from orchestration methods and are not part of the
-  linear pipeline dataflow. The one named exception is
-  `ExternalMemoryInterface::next_has_response()`, a `next_`-prefixed
-  compatibility alias that actually returns committed state — see
-  `NEXT_PREFIX_COMMITTED_ALIASES`.
+  A module reading its own `next_*` is exempt, and so are the
+  control-cluster orchestrators (`TimingModel`, `PanicController`) as
+  readers. `NEXT_PREFIX_COMMITTED_ALIASES` names a `next_`-prefixed
+  accessor that returns committed state. `ORDER_EXCEPTIONS` lists the
+  flagged reads that are accepted, each with its reason; a flagged read
+  missing from it fails, and so does a row that matches no read.
 
 Default mode is enforcement: any finding exits non-zero. The
 `--report-only` flag preserves the legacy behavior for local
@@ -127,24 +123,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from pipeline_order import (  # noqa: E402
     CONTROL_MODULES,
-    MODULE_ORDER,
+    EvaluationOrder,
+    OrderParseError,
+    derive_evaluation_order,
     module_index,
 )
 
 # `next_`-prefixed accessors that, by documented exception, return
 # committed end-of-previous-cycle state rather than a live mid-tick
 # transient — so a cross-module read of them is NOT a combinational
-# edge regardless of dataflow direction. The cross-module-read layer
-# skips these with an explicit note.
-#
-#   ExternalMemoryInterface::next_has_response() is a compatibility
-#   alias for current_has_response(). The cache reads it at the top of
-#   cache.evaluate(), before mem_if.evaluate() produces this cycle's
-#   responses, so it is already a committed-state read. The MODULE_ORDER
-#   rule would classify the read as "backward / OK" for the wrong reason
-#   (it is not a back-pressure signal at all); the alias is exempted
-#   explicitly instead of being silently accepted. Documented in
-#   resources/timing_discipline.md row 15 and resources/perf_sim_arch.md.
+# edge regardless of evaluation order. Documented in
+# resources/timing_discipline.md row 15 and resources/perf_sim_arch.md.
 NEXT_PREFIX_COMMITTED_ALIASES: dict[str, str] = {
     "next_has_response": (
         "ExternalMemoryInterface::next_has_response() is a compatibility "
@@ -153,10 +142,21 @@ NEXT_PREFIX_COMMITTED_ALIASES: dict[str, str] = {
     ),
 }
 
-# Concrete classes that the unit hierarchy collapses to a single
-# MODULE_ORDER position. A read through an `ExternalMemoryInterface*`
-# resolves to the abstract base; its concrete backends share the base's
-# dataflow slot.
+# Flagged cross-module reads that are accepted, keyed (reader, producer,
+# accessor, sweep array); sweep "*" means no sweep evaluates both. Each
+# row needs a reason. The table only shrinks: a row that matches no read
+# fails the lint.
+ORDER_EXCEPTIONS: dict[tuple[str, str, str, str], str] = {
+    ("CopyEngine", "ExternalMemoryInterface", "next_read_request_staged",
+     "kPanicEvaluate"): (
+        "the cache stages the port's read-request slot, and the cache "
+        "evaluates before the copy engine in both sweeps"
+    ),
+}
+
+# Concrete classes that the unit hierarchy collapses to one module. A
+# read through an `ExternalMemoryInterface*` resolves to the abstract
+# base, which is the member type the stage arrays evaluate.
 MODULE_NAME_REWRITE: dict[str, str] = {
     "FixedLatencyMemory":    "ExternalMemoryInterface",
     "DRAMSim3Memory":        "ExternalMemoryInterface",
@@ -214,7 +214,7 @@ TIMING_MODULES: set[str] = {
 # always `private` to its owning stage, so a `<reg>.next_mut()` call is the
 # stage touching its own register, never a cross-stage edge. Cross-stage
 # reads still go through the *stage's* own `next_*()` accessor, whose
-# declaring class resolves via MODULE_ORDER and is checked normally.
+# declaring class is a pipeline module and is checked normally.
 INTERNAL_HELPER_CLASSES: set[str] = {
     "MSHRFile",
     "Reg",
@@ -1222,16 +1222,13 @@ def lint_directory(header_dir: Path) -> list[Finding]:
 # Cross-module-read layer
 #
 # A libclang pass over the timing `.cpp` translation units. It finds
-# every cross-module `other->next_*()` member-call read and classifies
-# it by dataflow direction against the shared `MODULE_ORDER`.
+# every cross-module `other->next_*()` member-call read and checks it
+# against the stage arrays' real evaluation order.
 # ───────────────────────────────────────────────────────────────────────
 
 
 def _normalize_module(name: str | None) -> str | None:
-    """Collapse a concrete class spelling to its MODULE_ORDER identity.
-
-    Concrete `ExternalMemoryInterface` backends and the gather-buffer
-    source wrapper share their base's dataflow slot
+    """Collapse a concrete class spelling to its pipeline-module identity
     (`MODULE_NAME_REWRITE`). Returns the canonical module name, or
     `None` if `name` is not a pipeline module.
     """
@@ -1271,8 +1268,8 @@ def _record_ancestor(cursor: "object") -> str | None:
 
 
 def _scan_tu_for_cross_module_reads(
-    tu: "object", sim_timing_dir: str, findings: list[Finding],
-    seen: set[tuple[str, int, str]],
+    tu: "object", sim_timing_dir: str, check: "OrderCheck",
+    findings: list[Finding], seen: set[tuple[str, int, str]],
 ) -> None:
     """Walk one translation unit for `other->next_*()` member calls and
     append cross-module-read findings.
@@ -1343,17 +1340,68 @@ def _scan_tu_for_cross_module_reads(
             seen.add(key)
             _classify_cross_module_read(
                 abs_path, loc.line, callee_name,
-                producer_raw, reader_raw, findings,
+                producer_raw, reader_raw, method.spelling, check, findings,
             )
+
+
+@dataclass
+class OrderCheck:
+    """The evaluation order a read is checked against, the exception
+    table, and the table keys some read matched."""
+
+    order: EvaluationOrder
+    exceptions: dict[tuple[str, str, str, str], str] = field(
+        default_factory=lambda: dict(ORDER_EXCEPTIONS))
+    matched: set[tuple[str, str, str, str]] = field(default_factory=set)
+
+    def unmatched_rows(self) -> list[Finding]:
+        return [
+            Finding(
+                file=Path(__file__).resolve(), line=0, rule="order-exception",
+                message=(
+                    f"ORDER_EXCEPTIONS row {key} matches no flagged read; "
+                    f"delete it"
+                ),
+            )
+            for key in sorted(set(self.exceptions) - self.matched)
+        ]
+
+
+def _module_steps(order: EvaluationOrder, sweep: str,
+                  module: str) -> list[tuple[int, str | None]]:
+    return [step for cls, steps in order.steps.get(sweep, {}).items()
+            if MODULE_NAME_REWRITE.get(cls, cls) == module for step in steps]
+
+
+def order_violations(order: EvaluationOrder, reader: str, reader_method: str,
+                     producer: str) -> list[tuple[str, int, int]]:
+    """(sweep, reader position, producer position) for every evaluate
+    sweep in which `reader` runs before `producer`'s first step, or
+    [("*", -1, -1)] when no sweep evaluates both."""
+    violations: list[tuple[str, int, int]] = []
+    ordered = False
+    for sweep in order.sweeps:
+        reader_steps = _module_steps(order, sweep, reader)
+        producer_steps = _module_steps(order, sweep, producer)
+        if not reader_steps or not producer_steps:
+            continue
+        ordered = True
+        named = [pos for pos, m in reader_steps if m == reader_method]
+        r = named[0] if named else min(pos for pos, _ in reader_steps)
+        p = min(pos for pos, _ in producer_steps)
+        if p >= r:
+            violations.append((sweep, r, p))
+    return violations if ordered else [("*", -1, -1)]
 
 
 def _classify_cross_module_read(
     abs_path: str, line: int, callee_name: str,
-    producer_raw: str, reader_raw: str | None,
-    findings: list[Finding],
+    producer_raw: str, reader_raw: str | None, reader_method: str,
+    check: OrderCheck, findings: list[Finding],
 ) -> None:
-    """Classify a single `producer_raw::callee_name()` read performed by
-    `reader_raw` and append a finding iff it is a violation."""
+    """Check a single `producer_raw::callee_name()` read performed in
+    `reader_raw::reader_method` and append a finding iff it is a
+    violation."""
     producer = _normalize_module(producer_raw)
     reader = _normalize_module(reader_raw)
 
@@ -1372,7 +1420,7 @@ def _classify_cross_module_read(
             message=(
                 f"{callee_name}() — declaring class {producer_raw!r} is "
                 f"not a known pipeline module; receiver class failed to "
-                f"resolve to a MODULE_ORDER entry"
+                f"resolve to a pipeline module"
             ),
         ))
         return
@@ -1407,28 +1455,29 @@ def _classify_cross_module_read(
     if reader in CONTROL_MODULES:
         return
 
-    ri = module_index(reader)
-    pi = module_index(producer)
-
-    if ri < pi:
-        # Reader upstream of producer → combinational backward →
-        # legitimate back-pressure / stall.
-        return
-
-    # Reader downstream of the producer → combinational forward →
-    # violation (the self-read case is already returned above).
-    findings.append(Finding(
-        file=Path(abs_path), line=line, rule="cross-module-read",
-        message=(
-            f"{reader}::… reads {producer}::{callee_name}() — "
-            f"combinational *forward* edge ({reader} is downstream of "
-            f"{producer} in the pipeline dataflow order). A `next_*` "
-            f"cross-module read is only legitimate as a "
-            f"combinational-backward back-pressure / stall signal; a "
-            f"forward read collapses pipeline depth. Stage the value "
-            f"through a REGISTERED current_*/next_* pair instead."
-        ),
-    ))
+    for sweep, r, p in order_violations(check.order, reader, reader_method,
+                                        producer):
+        key = (reader, producer, callee_name, sweep)
+        if key in check.exceptions:
+            check.matched.add(key)
+            continue
+        if sweep == "*":
+            detail = (f"no evaluate sweep runs both {reader} and "
+                      f"{producer}, so the read cannot be ordered")
+        else:
+            detail = (f"in {sweep} {reader} evaluates at position {r}, "
+                      f"before {producer}'s first step at {p}, so it does "
+                      f"not see what {producer} stages this cycle")
+        findings.append(Finding(
+            file=Path(abs_path), line=line, rule="cross-module-read",
+            message=(
+                f"{reader}::{reader_method}() reads "
+                f"{producer}::{callee_name}(): {detail}. A `next_*` read "
+                f"is legitimate only after its producer evaluates; stage "
+                f"the value through a REGISTERED pair, or reorder the "
+                f"sweep in timing_model.cpp."
+            ),
+        ))
 
 
 def lint_cross_module_reads(
@@ -1486,11 +1535,27 @@ def lint_cross_module_reads(
         )
         return [], skip_notes
 
+    cpp_path = sim_root / "src" / "timing" / "timing_model.cpp"
+    header_path = (sim_root / "include" / "gpu_sim" / "timing"
+                   / "timing_model.h")
+    try:
+        order = derive_evaluation_order(cpp_path.read_text(),
+                                        header_path.read_text())
+    except (OSError, OrderParseError) as exc:
+        skip_notes.append(
+            f"cross-module-read layer skipped: evaluation order not "
+            f"derivable from {cpp_path} ({exc})"
+        )
+        return [], skip_notes
+
     sim_timing_dir = str((sim_root / "src" / "timing").resolve()) + os.sep
+    check = OrderCheck(order)
     findings: list[Finding] = []
     seen: set[tuple[str, int, str]] = set()
     for tu in tus:
-        _scan_tu_for_cross_module_reads(tu, sim_timing_dir, findings, seen)
+        _scan_tu_for_cross_module_reads(tu, sim_timing_dir, check,
+                                        findings, seen)
+    findings.extend(check.unmatched_rows())
 
     findings.sort(key=lambda f: (str(f.file), f.line, f.rule))
     return findings, skip_notes
@@ -1582,9 +1647,10 @@ def main(argv: list[str] | None = None) -> int:
         f"\nlint_timing_naming: {len(findings)} finding(s) — failing "
         "build. Suppress a single header-naming finding with a per-line "
         "comment like `// timing-naming-allow: <reason>`; a "
-        "cross-module-read finding means a combinational-forward edge "
-        "exists and must be fixed (stage the value through a REGISTERED "
-        "pair) — it cannot be annotated away.",
+        "cross-module-read finding is a `next_*` read that runs before "
+        "its producer evaluates and must be fixed (stage the value "
+        "through a REGISTERED pair, or reorder the sweep) — it cannot be "
+        "annotated away.",
         file=sys.stderr,
     )
     return 1

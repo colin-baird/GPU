@@ -6,6 +6,7 @@
 core/dispatch_pkg.sv
 core/issue_pkg.sv
 common/prio_lowest_oh.sv
+common/rr_ptr.sv
 core/warp_scheduler.sv
 core/scoreboard.sv
 synth/probes/warp_scheduler/synth_probe_warp_scheduler.sv

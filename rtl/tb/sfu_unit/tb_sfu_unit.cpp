@@ -382,10 +382,7 @@ void reset(Vsfu_unit& dut) {
     dut.tl_addr = 0;
     dut.tl_data = 0;
     for (int i = 0; i < dispatch_tb::kBundleWords; i++) dut.dp_bundle_q[i] = 0;
-    for (int i = 0; i < kLanes; i++) {
-        dut.dp_rs1_q[i] = 0;
-        dut.dp_rs2_q[i] = 0;
-    }
+    for (int i = 0; i < kLanes; i++) dut.dp_rs1_q[i] = 0;
     g_face_guard.reset();
     tick(dut);
     tick(dut);

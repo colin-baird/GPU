@@ -106,9 +106,7 @@ MODULE_CLUSTER: dict[str, str] = {
     "TimingModel":             "Control",
 }
 
-# Render order within each cluster. Sourced from the shared
-# `pipeline_order` module so the AST extractor, the markdown extractor,
-# the renderer, and `lint_timing_naming.py` all share one ordering.
+# Render order within each cluster: the shared `pipeline_order.MODULE_ORDER`.
 MODULE_ORDER: list[str] = list(_PIPELINE_ORDER)
 
 # Modules that don't inherit PipelineStage or ExecutionUnit. They still

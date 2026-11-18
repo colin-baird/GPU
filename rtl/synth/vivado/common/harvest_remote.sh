@@ -51,5 +51,13 @@ done
 
 paths=$(ls "${rev}".paths_*.rpt 2>/dev/null || true)
 [ -f .flow.done ] && set -- "$@" .flow.done
+# Written at staging, before the lock and admission; flow.sh rewrites run.log
+# only after both. A provenance newer than run.log is a refused later
+# submission's, so it is left out and the index refuses as for a missing one.
+if [ -f provenance.txt ] && [ provenance.txt -nt run.log ]; then
+    echo "WARNING: provenance.txt is newer than this round's run.log (a later submission staged over it); not harvested" >&2
+elif [ -f provenance.txt ]; then
+    set -- "$@" provenance.txt
+fi
 # shellcheck disable=SC2086  # $paths is a whitespace-separated file list
 tar cf - "$@" ${paths}

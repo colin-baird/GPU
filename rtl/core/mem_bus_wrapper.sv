@@ -81,9 +81,7 @@ module mem_bus_wrapper (
     localparam int unsigned MAX_READS  = lsu_pkg::MAX_READ_IDS;
     localparam int unsigned BC_W       = lsu_pkg::BURSTCOUNT_W;
 
-    // Width-pinned constants in the fifo_reg idiom: apostrophe casts are
-    // outside the frontend-intersection subset (rtl_coding_standard.md
-    // § The subset is pinned empirically), so parameters are part-selected.
+    // Width-pinned constants: parameters are part-selected, never cast.
     localparam int unsigned BEATS_M1 = BEATS - 1;
     localparam logic [BEAT_W-1:0] BEAT_ONE  = {{(BEAT_W-1){1'b0}}, 1'b1};
     localparam logic [BEAT_W-1:0] BEAT_LAST = BEATS_M1[BEAT_W-1:0];
@@ -170,15 +168,8 @@ module mem_bus_wrapper (
     // -----------------------------------------------------------------
     // Pending-read-id queue (in-order returns, §5.6.1)
     // -----------------------------------------------------------------
-    logic             pend_head_valid_q;
     logic [ID_W-1:0]  pend_head_id_q;
-    logic             pend_full_q;
     logic             rd_last_beat;
-
-    // Unread occupancy outputs; ids are unique, so occupancy <= MAX_READS by
-    // construction.
-    logic [$clog2(MAX_READS+1)-1:0] unused_pend_size_q;
-    logic [$clog2(MAX_READS+1):0]   unused_pend_pushes_q;
 
     fifo_reg #(
         .WIDTH (ID_W),
@@ -188,18 +179,17 @@ module mem_bus_wrapper (
         .rst_n        (rst_n),
         .push         (rd_issued),
         .push_data    (cmd_id_q),
-        .head_valid_q (pend_head_valid_q),
+        // PINCONNECTEMPTY waiver: only the head id is read; the header bounds the occupancy.
+        /* verilator lint_off PINCONNECTEMPTY */
+        .head_valid_q (),
+        .full_q       (),
+        .size_q       (),
+        .pushes_q     (),
+        /* verilator lint_on PINCONNECTEMPTY */
         .head_data_q  (pend_head_id_q),
-        .full_q       (pend_full_q),
-        .size_q       (unused_pend_size_q),
-        .pushes_q     (unused_pend_pushes_q),
         .pop          (rd_last_beat),
         .stall        (1'b0)
     );
-
-    logic unused_pend_sink;
-    assign unused_pend_sink = pend_full_q && pend_head_valid_q
-                              && (|unused_pend_size_q) && (|unused_pend_pushes_q);
 
     // -----------------------------------------------------------------
     // Read-return beat presentation

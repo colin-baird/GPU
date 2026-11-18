@@ -103,23 +103,6 @@ module decode_unit #(
     localparam int unsigned P_RS2  = issue_pkg::IB_PEND_RS2;
     localparam int unsigned P_RD   = issue_pkg::IB_PEND_RD;
 
-    // ---- RV32 opcodes (§2.1, §2.2-§2.7) -----------------------------------
-    localparam logic [6:0] OPC_LUI     = 7'b0110111;
-    localparam logic [6:0] OPC_AUIPC   = 7'b0010111;
-    localparam logic [6:0] OPC_JAL     = 7'b1101111;
-    localparam logic [6:0] OPC_JALR    = 7'b1100111;
-    localparam logic [6:0] OPC_BRANCH  = 7'b1100011;
-    localparam logic [6:0] OPC_LOAD    = 7'b0000011;
-    localparam logic [6:0] OPC_STORE   = 7'b0100011;
-    localparam logic [6:0] OPC_OP_IMM  = 7'b0010011;
-    localparam logic [6:0] OPC_OP      = 7'b0110011;
-    localparam logic [6:0] OPC_FENCE   = 7'b0001111;
-    localparam logic [6:0] OPC_SYSTEM  = 7'b1110011;
-    localparam logic [6:0] OPC_TENSOR  = 7'b0001011;   // custom-0 (§2.2, §2.6)
-    localparam logic [6:0] OPC_SFU     = 7'b0101011;   // custom-1 (§2.3)
-    localparam logic [6:0] OPC_SHLD    = 7'b1011011;   // custom-2 (§2.4-§2.7)
-    localparam logic [6:0] OPC_SHST    = 7'b1111011;   // custom-3 (§2.4)
-
     // ---- funct7 (§2.1) -----------------------------------------------------
     localparam logic [6:0] F7_BASE   = 7'h00;
     localparam logic [6:0] F7_ALT    = 7'h20;   // SUB, SRA
@@ -181,21 +164,21 @@ module decode_unit #(
     logic o_lui, o_auipc, o_jal, o_jalr, o_branch, o_load, o_store, o_opimm;
     logic o_op, o_fence, o_system, o_tensor, o_sfu, o_shld, o_shst;
 
-    assign o_lui    = (opcode == OPC_LUI);
-    assign o_auipc  = (opcode == OPC_AUIPC);
-    assign o_jal    = (opcode == OPC_JAL);
-    assign o_jalr   = (opcode == OPC_JALR);
-    assign o_branch = (opcode == OPC_BRANCH);
-    assign o_load   = (opcode == OPC_LOAD);
-    assign o_store  = (opcode == OPC_STORE);
-    assign o_opimm  = (opcode == OPC_OP_IMM);
-    assign o_op     = (opcode == OPC_OP);
-    assign o_fence  = (opcode == OPC_FENCE);
-    assign o_system = (opcode == OPC_SYSTEM);
-    assign o_tensor = (opcode == OPC_TENSOR);
-    assign o_sfu    = (opcode == OPC_SFU);
-    assign o_shld   = (opcode == OPC_SHLD);
-    assign o_shst   = (opcode == OPC_SHST);
+    assign o_lui    = (opcode == rv_pkg::OPC_LUI);
+    assign o_auipc  = (opcode == rv_pkg::OPC_AUIPC);
+    assign o_jal    = (opcode == rv_pkg::OPC_JAL);
+    assign o_jalr   = (opcode == rv_pkg::OPC_JALR);
+    assign o_branch = (opcode == rv_pkg::OPC_BRANCH);
+    assign o_load   = (opcode == rv_pkg::OPC_LOAD);
+    assign o_store  = (opcode == rv_pkg::OPC_STORE);
+    assign o_opimm  = (opcode == rv_pkg::OPC_OP_IMM);
+    assign o_op     = (opcode == rv_pkg::OPC_OP);
+    assign o_fence  = (opcode == rv_pkg::OPC_FENCE);
+    assign o_system = (opcode == rv_pkg::OPC_SYSTEM);
+    assign o_tensor = (opcode == rv_pkg::OPC_TENSOR);
+    assign o_sfu    = (opcode == rv_pkg::OPC_SFU);
+    assign o_shld   = (opcode == rv_pkg::OPC_SHLD);
+    assign o_shst   = (opcode == rv_pkg::OPC_SHST);
 
     logic f7_base, f7_alt, f7_muldiv;
 
@@ -212,7 +195,7 @@ module decode_unit #(
 
     assign f3_shift  = (f3 == F3_SLL) || (f3 == F3_SRL_SRA);
     assign f3_alt_ok = (f3 == F3_ADD_SUB) || (f3 == F3_SRL_SRA);
-    assign f3_br_ok  = (f3 != 3'h2) && (f3 != 3'h3);
+    assign f3_br_ok  = rv_pkg::br_f3_ok(f3);
     assign f3_ld_ok  = (f3 != 3'h3) && (f3 != 3'h6) && (f3 != 3'h7);
     assign f3_st_ok  = (f3 <= 3'h2);
 
@@ -389,11 +372,9 @@ module decode_unit #(
 
     assign imm_i     = {{20{dq_word_q[31]}}, dq_word_q[31:20]};
     assign imm_s     = {{20{dq_word_q[31]}}, dq_word_q[31:25], dq_word_q[11:7]};
-    assign imm_b     = {{19{dq_word_q[31]}}, dq_word_q[31], dq_word_q[7],
-                        dq_word_q[30:25], dq_word_q[11:8], 1'b0};
+    assign imm_b     = rv_pkg::imm_b(dq_word_q);
     assign imm_u     = {dq_word_q[31:12], 12'd0};
-    assign imm_j     = {{11{dq_word_q[31]}}, dq_word_q[31], dq_word_q[19:12],
-                        dq_word_q[20], dq_word_q[30:21], 1'b0};
+    assign imm_j     = rv_pkg::imm_j(dq_word_q);
     assign imm_z     = {20'd0, dq_word_q[31:20]};
     assign imm_shamt = {27'd0, dq_word_q[24:20]};
 
@@ -483,35 +464,25 @@ module decode_unit #(
 
     // The unit-local op (§4.5). FENCE, SETRPC, CPSHAPE, TLOOKUP, BARRIER and CPASYNC decode to
     // an all-zero op and contribute no term. INVALID's term stays out of `op_p`, as for `unit`.
-    localparam logic [1:0] CLS_ARITH   = dispatch_pkg::ALU_CLS_ARITH;
-    localparam logic [1:0] CLS_BRANCH  = dispatch_pkg::ALU_CLS_BRANCH;
-    localparam logic [1:0] CLS_JUMP    = dispatch_pkg::ALU_CLS_JUMP;
-    localparam logic [1:0] CLS_SPECIAL = dispatch_pkg::ALU_CLS_SPECIAL;
-
-    localparam logic [OP_W-1:0] OP_LUI_C  = {CLS_ARITH, 1'b0, 2'd0, 1'b1,
-                                             dispatch_pkg::ALU_FN_LUI};
-    localparam logic [OP_W-1:0] OP_AUI_C  = {CLS_ARITH, 1'b0, 2'd0, 1'b1,
-                                             dispatch_pkg::ALU_FN_AUIPC};
-    localparam logic [OP_W-1:0] OP_JAL_C  = {CLS_JUMP, 1'b1, 2'd0, 1'b0, 4'd0};
-    localparam logic [OP_W-1:0] OP_JALR_C = {CLS_JUMP, 1'b0, 2'd0, 1'b1, 4'd0};
-    localparam logic [OP_W-1:0] OP_ECAL_C = {7'd0, dispatch_pkg::SYS_OP_ECALL};
-    localparam logic [OP_W-1:0] OP_EBRK_C = {7'd0, dispatch_pkg::SYS_OP_EBREAK};
-    localparam logic [OP_W-1:0] OP_TMRD_C = {CLS_SPECIAL, 1'b0,
-                                             dispatch_pkg::ALU_SP_TMEMRD, 4'd0};
-    localparam logic [OP_W-1:0] OP_JOIN_C = {CLS_SPECIAL, 1'b0,
-                                             dispatch_pkg::ALU_SP_JOIN, 4'd0};
-    localparam logic [OP_W-1:0] OP_TMZ_C  = {7'd0, 1'b0,
-                                             dispatch_pkg::TN_OP_TMEMZ};
-    localparam logic [OP_W-1:0] OP_TMLD_C = {7'd0, 1'b0,
-                                             dispatch_pkg::TN_OP_TMEMLD};
-    localparam logic [OP_W-1:0] OP_TWT_C  = {7'd0, dispatch_pkg::SYS_OP_TWAIT};
-    localparam logic [OP_W-1:0] OP_CPW_C  = {7'd0, dispatch_pkg::SYS_OP_CPWAIT};
-    localparam logic [OP_W-1:0] OP_TMB_C  = {7'd0,
-                                             dispatch_pkg::SYS_OP_TMEMBASE};
-    localparam logic [OP_W-1:0] OP_INV_C  = {7'd0,
-                                             dispatch_pkg::SYS_OP_INVALID};
-    localparam logic [OP_W-1:0] OP_GBAR_C = {7'd0,
-                                             dispatch_pkg::SYS_OP_GBARRIER};
+    localparam logic [OP_W-1:0] OP_LUI_C  =
+        dispatch_pkg::alu_arith_op(1'b1, dispatch_pkg::ALU_FN_LUI);
+    localparam logic [OP_W-1:0] OP_AUI_C  =
+        dispatch_pkg::alu_arith_op(1'b1, dispatch_pkg::ALU_FN_AUIPC);
+    localparam logic [OP_W-1:0] OP_JAL_C  = dispatch_pkg::alu_jump_op(1'b1, 1'b0);
+    localparam logic [OP_W-1:0] OP_JALR_C = dispatch_pkg::alu_jump_op(1'b0, 1'b1);
+    localparam logic [OP_W-1:0] OP_TMRD_C =
+        dispatch_pkg::alu_special_op(dispatch_pkg::ALU_SP_TMEMRD, 3'd0);
+    localparam logic [OP_W-1:0] OP_JOIN_C =
+        dispatch_pkg::alu_special_op(dispatch_pkg::ALU_SP_JOIN, 3'd0);
+    localparam logic [OP_W-1:0] OP_ECAL_C = dispatch_pkg::sys_op(dispatch_pkg::SYS_OP_ECALL);
+    localparam logic [OP_W-1:0] OP_EBRK_C = dispatch_pkg::sys_op(dispatch_pkg::SYS_OP_EBREAK);
+    localparam logic [OP_W-1:0] OP_TWT_C  = dispatch_pkg::sys_op(dispatch_pkg::SYS_OP_TWAIT);
+    localparam logic [OP_W-1:0] OP_CPW_C  = dispatch_pkg::sys_op(dispatch_pkg::SYS_OP_CPWAIT);
+    localparam logic [OP_W-1:0] OP_TMB_C  = dispatch_pkg::sys_op(dispatch_pkg::SYS_OP_TMEMBASE);
+    localparam logic [OP_W-1:0] OP_INV_C  = dispatch_pkg::sys_op(dispatch_pkg::SYS_OP_INVALID);
+    localparam logic [OP_W-1:0] OP_GBAR_C = dispatch_pkg::sys_op(dispatch_pkg::SYS_OP_GBARRIER);
+    localparam logic [OP_W-1:0] OP_TMZ_C  = dispatch_pkg::tn_op(1'b0, dispatch_pkg::TN_OP_TMEMZ);
+    localparam logic [OP_W-1:0] OP_TMLD_C = dispatch_pkg::tn_op(1'b0, dispatch_pkg::TN_OP_TMEMLD);
 
     logic [OP_W-1:0] op_arith_v, op_muldiv, op_branch_v;
     logic [OP_W-1:0] op_load_v, op_store_v, op_csr_v, op_tmma_v, op_sfu_v;
@@ -526,25 +497,23 @@ module decode_unit #(
 
     // op[4]: 0 = second source rs2, 1 = the immediate (§4.5). The R and I arithmetic forms share
     // one arm because `sel_opimm` is exactly that bit under `sel_arith`.
-    assign op_arith_v  = {CLS_ARITH, 1'b0, 2'd0, sel_opimm, alu_fn};
+    assign op_arith_v  = dispatch_pkg::alu_arith_op(sel_opimm, alu_fn);
     // funct3[2] splits the products from the divisions at the unit select, and
     // funct3[1:0] IS each unit's variant field (§4.5).
-    assign op_muldiv   = {8'd0, q_f3[1:0]};
-    assign op_branch_v = {CLS_BRANCH, dq_word_q[31], q_f3, 4'd0};
+    assign op_muldiv   = dispatch_pkg::muldiv_op(q_f3[1:0]);
+    assign op_branch_v = dispatch_pkg::alu_branch_op(dq_word_q[31], q_f3);
     // op[2:0] is funct3 verbatim: size, then the unsigned-load bit. The
     // scratchpad pair reuses the same wires with op[4] set; their own funct3
     // of 0x2 lands on word/unsigned-0 (§4.5).
-    assign op_load_v   = {5'd0, 1'b0, 1'b0, q_f3};
-    assign op_store_v  = {5'd0, 1'b0, 1'b1, q_f3};
-    assign op_shldw_v  = {5'd0, 1'b1, 1'b0, q_f3};
-    assign op_shst_v   = {5'd0, 1'b1, 1'b1, q_f3};
+    assign op_load_v   = dispatch_pkg::ldst_op(1'b0, 1'b0, q_f3);
+    assign op_store_v  = dispatch_pkg::ldst_op(1'b0, 1'b1, q_f3);
+    assign op_shldw_v  = dispatch_pkg::ldst_op(1'b1, 1'b0, q_f3);
+    assign op_shst_v   = dispatch_pkg::ldst_op(1'b1, 1'b1, q_f3);
     // Every identity CSR reads a CONSTANT vector, so the op takes a writeback
     // slot and no GPRF source; the id is the address's low three bits (§4.5).
-    assign op_csr_v    = {CLS_SPECIAL, 1'b0, dispatch_pkg::ALU_SP_CSR, 1'b0,
-                          dq_word_q[22:20]};
-    assign op_tmma_v   = {7'd0, (q_f3 == F3_TMMA_HI),
-                          dispatch_pkg::TN_OP_TMMA};
-    assign op_sfu_v    = {5'd0, dq_word_q[23:20], dispatch_pkg::SFU_V_SFU};
+    assign op_csr_v    = dispatch_pkg::alu_special_op(dispatch_pkg::ALU_SP_CSR, dq_word_q[22:20]);
+    assign op_tmma_v   = dispatch_pkg::tn_op(q_f3 == F3_TMMA_HI, dispatch_pkg::TN_OP_TMMA);
+    assign op_sfu_v    = dispatch_pkg::sfu_op(dq_word_q[23:20], dispatch_pkg::SFU_V_SFU);
 
     assign op_p = ({OP_W{sel_arith}}       & op_arith_v)
                 | ({OP_W{t_q[T_OP_MD]}}    & op_muldiv)

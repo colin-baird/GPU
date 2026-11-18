@@ -7,5 +7,5 @@
 # regression against the single-SM number is read by family + count, never
 # adopted or "closed" here. An over-constraint, not the 4.000 ns gate
 # period (rtl/CLAUDE.md rule 7).
-# Use: VV_XDC=soc_top/fmax.xdc ./submit_soc_top.sh
+# Use: VV_XDC=soc_top/fmax.xdc ./submit.sh soc_top
 create_clock -name clk -period 3.200 [get_ports clk]

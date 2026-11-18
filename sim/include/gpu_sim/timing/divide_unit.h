@@ -29,7 +29,8 @@ public:
     explicit DivideUnit(Stats& stats) : stats_(stats) {
         register_state(&busy_, &cycles_remaining_, &pending_result_,
                        &pending_deadline_, &post_valid_, &post_result_,
-                       &post_deadline_, &done_valid_, &done_, &logical_cycle_);
+                       &post_deadline_, &done_, &logical_cycle_);
+        register_state(Ungated{}, &done_valid_);
     }
 
     // Full occupancy: compute, the push stage, or a buffered result (spec §4.3, §4.6).
@@ -102,7 +103,7 @@ private:
     Reg<bool> post_valid_;
     Reg<WritebackEntry> post_result_;
     Reg<uint64_t> post_deadline_;
-    // The completion slot; while occupied the unit reports busy.
+    // The completion slot; while occupied the unit reports busy. Ungated for the clear.
     Reg<bool> done_valid_;
     Reg<CompletedDivide> done_;
     // Advances once per unfrozen cycle, in step with the scheduler's writeback bitmap.
@@ -114,8 +115,8 @@ private:
     // The arbiter's registered writeback stall, sampled once at the top of evaluate().
     Wire<bool> frozen_this_cycle_;
 
-    // Driven by consume_result(); commit() applies it even on a frozen cycle, since a gated
-    // clear would drain a held due divide twice (spec §4.7). One per cycle: one arbiter port.
+    // Driven by consume_result(); applied even on a frozen cycle, since a gated clear would
+    // drain a held due divide twice (spec §4.7).
     Wire<bool> next_drain_;
 
     OperandCollector* opcoll_ = nullptr;     // back-pointer

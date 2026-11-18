@@ -10,17 +10,8 @@ namespace {
 // Every real unit, SYSTEM included, can appear at the ISSUE boundary;
 // INVALID marks a NONE-unit decode, a wiring error.
 const char* exec_unit_token(ExecUnit unit) {
-    switch (unit) {
-        case ExecUnit::ALU:      return "ALU";
-        case ExecUnit::MULTIPLY: return "MULTIPLY";
-        case ExecUnit::DIVIDE:   return "DIVIDE";
-        case ExecUnit::LDST:     return "LDST";
-        case ExecUnit::SFU:      return "SFU";
-        case ExecUnit::SYSTEM:   return "SYSTEM";
-        case ExecUnit::TENSOR:   return "TENSOR";
-        case ExecUnit::COPY:     return "COPY";
-        default:                 return "INVALID";
-    }
+    const ExecUnitNames* names = exec_unit_names(unit);
+    return names != nullptr ? names->token : "INVALID";
 }
 
 const char* wb_tier_token(IssueBoundaryTraceWriter::WbTier tier) {
@@ -29,8 +20,8 @@ const char* wb_tier_token(IssueBoundaryTraceWriter::WbTier tier) {
         case IssueBoundaryTraceWriter::WbTier::FIXED:   return "FIXED";
         case IssueBoundaryTraceWriter::WbTier::DIV_DUE: return "DIV_DUE";
         case IssueBoundaryTraceWriter::WbTier::DIV_OPP: return "DIV_OPP";
-        default:                                        return "INVALID";
     }
+    return "INVALID";
 }
 
 } // namespace

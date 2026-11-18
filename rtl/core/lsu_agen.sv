@@ -27,8 +27,8 @@
 //     functional model faults misalignment at issue.
 //   - op_stdata_q is stale but never X for a load; it passes through and the consumer ignores it.
 //
-// Parameters: BEAT_LANES divides LANES into BEATS >= 2; WORD_W == lsu_pkg::ADDR_W; BEAT_REC_W
-// and META_W are pinned to their derivations (elaboration guards below).
+// Parameters: BEAT_LANES divides LANES into BEATS >= 2; WORD_W == lsu_pkg::ADDR_W; LANES and
+// DEST_W are lsu_pkg's; BEAT_REC_W and META_W are pinned to their derivations (guards below).
 //
 // Invariants:
 //   1. A started walk never stalls; an op whose target FIFO has no free entry waits unstarted.
@@ -36,9 +36,8 @@
 //   3. The add rank and the meta capture never read an op_* pin after the op's last select.
 //   4. The g_ and s_ faces are never valid in the same cycle; one set of record flops feeds both.
 //
-// Meta record layout: the META_*_LSB localparams below, restated in lsu_addr_fifo; a change
-// to one is a change to both. Beat record: lane j's address at [WORD_W*j +: WORD_W], the store
-// words in the same lane order BEAT_LANES*WORD_W bits up.
+// Meta record: {warp, lsu_pkg::agen_meta_t}. Beat record: lane j's address at
+// [WORD_W*j +: WORD_W], the store words in the same lane order BEAT_LANES*WORD_W bits up.
 module lsu_agen #(
     // Lanes per warp (spec WARP_SIZE).
     parameter int unsigned LANES      = 32,
@@ -52,7 +51,7 @@ module lsu_agen #(
     parameter int unsigned DEST_W     = 5,
     // Derived record widths: parameters because the port list needs them.
     parameter int unsigned BEAT_REC_W = 2 * BEAT_LANES * WORD_W,
-    parameter int unsigned META_W     = LANES + 1 + 2 + 1 + DEST_W + WARP_W
+    parameter int unsigned META_W     = lsu_pkg::AGEN_META_W + WARP_W
 ) (
     input  logic                    clk,
     input  logic                    rst_n,
@@ -98,15 +97,6 @@ module lsu_agen #(
     localparam int unsigned BEATS     = LANES / BEAT_LANES;
     localparam int unsigned BEAT_BITS = BEAT_LANES * WORD_W;
 
-    // Meta field positions: each LSB is the previous field's LSB plus its width.
-    localparam int unsigned META_MASK_LSB   = 0;
-    localparam int unsigned META_SIGNED_LSB = META_MASK_LSB + LANES;
-    localparam int unsigned META_SIZE_LSB   = META_SIGNED_LSB + 1;
-    localparam int unsigned META_STORE_LSB  = META_SIZE_LSB + 2;
-    localparam int unsigned META_DEST_LSB   = META_STORE_LSB + 1;
-    localparam int unsigned META_WARP_LSB   = META_DEST_LSB + DEST_W;
-    localparam int unsigned META_TOTAL_W    = META_WARP_LSB + WARP_W;
-
     // Elaboration guards: an instance of a nonexistent module fails elaboration under its name.
     // BEATS >= 2 because beat 0 is selected on the accepting cycle and the rest in AGEN_WALK; a
     // one-beat walk would need a different state graph.
@@ -114,7 +104,9 @@ module lsu_agen #(
                                      || ((LANES % BEAT_LANES) != 0)
                                      || (BEATS < 2)) ? 1 : 0;
     localparam int BAD_WORD_W     = (WORD_W != lsu_pkg::ADDR_W) ? 1 : 0;
-    localparam int BAD_META_W     = (META_W != META_TOTAL_W) ? 1 : 0;
+    localparam int BAD_META_W     = (META_W != lsu_pkg::AGEN_META_W + WARP_W) ? 1 : 0;
+    localparam int BAD_META_GEOM  = ((LANES != lsu_pkg::LANES)
+                                     || (DEST_W != lsu_pkg::DEST_W)) ? 1 : 0;
     localparam int BAD_BEAT_REC_W = (BEAT_REC_W != (2 * BEAT_BITS)) ? 1 : 0;
     localparam int BAD_WARP_W     = (WARP_W < 1) ? 1 : 0;
     generate
@@ -132,6 +124,9 @@ module lsu_agen #(
     end
     if (BAD_WARP_W != 0) begin : g_warp_w_guard
         lsu_agen_warp_width_must_be_at_least_one_bit u_static_assert ();
+    end
+    if (BAD_META_GEOM != 0) begin : g_meta_geom_guard
+        lsu_agen_lanes_and_dest_width_must_match_the_meta_record_struct u_static_assert ();
     end
     endgenerate
 
@@ -251,17 +246,15 @@ module lsu_agen #(
     assign beat_rec = {sel_data_q, addr_beat};
 
     // ---- the meta record -----------------------------------------------------
-    logic [META_W-1:0] meta_rec;
+    lsu_pkg::agen_meta_t meta_fields;
+    assign meta_fields.mask      = op_mask_q;
+    assign meta_fields.is_signed = op_signed_q;
+    assign meta_fields.size      = op_size_q;
+    assign meta_fields.is_store  = op_is_store_q;
+    assign meta_fields.dest      = op_dest_q;
 
-    always_comb begin
-        meta_rec                           = '0;
-        meta_rec[META_MASK_LSB  +: LANES]  = op_mask_q;
-        meta_rec[META_SIGNED_LSB]          = op_signed_q;
-        meta_rec[META_SIZE_LSB  +: 2]      = op_size_q;
-        meta_rec[META_STORE_LSB]           = op_is_store_q;
-        meta_rec[META_DEST_LSB  +: DEST_W] = op_dest_q;
-        meta_rec[META_WARP_LSB  +: WARP_W] = op_warp_q;
-    end
+    logic [META_W-1:0] meta_rec;
+    assign meta_rec = {op_warp_q, meta_fields};
 
     // ---- state and the push valids -------------------------------------------
     // `add_fire_q` / `add_last_q`: the select fire signals one cycle later, marking add-rank

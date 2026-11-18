@@ -8,6 +8,8 @@
 #include "gpu_sim/isa.h"
 #include "rv32_encode.h"
 
+#include <vector>
+
 using namespace gpu_sim;
 
 // Regression: a partial-mask ECALL panics functionally (cause 0x3); the
@@ -304,4 +306,68 @@ TEST_CASE("Panic: drain detects tensor-counter quiescence instead of waiting "
         const uint64_t with_tensor = run_cycles(true, /*bubbles=*/0);
         CHECK(with_tensor <= baseline + 12);
     }
+}
+
+// A panic sweep that commits the TensorUnit push staged on a writeback-frozen trigger tick
+// would run a TMMA the flush already dropped and compensated, decrementing the
+// outstanding-tensor count twice, so the drain would end on the escape hatch. The pad ADDIs
+// behind the missing LW phase the stall against the issue stream until a frozen trigger tick
+// catches the TMMA between issue and accept.
+TEST_CASE("Panic: a frozen trigger tick does not replay a dropped tensor push",
+          "[panic][tensor][writeback_stall]") {
+    const auto lui = [](uint32_t rd, uint32_t imm20) {
+        return (imm20 << 12) | (rd << 7) | isa::OP_LUI;
+    };
+    const auto tmma_lo = [](uint32_t b_reg, uint32_t a_reg, int32_t row) {
+        return i_type(row, a_reg, isa::FUNCT3_TMMA_LO, b_reg, isa::OP_TENSOR);
+    };
+
+    uint32_t coincidences = 0;
+    for (int gap = 0; gap <= 2; ++gap) {
+        for (int pad = 0; pad <= 160; ++pad) {
+            INFO("gap = " << gap << ", pad = " << pad);
+            SimConfig config;
+            config.num_warps = 1;
+            config.start_pc = 0;
+            FunctionalModel model(config);
+            std::vector<uint32_t> prog = {lui(1, 0x10), ADDI(2, 0, 512), LW(5, 1, 0)};
+            for (int p = 0; p < pad; ++p) {
+                prog.push_back(ADDI(6 + static_cast<uint32_t>(p % 8), 0, p));
+            }
+            prog.push_back(tmma_lo(2, 0, 5));
+            for (int g = 0; g < gap; ++g) {
+                prog.push_back(ADDI(14 + static_cast<uint32_t>(g), 0, g));
+            }
+            prog.push_back(EBREAK());
+            for (uint32_t i = 0; i < prog.size(); ++i) {
+                model.instruction_memory().write(i, prog[i]);
+            }
+            model.init_kernel(config);
+
+            Stats stats;
+            TimingModel timing(config, model, stats);
+            bool triggered = false;
+            bool trigger_frozen = false;
+            uint64_t frozen_before = 0;
+            while (timing.cycle_count() < 4000) {
+                const bool more = timing.tick();
+                const auto& snap = timing.current_cycle_snapshot();
+                if (!triggered && snap && snap->panic_active) {
+                    triggered = true;
+                    trigger_frozen = stats.writeback_frozen_cycles != frozen_before;
+                }
+                frozen_before = stats.writeback_frozen_cycles;
+                if (!more) break;
+            }
+
+            REQUIRE(model.is_panicked());
+            REQUIRE(triggered);
+            REQUIRE(timing.cycle_count() < 4000);
+            CHECK_FALSE(stats.panic_drain_timeout);
+            if (trigger_frozen && stats.tensor_mma_count == 0) {
+                ++coincidences;
+            }
+        }
+    }
+    CHECK(coincidences > 0);
 }

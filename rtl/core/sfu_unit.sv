@@ -43,11 +43,10 @@ module sfu_unit #(
     input  logic                                   rst_n,
 
     // Dispatch face (REGISTERED forward: opcol's rank and the GPRF read registers,
-    // §4.4/§4.5). rs1 carries the arguments; rs2 is unused (§2.3).
+    // §4.4/§4.5). rs1 carries the arguments (§2.3).
     input  logic                                   dp_valid_q,
     input  dispatch_pkg::dispatch_bundle_t         dp_bundle_q,
     input  logic [dispatch_pkg::OPERAND_W-1:0]     dp_rs1_q,
-    input  logic [dispatch_pkg::OPERAND_W-1:0]     dp_rs2_q,
 
     // Image load face (REGISTERED forward from load_bridge, §2.3.3/§6.7; written only
     // while the machine is idle).
@@ -362,7 +361,7 @@ module sfu_unit #(
     assign take = dp_valid_q && (dp_bundle_q.unit == dispatch_pkg::UNIT_SFU);
 
     logic face_wb;
-    assign face_wb = dp_bundle_q.has_rd && (dp_bundle_q.rd != 5'd0);
+    assign face_wb = dispatch_pkg::writes_rd(dp_bundle_q.has_rd, dp_bundle_q.rd);
 
     // §4.5 SFU op encoding: op[0] is the variant, op[4:1] the function id.
     logic                  face_pwl;
@@ -1232,15 +1231,15 @@ module sfu_unit #(
     assign fx_mask  = fx_mask_x;
     assign fx_data  = fx_data_x;
 
-    // rs2 carries nothing (both SFU instructions are rs1 + immediate, §2.3); pc and op[9:5]
-    // carry nothing (§4.5). The immediate's high bits are decode-checked (SFU) or wrapped (TLOOKUP);
+    // Both SFU instructions are rs1 + immediate (§2.3); pc and op[9:5] carry nothing (§4.5).
+    // The immediate's high bits are decode-checked (SFU) or wrapped (TLOOKUP);
     // image bit 31 is reserved (the table write takes the full word).
     /* verilator lint_off UNUSEDSIGNAL */
     logic unused_fields;
     /* verilator lint_on UNUSEDSIGNAL */
     assign unused_fields = ^{dp_bundle_q.pc, dp_bundle_q.op[9:5],
                              dp_bundle_q.rs1, dp_bundle_q.rs2,
-                             dp_bundle_q.imm[31:TBL_ADDR_W], dp_rs2_q,
+                             dp_bundle_q.imm[31:TBL_ADDR_W],
                              lane_unused};
 
 endmodule

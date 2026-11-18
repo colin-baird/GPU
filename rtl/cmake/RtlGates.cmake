@@ -5,10 +5,59 @@
 # verilate() function come from the find calls in rtl/CMakeLists.txt.
 include(${CMAKE_CURRENT_LIST_DIR}/RtlFilelist.cmake)
 
-# L0 for one top: rtl_lint_<NAME> (verilator --lint-only -Wall) and
-# rtl_yosys_smoke_<NAME> (yosys read_verilog -sv). A VFLAGS registration is a
-# parameter-override variant of a top that has a default registration; the
-# yosys parse is parameter-blind, so only the default one carries it.
+# rtl_label(<label> <test>...): appends a CTest label. The helpers below label
+# their tests by rung: rtl_l0 (lint, parse smoke), rtl_l1 (testbenches) and
+# rtl_mut (mutation gates and drift guards); select with `ctest -L <label>`.
+function(rtl_label label)
+    set_property(TEST ${ARGN} APPEND PROPERTY LABELS ${label})
+endfunction()
+
+# The slang-tidy checks that agree with resources/rtl_coding_standard.md. Left
+# out: the legacy-generate check (the standard requires generate regions), the
+# port-affix and block-name checks (conventions the standard does not use) and
+# OnlyAssignedOnReset, which reports without naming a line. The prim RAMs'
+# power-up initial blocks are allowed beside their always_ff writers.
+set(RTL_SLANG_CONFIG ${CMAKE_CURRENT_BINARY_DIR}/slang-tidy.cfg)
+if(SLANG_TIDY_BIN)
+    file(WRITE ${RTL_SLANG_CONFIG} [=[
+Checks:
+  -*,
+  synthesis-loop-before-reset-check,
+  synthesis-undriven-range,
+  synthesis-unused-sensitive-signal,
+  synthesis-register-has-no-reset,
+  synthesis-xilinx-do-not-care-values,
+  synthesis-cast-signed-index,
+  synthesis-no-latches-on-design,
+  synthesis-always-f-f-assignment-outside-conditional,
+  style-no-dot-var-in-port-connection,
+  style-no-implicit-port-name-in-port-connection,
+  style-no-dot-star-in-port-connection,
+  style-enforce-module-instantiation-prefix,
+  style-only-a-n-s-i-port-decl,
+  style-no-old-always-syntax,
+  style-always-comb-non-blocking,
+  style-always-f-f-blocking,
+  style-generate-named
+CheckConfigs:
+  clkName: "clk",
+  clkNameRegexString: "\S*clk\S*",
+  resetName: "rst_n",
+  resetIsActiveHigh: false,
+  moduleInstantiationPrefix: "u_"
+]=])
+endif()
+# Tops not slang-clean: each reaches warp_scheduler, whose pk_q is assigned in
+# a block with a reset branch but has no reset value (RegisterHasNoReset).
+set(RTL_SLANG_SKIP warp_scheduler issue_cluster sm_outer_cluster sm_top soc_top
+                   cl_core synth_probe_issue_cluster synth_probe_warp_scheduler)
+
+# L0 for one top: rtl_lint_<NAME> (verilator --lint-only -Wall),
+# rtl_yosys_smoke_<NAME> (yosys read_verilog -sv) and, outside RTL_SLANG_SKIP,
+# rtl_slang_<NAME> (slang-tidy, failing on any WARN or FAIL). A VFLAGS
+# registration is a parameter-override variant of a top that has a default
+# registration; only the default one carries the parameter-blind smoke and
+# the slang lint.
 function(add_rtl_unit)
     cmake_parse_arguments(ARG "" "NAME;TOP;FLIST" "VFLAGS" ${ARGN})
     rtl_read_filelist(_files ${ARG_FLIST})
@@ -16,11 +65,21 @@ function(add_rtl_unit)
         add_test(NAME rtl_lint_${ARG_NAME}
                  COMMAND ${VERILATOR_BIN} --lint-only -Wall ${ARG_VFLAGS}
                          --top-module ${ARG_TOP} ${_files})
+        rtl_label(rtl_l0 rtl_lint_${ARG_NAME})
     endif()
     if(YOSYS_BIN AND NOT ARG_VFLAGS)
         list(JOIN _files " " _files_sp)
         add_test(NAME rtl_yosys_smoke_${ARG_NAME}
                  COMMAND ${YOSYS_BIN} -q -p "read_verilog -sv ${_files_sp}")
+        rtl_label(rtl_l0 rtl_yosys_smoke_${ARG_NAME})
+    endif()
+    if(SLANG_TIDY_BIN AND NOT ARG_VFLAGS AND NOT ARG_NAME IN_LIST RTL_SLANG_SKIP)
+        add_test(NAME rtl_slang_${ARG_NAME}
+                 COMMAND ${SLANG_TIDY_BIN} --config-file ${RTL_SLANG_CONFIG}
+                         --allow-dup-initial-drivers --top ${ARG_TOP} ${_files})
+        set_tests_properties(rtl_slang_${ARG_NAME} PROPERTIES
+                             FAIL_REGULAR_EXPRESSION "\\] (WARN|FAIL)|warning: |error: ")
+        rtl_label(rtl_l0 rtl_slang_${ARG_NAME})
     endif()
 endfunction()
 
@@ -172,6 +231,7 @@ function(add_rtl_tb name)
                          ARGS ${T_ARGS} ${_vflags})
         endforeach()
         add_test(NAME rtl_tb_${name}${_tb_sfx} COMMAND ${_tb})
+        rtl_label(rtl_l1 rtl_tb_${name}${_tb_sfx})
     endforeach()
 endfunction()
 
@@ -225,9 +285,11 @@ function(add_rtl_mutation_gate unit)
         add_test(NAME rtl_tb_${unit}_mutate_${_mut_lc}
                  COMMAND ${RTL_ROOT}/tb/common/expect_tb_failure.sh
                          $<TARGET_FILE:${_tb}> "${G_SUITE}: ${_scenario} (mutant)")
+        rtl_label(rtl_mut rtl_tb_${unit}_mutate_${_mut_lc})
     endforeach()
     set(_tb tb_rtl_${unit}_mut_baseline)
     rtl_tb_executable(${_tb} ${_exe})
     rtl_tb_model(${_tb} "" VSRC ${_files} TOP ${G_TOP} ARGS ${_flags} ${G_ARGS})
     add_test(NAME rtl_tb_${unit}_mutant_baseline COMMAND ${_tb})
+    rtl_label(rtl_mut rtl_tb_${unit}_mutant_baseline)
 endfunction()

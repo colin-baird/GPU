@@ -171,9 +171,9 @@ module reconv_stack #(
     logic sn_branch;
 
     assign exec_alu  = dp_valid_q && (dp_bundle_q.unit == dispatch_pkg::UNIT_ALU);
-    assign sn_join   = (dp_bundle_q.op[9:8] == dispatch_pkg::ALU_CLS_SPECIAL)
-                    && (dp_bundle_q.op[6:4] == dispatch_pkg::ALU_SP_JOIN);
-    assign sn_branch = (dp_bundle_q.op[9:8] == dispatch_pkg::ALU_CLS_BRANCH);
+    assign sn_join   = (dispatch_pkg::alu_cls(dp_bundle_q.op) == dispatch_pkg::ALU_CLS_SPECIAL)
+                    && (dispatch_pkg::alu_sp_sub(dp_bundle_q.op) == dispatch_pkg::ALU_SP_JOIN);
+    assign sn_branch = (dispatch_pkg::alu_cls(dp_bundle_q.op) == dispatch_pkg::ALU_CLS_BRANCH);
 
     typedef struct packed {
         logic [WARP_W-1:0] warp;

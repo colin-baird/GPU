@@ -31,6 +31,8 @@ ${CL_DIR}/../../core/issue_pkg.sv
 ${CL_DIR}/../../core/lsu_pkg.sv
 ${CL_DIR}/../../core/smem_pkg.sv
 ${CL_DIR}/../../core/tensor_pkg.sv
+${CL_DIR}/../../core/bus_pkg.sv
+${CL_DIR}/../../core/rv_pkg.sv
 ${CL_DIR}/../../prim/prim_ram_sdp.sv
 ${CL_DIR}/../../prim/prim_ram_sdp_be.sv
 ${CL_DIR}/../../prim/prim_ram_mlab.sv
@@ -44,6 +46,9 @@ ${CL_DIR}/../../common/fifo_mlab.sv
 ${CL_DIR}/../../common/ctrl_pipe.sv
 ${CL_DIR}/../../common/fifo_reg.sv
 ${CL_DIR}/../../common/fifo_ram.sv
+${CL_DIR}/../../common/skid_reg.sv
+${CL_DIR}/../../common/wrap_counter.sv
+${CL_DIR}/../../common/rr_ptr.sv
 ${CL_DIR}/../../core/gprf_file.sv
 ${CL_DIR}/../../core/opcol.sv
 ${CL_DIR}/../../core/wb_arbiter.sv

@@ -25,6 +25,8 @@ file copy -force $CL_DIR/../../core/issue_pkg.sv             $src_post_enc_dir
 file copy -force $CL_DIR/../../core/lsu_pkg.sv               $src_post_enc_dir
 file copy -force $CL_DIR/../../core/smem_pkg.sv              $src_post_enc_dir
 file copy -force $CL_DIR/../../core/tensor_pkg.sv            $src_post_enc_dir
+file copy -force $CL_DIR/../../core/bus_pkg.sv               $src_post_enc_dir
+file copy -force $CL_DIR/../../core/rv_pkg.sv                $src_post_enc_dir
 file copy -force $CL_DIR/../../prim/prim_ram_sdp.sv          $src_post_enc_dir
 file copy -force $CL_DIR/../../prim/prim_ram_sdp_be.sv       $src_post_enc_dir
 file copy -force $CL_DIR/../../prim/prim_ram_mlab.sv         $src_post_enc_dir
@@ -38,6 +40,9 @@ file copy -force $CL_DIR/../../common/fifo_mlab.sv           $src_post_enc_dir
 file copy -force $CL_DIR/../../common/ctrl_pipe.sv           $src_post_enc_dir
 file copy -force $CL_DIR/../../common/fifo_reg.sv            $src_post_enc_dir
 file copy -force $CL_DIR/../../common/fifo_ram.sv            $src_post_enc_dir
+file copy -force $CL_DIR/../../common/skid_reg.sv            $src_post_enc_dir
+file copy -force $CL_DIR/../../common/wrap_counter.sv        $src_post_enc_dir
+file copy -force $CL_DIR/../../common/rr_ptr.sv              $src_post_enc_dir
 file copy -force $CL_DIR/../../core/gprf_file.sv             $src_post_enc_dir
 file copy -force $CL_DIR/../../core/opcol.sv                 $src_post_enc_dir
 file copy -force $CL_DIR/../../core/wb_arbiter.sv            $src_post_enc_dir

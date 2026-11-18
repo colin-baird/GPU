@@ -1,4 +1,4 @@
-# The fallback constraint for a probe whose submit script selects no other:
+# The fallback constraint for a probe whose probes.tsv row selects no other:
 # 6.667 ns (150 MHz), the same period the shelved Quartus flow's clocks.sdc
 # carries.
 #

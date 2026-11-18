@@ -90,7 +90,7 @@ module multiply_unit #(
     assign face_high  = face_v != dispatch_pkg::MUL_V_MUL;
 
     logic face_wb;
-    assign face_wb = dp_bundle_q.has_rd && (dp_bundle_q.rd != 5'd0);
+    assign face_wb = dispatch_pkg::writes_rd(dp_bundle_q.has_rd, dp_bundle_q.rd);
 
     // ==== Capture rank and drain cursor, N+4
 

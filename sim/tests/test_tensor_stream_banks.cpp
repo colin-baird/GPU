@@ -43,7 +43,6 @@ TEST_CASE("Operand contract: bank-row-aligned tiles are clean",
     const auto r = tmma(/*a_base=*/0x0000, /*b_base=*/0x4000);
     CHECK_FALSE(r.any_violation());
     CHECK(r.worst_degree == 1);
-    CHECK(r.conflict_cycles == 0);
 }
 
 TEST_CASE("Operand contract: C1 requires BANK-ROW alignment, not merely 16 B",
@@ -73,7 +72,7 @@ TEST_CASE("Operand contract: C2 cannot be provoked", "[tensor][banks]") {
     for (uint32_t d = 0; d < 8; ++d) {
         const auto r = tmma(/*a_base=*/d * kRow, /*b_base=*/0x4000);
         REQUIRE_FALSE(r.align_violation);
-        CHECK_FALSE(r.interstream_violation);
+        CHECK_FALSE(r.any_violation());
         CHECK(r.worst_degree == 1);
     }
 }

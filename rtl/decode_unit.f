@@ -5,6 +5,8 @@
 # 0 M10K / 0 MLAB / 0 DSP. dispatch_pkg holds the unit-local `op` encodings the
 # map produces and issue_pkg the ib_entry_t it fills, so both ride along - the
 # instr_buffer.f precedent.
+# rv_pkg holds the opcodes and immediates this unit shares with fetch_unit.
 core/dispatch_pkg.sv
 core/issue_pkg.sv
+core/rv_pkg.sv
 core/decode_unit.sv

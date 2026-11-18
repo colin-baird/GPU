@@ -238,9 +238,11 @@ unit granularity.
 Every unit climbs the same five rungs. A unit is DONE when all five pass; each
 rung is mechanical, so the ladder is an agent-executable definition of done:
 
-- **L0 — lint + elaboration.** `verilator --lint-only -Wall` and the yosys
-  parse smoke (`rtl_lint_*`, `rtl_yosys_smoke_*`); Vivado synthesis on the
-  worker as part of the unit's first fit.
+- **L0 — lint + elaboration.** `verilator --lint-only -Wall`, the yosys
+  parse smoke and slang-tidy (`rtl_lint_*`, `rtl_yosys_smoke_*`,
+  `rtl_slang_*`; the slang check set and the `RTL_SLANG_SKIP` tops are in
+  `rtl/cmake/RtlGates.cmake`); Vivado synthesis on the worker as part of the
+  unit's first fit.
 - **L1 — spec-derived checks.** Directed TB + SVA properties written from the
   spec and `timing_discipline.md`'s boundary contract for this unit (handshake
   no-loss/no-dup, reset, X-discipline, arbitration). Authored adversarially
@@ -334,13 +336,21 @@ and what fraction of bugs do they find that nothing else did.
   `cmake --build build --target check`: L0 across the tree (including the F2
   package's stub lint, `rtl_lint_cl_gpu_soc_sms*`), L1–L3 for every unit and
   cluster (`rtl_tb_*`, `rtl_mutant_*`, `rtl_replay_*`, `rtl_lockstep_*`), the
-  SM / SoC / CL harness smokes (`rtl_harness_*`, `rtl_soc_*`, `rtl_cl_*`), and
-  the fast RTL-backend gate subset (`rtl_e2e_*`). Scope a
+  SM / SoC / CL harness smokes (`rtl_harness_*`, `rtl_soc_*`, `rtl_cl_*`),
+  the fast RTL-backend gate subset (`rtl_e2e_*`), and the source-tree checks
+  `rtl_filelists` (each `rtl/*.f` against its top's closure,
+  `tools/gen_rtl_filelists.py --check`) and `rtl_style_lint`
+  (`tools/lint_rtl_style.py`, report mode). Scope a
   unit with `ctest -R '^rtl_.*<unit>'` while iterating; the full `check` is the
-  gate. Hard gate: nothing lands red.
+  gate. Hard gate: nothing lands red. The ctest labels select by rung for
+  `ctest -L`: `rtl_l0` (lint, parse smoke, slang), `rtl_l1` (unit TBs),
+  `rtl_mut` (mutation arms, baselines and drift guards), `rtl_l2` (replay),
+  `rtl_l3` (lockstep), `lint` (the source-tree checks), `shelved` (the
+  Quartus probe tops' L0), beside `sim_unit` (the simulator's Catch2 suites)
+  and `real_long`.
 - **Tier 2 — asynchronous, hours, remote.** L4 fit assertions and the
-  whole-SM / `soc_top` / `cl_core` Vivado fits on the synthesis worker via the
-  `rtl/synth/vivado/` launchers and `harvest.sh` (the `vivado-fit` skill,
+  whole-SM / `soc_top` / `cl_core` Vivado fits on the synthesis worker via
+  `rtl/synth/vivado/submit.sh <probe>` and `harvest.sh` (the `vivado-fit` skill,
   `/resources/vivado_synthesis_worker.md`); and, on the F2 build host, the
   on-request HDK builds of the CL package (the `f2-build` skill).
   Submit-and-poll; never block a session on any of

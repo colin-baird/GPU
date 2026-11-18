@@ -27,6 +27,7 @@ set_global_assignment -name TOP_LEVEL_ENTITY synth_probe_decode_cluster
 set_global_assignment -name FITTER_EFFORT "STANDARD FIT"
 set_global_assignment -name SYSTEMVERILOG_FILE dispatch_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE issue_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rv_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE decode_unit.sv
 set_global_assignment -name SYSTEMVERILOG_FILE instr_buffer.sv
 set_global_assignment -name SYSTEMVERILOG_FILE decode_cluster.sv

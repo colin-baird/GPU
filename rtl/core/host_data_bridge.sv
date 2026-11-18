@@ -11,9 +11,9 @@
 //   s_*: AXI4 slave, clk domain. host_allow in: COMBINATIONAL from soc_csr.
 //   idle, port_idle: REGISTERED levels, clk domain; idle feeds soc_csr's quiesce, port_idle
 //     feeds hbm_port_mux's grant through sync_2ff.
-//   axi_*: AXI3 master, axi_clk domain, constant ID AXI_ID on AR, AW and W.
+//   axi_req/axi_rsp: AXI3 master, axi_clk domain, constant ID AXI_ID on AR, AW and W.
 //
-// Parameters: DATA_W must be twice lsu_pkg::AVL_DATA_W (guarded).
+// Parameters: DATA_W must be twice bus_pkg::AXI3_DATA_W (guarded).
 //
 // Invariants:
 //   1. A command is refused unless host_allow is high, AxSIZE is the full dma beat, the burst
@@ -35,8 +35,6 @@ module host_data_bridge #(
     parameter int unsigned ID_W       = 6,
     parameter int unsigned ADDR_W     = 64,   // the shell's dma_pcis address
     parameter int unsigned WIN_BIT    = 36,   // the data window's select bit
-    parameter int unsigned HBM_ADDR_W = 34,   // the 16 GB physical map
-    parameter int unsigned AXI_ID_W   = 6,
     // Constant ID on this master; distinct from avl_axi3_bridge's 0.
     parameter int unsigned AXI_ID     = 1,
 
@@ -97,44 +95,14 @@ module host_data_bridge #(
     output logic                            port_idle,
 
     // AXI3 master: the shared HBM pseudo-channel port (axi_clk domain).
-    output logic                            axi_arvalid,
-    input  logic                            axi_arready,
-    output logic [HBM_ADDR_W-1:0]           axi_araddr,
-    output logic [3:0]                      axi_arlen,
-    output logic [2:0]                      axi_arsize,
-    output logic [1:0]                      axi_arburst,
-    output logic [AXI_ID_W-1:0]             axi_arid,
-
-    input  logic                            axi_rvalid,
-    output logic                            axi_rready,
-    input  logic [lsu_pkg::AVL_DATA_W-1:0]  axi_rdata,
-    input  logic [1:0]                      axi_rresp,
-    input  logic                            axi_rlast,
-    input  logic [AXI_ID_W-1:0]             axi_rid,
-
-    output logic                            axi_awvalid,
-    input  logic                            axi_awready,
-    output logic [HBM_ADDR_W-1:0]           axi_awaddr,
-    output logic [3:0]                      axi_awlen,
-    output logic [2:0]                      axi_awsize,
-    output logic [1:0]                      axi_awburst,
-    output logic [AXI_ID_W-1:0]             axi_awid,
-
-    output logic                            axi_wvalid,
-    input  logic                            axi_wready,
-    output logic [lsu_pkg::AVL_DATA_W-1:0]  axi_wdata,
-    output logic [lsu_pkg::AVL_BE_W-1:0]    axi_wstrb,
-    output logic                            axi_wlast,
-    output logic [AXI_ID_W-1:0]             axi_wid,
-
-    input  logic                            axi_bvalid,
-    output logic                            axi_bready,
-    input  logic [1:0]                      axi_bresp,
-    input  logic [AXI_ID_W-1:0]             axi_bid
+    output bus_pkg::axi3_req_t              axi_req,
+    input  bus_pkg::axi3_rsp_t              axi_rsp
 );
 
-    localparam int unsigned AXI_DATA_W = lsu_pkg::AVL_DATA_W;
-    localparam int unsigned AXI_BE_W   = lsu_pkg::AVL_BE_W;
+    localparam int unsigned AXI_DATA_W = bus_pkg::AXI3_DATA_W;
+    localparam int unsigned AXI_BE_W   = bus_pkg::AXI3_STRB_W;
+    localparam int unsigned HBM_ADDR_W = bus_pkg::AXI3_ADDR_W;   // the 16 GB physical map
+    localparam int unsigned AXI_ID_W   = bus_pkg::AXI3_ID_W;
 
     // Geometry of the dma-beat to AXI-beat split.
     localparam int unsigned SPLIT      = DATA_W / AXI_DATA_W;
@@ -522,7 +490,7 @@ module host_data_bridge #(
         .wr_clk       (axi_clk),
         .wr_rst_n     (axi_rst_n),
         .push         (resp_push),
-        .push_data    ({axi_rresp, axi_rdata}),
+        .push_data    ({axi_rsp.r.resp, axi_rsp.r.data}),
         .full_q       (resp_full_q),
         .rd_clk       (clk),
         .rd_rst_n     (rst_n),
@@ -531,11 +499,9 @@ module host_data_bridge #(
         .pop          (resp_pop)
     );
 
-    // Write summary: one entry per write command, carrying its worst BRESP;
-    // it cannot fill with one command outstanding.
+    // Write summary: one entry per write command, its worst BRESP.
     logic       sum_push;
     logic [1:0] sum_data;
-    logic       sum_full_unused;
 
     fifo_async #(
         .WIDTH (2),
@@ -545,7 +511,10 @@ module host_data_bridge #(
         .wr_rst_n     (axi_rst_n),
         .push         (sum_push),
         .push_data    (sum_data),
-        .full_q       (sum_full_unused),
+        // PINCONNECTEMPTY waiver: it cannot fill with one command outstanding.
+        /* verilator lint_off PINCONNECTEMPTY */
+        .full_q       (),
+        /* verilator lint_on PINCONNECTEMPTY */
         .rd_clk       (clk),
         .rd_rst_n     (rst_n),
         .head_valid_q (b_head_valid_q),
@@ -567,7 +536,7 @@ module host_data_bridge #(
     // retirement; consumed only in HF_CMD, which only such a pop reaches.
     logic [HBM_ADDR_W-1:0]  faddr_q;
     logic [CNT_W-1:0]       frem_q;
-    // no-reset (fsub_q): written at the HF_CMD handshake. It drives axi_wlast
+    // no-reset (fsub_q): written at the HF_CMD handshake. It drives WLAST
     // and sub_done in every state, but those take effect only in HF_W, HF_B
     // and HF_R, which only that handshake reaches.
     logic [SUB_W-1:0]       fsub_q;
@@ -597,39 +566,38 @@ module host_data_bridge #(
     assign cmd_last_sub  = (frem_q == fsub_ext);
 
     logic [1:0] fresp_next;
-    assign fresp_next = (fresp_q > axi_bresp) ? fresp_q : axi_bresp;
+    assign fresp_next = (fresp_q > axi_rsp.b.resp) ? fresp_q : axi_rsp.b.resp;
 
     assign cmd_pop = (fstate_q == HF_IDLE) && cmd_head_valid_q;
-    assign w_pop   = axi_wvalid && axi_wready;
+    assign w_pop   = axi_req.w_valid && axi_rsp.w_ready;
 
-    assign axi_arvalid = (fstate_q == HF_CMD) && fis_rd_q;
-    assign axi_awvalid = (fstate_q == HF_CMD) && !fis_rd_q;
-    assign axi_araddr  = faddr_q;
-    assign axi_awaddr  = faddr_q;
-    assign axi_arlen   = sub_len_m1[3:0];
-    assign axi_awlen   = sub_len_m1[3:0];
-    assign axi_arsize  = AXI_SIZE_C;
-    assign axi_awsize  = AXI_SIZE_C;
-    assign axi_arburst = BURST_INCR;
-    assign axi_awburst = BURST_INCR;
-    assign axi_arid    = AXI_ID_C;
-    assign axi_awid    = AXI_ID_C;
-    assign axi_wid     = AXI_ID_C;
+    bus_pkg::axi3_ax_t sub_ax;
+    assign sub_ax.addr  = faddr_q;
+    assign sub_ax.len   = sub_len_m1[3:0];
+    assign sub_ax.size  = AXI_SIZE_C;
+    assign sub_ax.burst = BURST_INCR;
+    assign sub_ax.id    = AXI_ID_C;
 
-    assign axi_wvalid = (fstate_q == HF_W) && w_head_valid_q;
-    assign axi_wdata  = w_head_data_q[AXI_DATA_W-1:0];
-    assign axi_wstrb  = w_head_data_q[AXI_DATA_W +: AXI_BE_W];
-    assign axi_wlast  = sub_last_beat;
+    assign axi_req.ar_valid = (fstate_q == HF_CMD) && fis_rd_q;
+    assign axi_req.aw_valid = (fstate_q == HF_CMD) && !fis_rd_q;
+    assign axi_req.ar       = sub_ax;
+    assign axi_req.aw       = sub_ax;
 
-    assign axi_bready = (fstate_q == HF_B);
-    assign axi_rready = (fstate_q == HF_R) && !resp_full_q;
-    assign resp_push  = axi_rvalid && axi_rready;
+    assign axi_req.w_valid = (fstate_q == HF_W) && w_head_valid_q;
+    assign axi_req.w.data  = w_head_data_q[AXI_DATA_W-1:0];
+    assign axi_req.w.strb  = w_head_data_q[AXI_DATA_W +: AXI_BE_W];
+    assign axi_req.w.last  = sub_last_beat;
+    assign axi_req.w.id    = AXI_ID_C;
 
-    assign sum_push = (fstate_q == HF_B) && axi_bvalid && cmd_last_sub;
+    assign axi_req.b_ready = (fstate_q == HF_B);
+    assign axi_req.r_ready = (fstate_q == HF_R) && !resp_full_q;
+    assign resp_push       = axi_rsp.r_valid && axi_req.r_ready;
+
+    assign sum_push = (fstate_q == HF_B) && axi_rsp.b_valid && cmd_last_sub;
     assign sum_data = fresp_next;
 
     logic sub_done;
-    assign sub_done = ((fstate_q == HF_B) && axi_bvalid) ||
+    assign sub_done = ((fstate_q == HF_B) && axi_rsp.b_valid) ||
                       ((fstate_q == HF_R) && resp_push && sub_last_beat);
 
     always_ff @(posedge axi_clk) begin
@@ -651,15 +619,15 @@ module host_data_bridge #(
                     end
                 end
                 HF_CMD: begin
-                    if ((axi_arvalid && axi_arready) ||
-                        (axi_awvalid && axi_awready)) begin
+                    if ((axi_req.ar_valid && axi_rsp.ar_ready) ||
+                        (axi_req.aw_valid && axi_rsp.aw_ready)) begin
                         fsub_q   <= sub_len;
                         fcnt_q   <= '0;
                         fstate_q <= fis_rd_q ? HF_R : HF_W;
                     end
                 end
                 HF_W: begin
-                    if (axi_wvalid && axi_wready) begin
+                    if (w_pop) begin
                         if (sub_last_beat) begin
                             fstate_q <= HF_B;
                         end else begin
@@ -668,7 +636,7 @@ module host_data_bridge #(
                     end
                 end
                 HF_B: begin
-                    if (axi_bvalid) begin
+                    if (axi_rsp.b_valid) begin
                         fresp_q <= fresp_next;
                     end
                 end
@@ -691,11 +659,10 @@ module host_data_bridge #(
     end
 
     // Unread: RLAST and response IDs (one ID in flight, positional beats),
-    // the summary full flag (one entry per command), sub_len_m1's top bit
-    // (zero for 1..16 beats), and the shifted-out halves.
+    // sub_len_m1's top bit (zero for 1..16 beats), and the shifted-out halves.
     logic unused_sink;
-    assign unused_sink = ^{axi_rlast, axi_rid,
-                           axi_bid, sum_full_unused, sub_len_m1[SUB_W-1],
+    assign unused_sink = ^{axi_rsp.r.last, axi_rsp.r.id,
+                           axi_rsp.b.id, sub_len_m1[SUB_W-1],
                            beat_data_shifted[DATA_W-1:AXI_DATA_W],
                            beat_strb_shifted[DATA_W/8-1:AXI_BE_W]};
 

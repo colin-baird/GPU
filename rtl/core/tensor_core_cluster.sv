@@ -106,19 +106,24 @@ module tensor_core_cluster #(
     localparam int ROW_W   = $clog2(DIM);
     localparam int CHUNK_W = DIM * tensor_pkg::TENSOR_ACT_W;
 
-    // ---- §4.7 freeze replica map (absolute in `stall`) ----------------------
+    // ---- §4.7 freeze replica map (`stall`; MSB first, `rows` at bit 0) -----
     // The array takes the low DIM bits, one per PE row; tensor_stage a TS_STALL_REPL slice (one
     // per tile store plus control); then cmd_fe, seq, drain, and two for tensor_mem.
-    localparam int unsigned TS_STALL_REPL   = 2 * SLOTS + 1;
-    localparam int unsigned TC_STALL_CMD_FE = DIM + 0;
-    localparam int unsigned TC_STALL_STAGE  = DIM + 1;  // .. + TS_STALL_REPL-1
-    localparam int unsigned TC_STALL_SEQ    = DIM + 1 + TS_STALL_REPL;
-    localparam int unsigned TC_STALL_DRAIN  = DIM + 2 + TS_STALL_REPL;
-    localparam int unsigned TC_STALL_TMEM   = DIM + 3 + TS_STALL_REPL;  // and +1
+    localparam int unsigned TS_STALL_REPL = 2 * SLOTS + 1;
+    typedef struct packed {
+        logic [1:0]               tmem;
+        logic                     drain;
+        logic                     seq;
+        logic [TS_STALL_REPL-1:0] stage;
+        logic                     cmd_fe;
+        logic [DIM-1:0]           rows;
+    } tc_stall_t;
+    tc_stall_t stall_map;
+    assign stall_map = stall;
 
     // Elaboration guard: the map fixes the width.
     localparam int BAD_TC_STALL_REPL =
-        (TC_STALL_REPL != DIM + 5 + TS_STALL_REPL) ? 1 : 0;
+        (TC_STALL_REPL != $bits(stall_map)) ? 1 : 0;
     generate
     if (BAD_TC_STALL_REPL != 0) begin : g_tc_stall_repl_guard
         tensor_core_cluster_stall_replica_count_is_fixed_by_the_map u_static_assert ();
@@ -175,7 +180,7 @@ module tensor_core_cluster #(
         .comp_warp      (comp_warp),
         .comp_op        (comp_op),
         .seq_take       (seq_take),
-        .stall          (stall[TC_STALL_CMD_FE])
+        .stall          (stall_map.cmd_fe)
     );
 
     // ---- operand staging buffer + SMEM streamer ----------------------------
@@ -246,7 +251,7 @@ module tensor_core_cluster #(
         .smem_acquire      (smem_acquire),
         .str_take          (str_take),
         .start_gap         (start_gap),
-        .stall             (stall[TC_STALL_STAGE +: TS_STALL_REPL])
+        .stall             (stall_map.stage)
     );
 
     // ---- stream sequencer --------------------------------------------------
@@ -299,7 +304,7 @@ module tensor_core_cluster #(
         .desc_done_q    (desc_done_q),
         .str_take       (str_take),
         .start_gap      (start_gap),
-        .stall          (stall[TC_STALL_SEQ])
+        .stall          (stall_map.seq)
     );
 
     // ---- drain tracker -----------------------------------------------------
@@ -331,7 +336,7 @@ module tensor_core_cluster #(
         .head_done_q         (head_done_q),
         .drain_parity_valid_q(drain_parity_valid_q),
         .drain_parity_q      (drain_parity_q),
-        .stall               (stall[TC_STALL_DRAIN])
+        .stall               (stall_map.drain)
     );
 
     // ---- systolic array ----------------------------------------------------
@@ -352,7 +357,7 @@ module tensor_core_cluster #(
         .out_row_last_q (),
         /* verilator lint_on PINCONNECTEMPTY */
         .out_row_data_q (out_row_data_q),
-        .stall          (stall[DIM-1:0])
+        .stall          (stall_map.rows)
     );
 
     // ---- array exit: PSUM_W lanes -> INT32 ---------------------------------
@@ -410,7 +415,7 @@ module tensor_core_cluster #(
         /* verilator lint_on PINCONNECTEMPTY */
         .zero_busy_q       (zero_busy_q),
         .rd_stall          (rd_stall),
-        .stall             (stall[TC_STALL_TMEM +: 2])
+        .stall             (stall_map.tmem)
     );
 
 endmodule

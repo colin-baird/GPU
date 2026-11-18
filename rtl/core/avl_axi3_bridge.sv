@@ -13,7 +13,7 @@
 //     domain; the splitter accepts every beat and pulse unconditionally.
 //   slice_base: quasi-static; the CSR plane changes it only while idle with no command
 //     presented, so it is read in the clk domain with no synchronizer.
-//   axi_*: AXI3 master, axi_clk domain; driven only by async-FIFO heads and constants.
+//   axi_req/axi_rsp: AXI3 master, axi_clk domain; driven only by async-FIFO heads and constants.
 //
 // Parameters: SLICE_REMAP = 1 drives {slice_base[avl_address[31]], avl_address[28:0]} and
 // assumes the splitter selects the channel on avl_address[30:29] (cl_core CH_SEL_LSB; not
@@ -38,10 +38,6 @@
 // LINE_BEATS, at most MAX_READ_IDS reads are outstanding (§5.3.4), and the slave returns
 // LINE_BEATS R beats per AR and one B per AW.
 module avl_axi3_bridge #(
-    // 34 covers the 16 GB HBM space.
-    parameter int unsigned AXI_ADDR_W = 34,
-    parameter int unsigned AXI_ID_W   = 6,
-
     // 1 = the §5.6.2 slice map; 0 = zero-extended passthrough.
     parameter int unsigned SLICE_REMAP = 1,
 
@@ -88,46 +84,15 @@ module avl_axi3_bridge #(
     output logic                              axi_err_q,
 
     // Quasi-static: changes only while idle with no command presented.
-    input  logic [1:0][AXI_ADDR_W-30:0]       slice_base,
+    input  logic [1:0][bus_pkg::AXI3_ADDR_W-30:0] slice_base,
 
     // AXI3 master, axi_clk domain (one constant ID, A-I2).
-    output logic                              axi_arvalid,
-    input  logic                              axi_arready,
-    output logic [AXI_ADDR_W-1:0]             axi_araddr,
-    output logic [3:0]                        axi_arlen,
-    output logic [2:0]                        axi_arsize,
-    output logic [1:0]                        axi_arburst,
-    output logic [AXI_ID_W-1:0]               axi_arid,
-
-    input  logic                              axi_rvalid,
-    output logic                              axi_rready,
-    input  logic [lsu_pkg::AVL_DATA_W-1:0]    axi_rdata,
-    input  logic [1:0]                        axi_rresp,
-    input  logic                              axi_rlast,
-    input  logic [AXI_ID_W-1:0]               axi_rid,
-
-    output logic                              axi_awvalid,
-    input  logic                              axi_awready,
-    output logic [AXI_ADDR_W-1:0]             axi_awaddr,
-    output logic [3:0]                        axi_awlen,
-    output logic [2:0]                        axi_awsize,
-    output logic [1:0]                        axi_awburst,
-    output logic [AXI_ID_W-1:0]               axi_awid,
-
-    output logic                              axi_wvalid,
-    input  logic                              axi_wready,
-    output logic [lsu_pkg::AVL_DATA_W-1:0]    axi_wdata,
-    output logic [lsu_pkg::AVL_BE_W-1:0]      axi_wstrb,
-    output logic                              axi_wlast,
-    output logic [AXI_ID_W-1:0]               axi_wid,
-
-    input  logic                              axi_bvalid,
-    output logic                              axi_bready,
-    input  logic [1:0]                        axi_bresp,
-    input  logic [AXI_ID_W-1:0]               axi_bid
+    output bus_pkg::axi3_req_t                axi_req,
+    input  bus_pkg::axi3_rsp_t                axi_rsp
 );
 
     localparam int unsigned ADDR_W = lsu_pkg::ADDR_W;
+    localparam int unsigned AXI_ADDR_W = bus_pkg::AXI3_ADDR_W;
     localparam int unsigned DATA_W = lsu_pkg::AVL_DATA_W;
     localparam int unsigned BE_W   = lsu_pkg::AVL_BE_W;
     localparam int unsigned BEATS  = lsu_pkg::LINE_BEATS;
@@ -160,13 +125,10 @@ module avl_axi3_bridge #(
 
     // Width-pinned constants.
     localparam int unsigned BEATS_M1  = BEATS - 1;
-    localparam logic [BEAT_W-1:0]     BEAT_ONE  = {{(BEAT_W-1){1'b0}}, 1'b1};
     localparam logic [BEAT_W-1:0]     BEAT_LAST = BEATS_M1[BEAT_W-1:0];
     localparam logic [OWR_CNT_W-1:0]  OWR_ONE   = {{(OWR_CNT_W-1){1'b0}}, 1'b1};
     localparam logic [OWR_CNT_W-1:0]  OWR_MAX   = MAX_OUTSTANDING_WR[OWR_CNT_W-1:0];
-    localparam logic [OWR_PTR_W-1:0]  OWR_PTR_ONE = {{(OWR_PTR_W-1){1'b0}}, 1'b1};
     localparam int unsigned           OWR_LAST_I  = MAX_OUTSTANDING_WR - 1;
-    localparam logic [OWR_PTR_W-1:0]  OWR_PTR_LAST = OWR_LAST_I[OWR_PTR_W-1:0];
     localparam logic [RD_BEATS_W-1:0] RDB_ONE   = {{(RD_BEATS_W-1){1'b0}}, 1'b1};
     localparam int unsigned BEATS_I = BEATS;
     localparam logic [RD_BEATS_W-1:0] RDB_LINE  = BEATS_I[RD_BEATS_W-1:0];
@@ -206,7 +168,7 @@ module avl_axi3_bridge #(
     end
     endgenerate
 
-    // Address extension (clk domain, at command acceptance).
+    // Address extension.
     logic [AXI_ADDR_W-1:0] axi_cmd_addr;
     generate
     if (SLICE_REMAP != 0) begin : g_remap
@@ -270,15 +232,17 @@ module avl_axi3_bridge #(
     assign wr_beat_accept  = cmd_accept && avl_write;
     assign wr_admit        = wr_beat_accept && wr_first;
 
-    always_ff @(posedge clk) begin
-        if (!rst_n) begin
-            wr_beat_q <= '0;
-        end else if (wr_beat_accept) begin
-            wr_beat_q <= (wr_beat_q == BEAT_LAST) ? '0 : wr_beat_q + BEAT_ONE;
-        end
-    end
+    wrap_counter #(
+        .WIDTH (BEAT_W),
+        .LAST  (BEATS_M1)
+    ) u_wr_beat (
+        .clk     (clk),
+        .rst_n   (rst_n),
+        .en      (wr_beat_accept),
+        .count_q (wr_beat_q)
+    );
 
-    // Outstanding accounting (clk domain); b_pop (wr_complete) pops the ring.
+    // b_pop (wr_complete) pops the ring.
     logic resp_pop;
     logic b_pop;
 
@@ -295,23 +259,37 @@ module avl_axi3_bridge #(
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             owr_valid_q <= '0;
-            owr_head_q  <= '0;
-            owr_tail_q  <= '0;
             owr_cnt_q   <= '0;
         end else begin
             if (wr_admit) begin
                 owr_valid_q[owr_tail_q] <= 1'b1;
-                owr_tail_q <= (owr_tail_q == OWR_PTR_LAST) ? '0
-                                                          : owr_tail_q + OWR_PTR_ONE;
             end
             if (b_pop) begin
                 owr_valid_q[owr_head_q] <= 1'b0;
-                owr_head_q <= (owr_head_q == OWR_PTR_LAST) ? '0
-                                                           : owr_head_q + OWR_PTR_ONE;
             end
             owr_cnt_q <= owr_cnt_d;
         end
     end
+
+    wrap_counter #(
+        .WIDTH (OWR_PTR_W),
+        .LAST  (OWR_LAST_I)
+    ) u_owr_tail (
+        .clk     (clk),
+        .rst_n   (rst_n),
+        .en      (wr_admit),
+        .count_q (owr_tail_q)
+    );
+
+    wrap_counter #(
+        .WIDTH (OWR_PTR_W),
+        .LAST  (OWR_LAST_I)
+    ) u_owr_head (
+        .clk     (clk),
+        .rst_n   (rst_n),
+        .en      (b_pop),
+        .count_q (owr_head_q)
+    );
 
     // no-reset: a tag is compared only under its reset owr_valid_q bit, and
     // wr_admit writes only a free slot (wr_block refuses at OWR_MAX).
@@ -359,7 +337,7 @@ module avl_axi3_bridge #(
         .rd_rst_n     (axi_rst_n),
         .head_valid_q (ar_head_valid_q),
         .head_data_q  (ar_head_data_q),
-        .pop          (axi_arvalid && axi_arready)
+        .pop          (axi_req.ar_valid && axi_rsp.ar_ready)
     );
 
     // AW: clk -> axi_clk; entry = extended address, one per burst at admission.
@@ -378,7 +356,7 @@ module avl_axi3_bridge #(
         .rd_rst_n     (axi_rst_n),
         .head_valid_q (aw_head_valid_q),
         .head_data_q  (aw_head_data_q),
-        .pop          (axi_awvalid && axi_awready)
+        .pop          (axi_req.aw_valid && axi_rsp.aw_ready)
     );
 
     // W: clk -> axi_clk; entry = {last, strb, data}, one per accepted beat.
@@ -397,23 +375,24 @@ module avl_axi3_bridge #(
         .rd_rst_n     (axi_rst_n),
         .head_valid_q (w_head_valid_q),
         .head_data_q  (w_head_data_q),
-        .pop          (axi_wvalid && axi_wready)
+        .pop          (axi_req.w_valid && axi_rsp.w_ready)
     );
 
-    // R: axi_clk -> clk; one entry per beat, pushed unguarded (A-I5), drained
-    // unconditionally.
+    // R: axi_clk -> clk; one entry per beat, drained unconditionally.
     logic              resp_head_valid_q;
     logic [DATA_W-1:0] resp_head_data_q;
-    logic              resp_full_unused;
     fifo_async #(
         .WIDTH (DATA_W),
         .DEPTH (RESP_DEPTH)
     ) u_resp (
         .wr_clk       (axi_clk),
         .wr_rst_n     (axi_rst_n),
-        .push         (axi_rvalid),
-        .push_data    (axi_rdata),
-        .full_q       (resp_full_unused),
+        .push         (axi_rsp.r_valid),
+        .push_data    (axi_rsp.r.data),
+        // PINCONNECTEMPTY waiver: it cannot overflow (A-I5).
+        /* verilator lint_off PINCONNECTEMPTY */
+        .full_q       (),
+        /* verilator lint_on PINCONNECTEMPTY */
         .rd_clk       (clk),
         .rd_rst_n     (rst_n),
         .head_valid_q (resp_head_valid_q),
@@ -421,29 +400,29 @@ module avl_axi3_bridge #(
         .pop          (resp_pop)
     );
 
-    // B: axi_clk -> clk; one entry per BRESP, pushed unguarded and drained
-    // unconditionally as wr_complete. Entries <= owr_cnt_q <= MAX_OUTSTANDING_WR.
+    // B: axi_clk -> clk; one entry per BRESP, drained unconditionally as
+    // wr_complete. Entries <= owr_cnt_q <= MAX_OUTSTANDING_WR.
     logic b_head_valid_q;
-    logic b_head_data_unused;
-    logic b_full_unused;
     fifo_async #(
         .WIDTH (1),
         .DEPTH (B_FIFO_DEPTH)
     ) u_b (
         .wr_clk       (axi_clk),
         .wr_rst_n     (axi_rst_n),
-        .push         (axi_bvalid),
+        .push         (axi_rsp.b_valid),
         .push_data    (1'b0),
-        .full_q       (b_full_unused),
         .rd_clk       (clk),
         .rd_rst_n     (rst_n),
         .head_valid_q (b_head_valid_q),
-        .head_data_q  (b_head_data_unused),
+        // PINCONNECTEMPTY waiver: bounded as above; a tie-off payload.
+        /* verilator lint_off PINCONNECTEMPTY */
+        .full_q       (),
+        .head_data_q  (),
+        /* verilator lint_on PINCONNECTEMPTY */
         .pop          (b_pop)
     );
 
-    // Upstream response and completion faces (clk domain). The splitter accepts
-    // every beat, so each head pops the cycle it is valid.
+    // Upstream faces: the splitter accepts every beat, so each head pops when valid.
     assign resp_pop          = resp_head_valid_q;
     assign avl_readdatavalid = resp_head_valid_q;
     assign avl_readdata      = resp_head_data_q;
@@ -469,36 +448,36 @@ module avl_axi3_bridge #(
     assign idle = idle_q;
 
     // AXI faces (axi_clk domain; FIFO heads and constants only, A-I6).
-    assign axi_arvalid = ar_head_valid_q;
-    assign axi_araddr  = ar_head_data_q;
-    assign axi_arlen   = AXLEN_C;
-    assign axi_arsize  = AXSIZE_C;
-    assign axi_arburst = AXBURST_C;
-    assign axi_arid    = '0;
+    assign axi_req.ar_valid = ar_head_valid_q;
+    assign axi_req.ar.addr  = ar_head_data_q;
+    assign axi_req.ar.len   = AXLEN_C;
+    assign axi_req.ar.size  = AXSIZE_C;
+    assign axi_req.ar.burst = AXBURST_C;
+    assign axi_req.ar.id    = '0;
 
-    assign axi_awvalid = aw_head_valid_q;
-    assign axi_awaddr  = aw_head_data_q;
-    assign axi_awlen   = AXLEN_C;
-    assign axi_awsize  = AXSIZE_C;
-    assign axi_awburst = AXBURST_C;
-    assign axi_awid    = '0;
+    assign axi_req.aw_valid = aw_head_valid_q;
+    assign axi_req.aw.addr  = aw_head_data_q;
+    assign axi_req.aw.len   = AXLEN_C;
+    assign axi_req.aw.size  = AXSIZE_C;
+    assign axi_req.aw.burst = AXBURST_C;
+    assign axi_req.aw.id    = '0;
 
-    assign axi_wvalid = w_head_valid_q;
-    assign axi_wdata  = w_head_data_q[DATA_W-1:0];
-    assign axi_wstrb  = w_head_data_q[DATA_W +: BE_W];
-    assign axi_wlast  = w_head_data_q[W_REC_W-1];
-    assign axi_wid    = '0;
+    assign axi_req.w_valid = w_head_valid_q;
+    assign axi_req.w.data  = w_head_data_q[DATA_W-1:0];
+    assign axi_req.w.strb  = w_head_data_q[DATA_W +: BE_W];
+    assign axi_req.w.last  = w_head_data_q[W_REC_W-1];
+    assign axi_req.w.id    = '0;
 
-    assign axi_rready = 1'b1;
-    assign axi_bready = 1'b1;
+    assign axi_req.r_ready = 1'b1;
+    assign axi_req.b_ready = 1'b1;
 
     // Sticky response-error flag (axi_clk domain).
     logic err_axi_q;
     always_ff @(posedge axi_clk) begin
         if (!axi_rst_n) begin
             err_axi_q <= 1'b0;
-        end else if ((axi_rvalid && axi_rresp[1]) ||
-                     (axi_bvalid && axi_bresp[1])) begin
+        end else if ((axi_rsp.r_valid && axi_rsp.r.resp[1]) ||
+                     (axi_rsp.b_valid && axi_rsp.b.resp[1])) begin
             err_axi_q <= 1'b1;
         end
     end
@@ -517,8 +496,7 @@ module avl_axi3_bridge #(
     // redundant under one ID with positional beat attribution; bit 1 alone
     // marks an error response.
     logic unused_sink;
-    assign unused_sink = ^{avl_burstcount, axi_rlast, axi_rid, axi_bid,
-                           axi_rresp[0], axi_bresp[0], b_head_data_unused,
-                           resp_full_unused, b_full_unused};
+    assign unused_sink = ^{avl_burstcount, axi_rsp.r.last, axi_rsp.r.id, axi_rsp.b.id,
+                           axi_rsp.r.resp[0], axi_rsp.b.resp[0]};
 
 endmodule

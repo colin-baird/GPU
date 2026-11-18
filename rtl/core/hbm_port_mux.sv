@@ -9,9 +9,9 @@
 //   bridge_idle, host_port_idle: REGISTERED levels from the clk domain, crossed here through
 //     sync_2ff. host_port_idle is host_data_bridge's port_idle (no admitted command in
 //     flight), not its idle, so an SLVERR discard never takes the port.
-//   b_* (avl_axi3_bridge), h_* (host_data_bridge): AXI3 slave faces; the non-owner's valids
-//     are masked toward the port and its readies and response valids held low.
-//   m_*: AXI3 master face to the port; payloads fan out to both slaves.
+//   b_req/b_rsp (avl_axi3_bridge), h_req/h_rsp (host_data_bridge): AXI3 slave faces; the
+//     non-owner's valids are masked toward the port and its readies and response valids held
+//     low. m_req/m_rsp: AXI3 master face to the port; payloads fan out to both slaves.
 //
 // Invariants:
 //   1. owner_q moves only when the current owner's crossed idle is high and it presents no
@@ -22,112 +22,24 @@
 //   3. Handover assumes a master's crossed idle falls before a command it has just accepted
 //      can reach its AXI face through the command crossing. fifo_async latency is not a
 //      contract point, so this is a clk:axi_clk ratio assumption; unchecked.
-module hbm_port_mux #(
-    parameter int unsigned AXI_ADDR_W = 34,
-    parameter int unsigned AXI_ID_W   = 6
-) (
-    input  logic                            axi_clk,
-    input  logic                            axi_rst_n,
+module hbm_port_mux (
+    input  logic                axi_clk,
+    input  logic                axi_rst_n,
 
-    // Ownership observables: asynchronous REGISTERED levels from the clk domain.
-    input  logic                            bridge_idle,
-    input  logic                            host_port_idle,
+    input  logic                bridge_idle,
+    input  logic                host_port_idle,
 
     // Slave face B: SM 0 channel 0's avl_axi3_bridge.
-    input  logic                            b_arvalid,
-    output logic                            b_arready,
-    input  logic [AXI_ADDR_W-1:0]           b_araddr,
-    input  logic [3:0]                      b_arlen,
-    input  logic [2:0]                      b_arsize,
-    input  logic [1:0]                      b_arburst,
-    input  logic [AXI_ID_W-1:0]             b_arid,
-    output logic                            b_rvalid,
-    input  logic                            b_rready,
-    output logic [lsu_pkg::AVL_DATA_W-1:0]  b_rdata,
-    output logic [1:0]                      b_rresp,
-    output logic                            b_rlast,
-    output logic [AXI_ID_W-1:0]             b_rid,
-    input  logic                            b_awvalid,
-    output logic                            b_awready,
-    input  logic [AXI_ADDR_W-1:0]           b_awaddr,
-    input  logic [3:0]                      b_awlen,
-    input  logic [2:0]                      b_awsize,
-    input  logic [1:0]                      b_awburst,
-    input  logic [AXI_ID_W-1:0]             b_awid,
-    input  logic                            b_wvalid,
-    output logic                            b_wready,
-    input  logic [lsu_pkg::AVL_DATA_W-1:0]  b_wdata,
-    input  logic [lsu_pkg::AVL_BE_W-1:0]    b_wstrb,
-    input  logic                            b_wlast,
-    input  logic [AXI_ID_W-1:0]             b_wid,
-    output logic                            b_bvalid,
-    input  logic                            b_bready,
-    output logic [1:0]                      b_bresp,
-    output logic [AXI_ID_W-1:0]             b_bid,
+    input  bus_pkg::axi3_req_t  b_req,
+    output bus_pkg::axi3_rsp_t  b_rsp,
 
     // Slave face H: the host_data_bridge.
-    input  logic                            h_arvalid,
-    output logic                            h_arready,
-    input  logic [AXI_ADDR_W-1:0]           h_araddr,
-    input  logic [3:0]                      h_arlen,
-    input  logic [2:0]                      h_arsize,
-    input  logic [1:0]                      h_arburst,
-    input  logic [AXI_ID_W-1:0]             h_arid,
-    output logic                            h_rvalid,
-    input  logic                            h_rready,
-    output logic [lsu_pkg::AVL_DATA_W-1:0]  h_rdata,
-    output logic [1:0]                      h_rresp,
-    output logic                            h_rlast,
-    output logic [AXI_ID_W-1:0]             h_rid,
-    input  logic                            h_awvalid,
-    output logic                            h_awready,
-    input  logic [AXI_ADDR_W-1:0]           h_awaddr,
-    input  logic [3:0]                      h_awlen,
-    input  logic [2:0]                      h_awsize,
-    input  logic [1:0]                      h_awburst,
-    input  logic [AXI_ID_W-1:0]             h_awid,
-    input  logic                            h_wvalid,
-    output logic                            h_wready,
-    input  logic [lsu_pkg::AVL_DATA_W-1:0]  h_wdata,
-    input  logic [lsu_pkg::AVL_BE_W-1:0]    h_wstrb,
-    input  logic                            h_wlast,
-    input  logic [AXI_ID_W-1:0]             h_wid,
-    output logic                            h_bvalid,
-    input  logic                            h_bready,
-    output logic [1:0]                      h_bresp,
-    output logic [AXI_ID_W-1:0]             h_bid,
+    input  bus_pkg::axi3_req_t  h_req,
+    output bus_pkg::axi3_rsp_t  h_rsp,
 
     // Master face: the shared HBM pseudo-channel port.
-    output logic                            m_arvalid,
-    input  logic                            m_arready,
-    output logic [AXI_ADDR_W-1:0]           m_araddr,
-    output logic [3:0]                      m_arlen,
-    output logic [2:0]                      m_arsize,
-    output logic [1:0]                      m_arburst,
-    output logic [AXI_ID_W-1:0]             m_arid,
-    input  logic                            m_rvalid,
-    output logic                            m_rready,
-    input  logic [lsu_pkg::AVL_DATA_W-1:0]  m_rdata,
-    input  logic [1:0]                      m_rresp,
-    input  logic                            m_rlast,
-    input  logic [AXI_ID_W-1:0]             m_rid,
-    output logic                            m_awvalid,
-    input  logic                            m_awready,
-    output logic [AXI_ADDR_W-1:0]           m_awaddr,
-    output logic [3:0]                      m_awlen,
-    output logic [2:0]                      m_awsize,
-    output logic [1:0]                      m_awburst,
-    output logic [AXI_ID_W-1:0]             m_awid,
-    output logic                            m_wvalid,
-    input  logic                            m_wready,
-    output logic [lsu_pkg::AVL_DATA_W-1:0]  m_wdata,
-    output logic [lsu_pkg::AVL_BE_W-1:0]    m_wstrb,
-    output logic                            m_wlast,
-    output logic [AXI_ID_W-1:0]             m_wid,
-    input  logic                            m_bvalid,
-    output logic                            m_bready,
-    input  logic [1:0]                      m_bresp,
-    input  logic [AXI_ID_W-1:0]             m_bid
+    output bus_pkg::axi3_req_t  m_req,
+    input  bus_pkg::axi3_rsp_t  m_rsp
 );
 
     // The crossed observables.
@@ -154,10 +66,10 @@ module hbm_port_mux #(
     logic bridge_quiet;
     logic host_quiet;
     logic host_req;
-    assign bridge_quiet = bridge_idle_ff && !b_arvalid && !b_awvalid &&
-                          !b_wvalid;
-    assign host_quiet   = host_idle_ff && !h_arvalid && !h_awvalid &&
-                          !h_wvalid;
+    assign bridge_quiet = bridge_idle_ff && !b_req.ar_valid && !b_req.aw_valid &&
+                          !b_req.w_valid;
+    assign host_quiet   = host_idle_ff && !h_req.ar_valid && !h_req.aw_valid &&
+                          !h_req.w_valid;
     assign host_req     = !host_idle_ff;
 
     always_ff @(posedge axi_clk) begin
@@ -171,53 +83,24 @@ module hbm_port_mux #(
         end
     end
 
-    // Command and write-data steering.
-    assign m_arvalid = owner_q ? h_arvalid : b_arvalid;
-    assign m_araddr  = owner_q ? h_araddr  : b_araddr;
-    assign m_arlen   = owner_q ? h_arlen   : b_arlen;
-    assign m_arsize  = owner_q ? h_arsize  : b_arsize;
-    assign m_arburst = owner_q ? h_arburst : b_arburst;
-    assign m_arid    = owner_q ? h_arid    : b_arid;
-    assign b_arready = !owner_q && m_arready;
-    assign h_arready =  owner_q && m_arready;
+    // Command, write-data and response-ready steering.
+    assign m_req = owner_q ? h_req : b_req;
 
-    assign m_awvalid = owner_q ? h_awvalid : b_awvalid;
-    assign m_awaddr  = owner_q ? h_awaddr  : b_awaddr;
-    assign m_awlen   = owner_q ? h_awlen   : b_awlen;
-    assign m_awsize  = owner_q ? h_awsize  : b_awsize;
-    assign m_awburst = owner_q ? h_awburst : b_awburst;
-    assign m_awid    = owner_q ? h_awid    : b_awid;
-    assign b_awready = !owner_q && m_awready;
-    assign h_awready =  owner_q && m_awready;
-
-    assign m_wvalid = owner_q ? h_wvalid : b_wvalid;
-    assign m_wdata  = owner_q ? h_wdata  : b_wdata;
-    assign m_wstrb  = owner_q ? h_wstrb  : b_wstrb;
-    assign m_wlast  = owner_q ? h_wlast  : b_wlast;
-    assign m_wid    = owner_q ? h_wid    : b_wid;
-    assign b_wready = !owner_q && m_wready;
-    assign h_wready =  owner_q && m_wready;
-
-    // Response steering: only the owner sees a valid, and the non-owner has
-    // nothing outstanding (invariant 1).
-    assign b_rdata = m_rdata;
-    assign b_rresp = m_rresp;
-    assign b_rlast = m_rlast;
-    assign b_rid   = m_rid;
-    assign h_rdata = m_rdata;
-    assign h_rresp = m_rresp;
-    assign h_rlast = m_rlast;
-    assign h_rid   = m_rid;
-    assign b_rvalid = !owner_q && m_rvalid;
-    assign h_rvalid =  owner_q && m_rvalid;
-    assign m_rready = owner_q ? h_rready : b_rready;
-
-    assign b_bresp = m_bresp;
-    assign b_bid   = m_bid;
-    assign h_bresp = m_bresp;
-    assign h_bid   = m_bid;
-    assign b_bvalid = !owner_q && m_bvalid;
-    assign h_bvalid =  owner_q && m_bvalid;
-    assign m_bready = owner_q ? h_bready : b_bready;
+    // Response steering: only the owner sees a ready or a valid, and the
+    // non-owner has nothing outstanding (invariant 1).
+    always_comb begin
+        b_rsp          = m_rsp;
+        b_rsp.ar_ready = !owner_q && m_rsp.ar_ready;
+        b_rsp.aw_ready = !owner_q && m_rsp.aw_ready;
+        b_rsp.w_ready  = !owner_q && m_rsp.w_ready;
+        b_rsp.r_valid  = !owner_q && m_rsp.r_valid;
+        b_rsp.b_valid  = !owner_q && m_rsp.b_valid;
+        h_rsp          = m_rsp;
+        h_rsp.ar_ready =  owner_q && m_rsp.ar_ready;
+        h_rsp.aw_ready =  owner_q && m_rsp.aw_ready;
+        h_rsp.w_ready  =  owner_q && m_rsp.w_ready;
+        h_rsp.r_valid  =  owner_q && m_rsp.r_valid;
+        h_rsp.b_valid  =  owner_q && m_rsp.b_valid;
+    end
 
 endmodule

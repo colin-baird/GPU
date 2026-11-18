@@ -3,7 +3,7 @@
 rtl_units(prim_mult8_s prim_mult8_s_p2 prim_mult33_s_p3 prim_mult18x2_s_p2
           prim_ram_sdp prim_ram_sdp_be prim_ram_sdp_dc prim_ram_mlab
           pipe_delay fifo_reg fifo_ram fifo_mlab fifo_async sync_2ff
-          butterfly_net prio_lowest_oh ctrl_pipe)
+          butterfly_net prio_lowest_oh ctrl_pipe skid_reg wrap_counter rr_ptr)
 # The output-register-bypassed form, a shape the L1 data array may instantiate.
 rtl_unit_variant(prim_ram_sdp_be_no_out_reg prim_ram_sdp_be -GOUTPUT_REG=0)
 # Wide-shallow shapes above every shipped consumer's width.
@@ -16,6 +16,8 @@ foreach(_w IN ITEMS 8 4 2 1)
     rtl_unit_variant(prio_lowest_oh_w${_w} prio_lowest_oh -GWIDTH=${_w})
 endforeach()
 rtl_unit_variant(ctrl_pipe_three ctrl_pipe -GDEPTH=3 -GWIDTH=40)
+# A non-power-of-two rotation, where the wrap is a compare rather than a carry-out.
+rtl_unit_variant(rr_ptr_five rr_ptr -GN=5 -GW=3)
 
 if(NOT RTL_TBS)
     return()
@@ -41,6 +43,9 @@ add_rtl_tb(prim_mult18x2_s_p2)
 
 add_rtl_tb(pipe_delay ONE_BUILD VSRC common/pipe_delay.sv ARGS -GWIDTH=8 -GDEPTH=4)
 add_rtl_tb(ctrl_pipe ASSERT ARGS -GWIDTH=16 -GDEPTH=3)
+add_rtl_tb(skid_reg ASSERT ARGS -GWIDTH=16)
+# A wrap point below 2**WIDTH - 1, the case a free-running counter gets wrong.
+add_rtl_tb(wrap_counter ASSERT ARGS -GWIDTH=4 -GLAST=9)
 
 # The show-ahead FIFOs: one scenario suite (tb/fifo_common/) plus each FIFO's
 # bound SVA, at four geometries per FIFO compiled into one binary.
@@ -62,6 +67,7 @@ foreach(xmode IN ITEMS 0 unique)
                      PREFIX Vfifo_${_kind}_eq ASSERT ARGS -GWIDTH=48 -GDEPTH=16)
     endforeach()
     add_test(NAME rtl_tb_fifo_equiv_x${xmode} COMMAND ${_tb})
+    rtl_label(rtl_l1 rtl_tb_fifo_equiv_x${xmode})
 endforeach()
 
 # SMOKE coverage only. The read and write (merge) forms, each also with the
@@ -73,3 +79,5 @@ add_rtl_tb(butterfly_net INCLUDES smem_common ASSERT FLAGS_AFTER_X VARIANTS
            "read_p|-GWIDTH=32 -GSTAGES=4 -GMERGE=0 -GPIPE_MASK=2")
 # Against `v & -v`: WIDTH 8 exhaustively, WIDTH 32 (the widest use) sampled.
 add_rtl_tb(prio_lowest_oh VARIANTS "w8|-GWIDTH=8" "w32|-GWIDTH=32")
+# Against a modulo counter: a power-of-two and a non-power-of-two rotation.
+add_rtl_tb(rr_ptr VARIANTS "n8|-GN=8 -GW=3" "n5|-GN=5 -GW=3")

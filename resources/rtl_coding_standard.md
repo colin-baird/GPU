@@ -20,9 +20,10 @@ combinational stall/redirect wire.
 ## The `rtl/common/` reuse rule
 
 `rtl/common/` is the library of generic synthesizable building blocks —
-FIFOs, skid buffers, round-robin arbiters, synchronizers, pipeline delay
-lines, counters. **Reinventing one of these inline is a review-blocking
-defect**, and the rule has two halves:
+FIFOs, skid buffers (`skid_reg`), round-robin arbiters and pointers (`rr_ptr`),
+synchronizers, pipeline delay lines, counters (`wrap_counter`).
+**Reinventing one of these inline is a review-blocking defect**, and the
+rule has two halves:
 
 1. **If a common module exists, use it.** Before writing any generic
    sequential or handshake idiom, check `rtl/common/`. A private copy of an
@@ -310,7 +311,9 @@ membership have a **single source of truth**: a plain `.f`-style file list
 per target under `rtl/`. The Verilator command line, the Quartus project
 Tcl, and the SymbiYosys `[files]` sections are all generated from it
 **(planned generator; until it lands, keep the lists textually identical
-by hand and say so in the commit)**. Hand-maintained parallel file lists
+by hand and say so in the commit)**. The `rtl_filelists` CTest
+(`tools/gen_rtl_filelists.py --check`) checks each list's membership against
+its top's closure and its order against package use. Hand-maintained parallel file lists
 are how one tool's view of the design silently diverges from another's.
 
 ### The subset is pinned empirically
@@ -320,8 +323,9 @@ construct all frontends accept is in the subset; one any frontend rejects
 is out, whatever the LRM says. Tier 1 therefore carries a cheap parse
 smoke through the weakest *local* frontend — `yosys -q -p 'read_verilog
 -sv …'` over each canonical file list, registered as the
-`rtl_yosys_smoke_<unit>` CTests by `rtl/CMakeLists.txt` — alongside the
-Verilator lint gate, so a formal-frontend incompatibility surfaces at
+`rtl_yosys_smoke_<unit>` CTests by `add_rtl_unit` — alongside the
+Verilator lint gate and the slang-tidy gate (`rtl_slang_<unit>`, § Enforcement),
+so a formal-frontend incompatibility surfaces at
 commit time, not months later when the first SymbiYosys run happens.
 Vivado synthesis on the remote worker is the tier-2
 check for the synthesis frontend. Findings to date: statement-position
@@ -504,15 +508,27 @@ The C++ standard's § Comments applies in full
 - `verilator --lint-only -Wall` clean is the per-commit gate (contract
   rule 3 / tier 1); warnings are errors, waivers (`verilator_config` /
   inline `lint_off`) require a comment justifying each one.
-- A style lint, `tools/lint_rtl_style.py` **(planned)**, will mechanically
-  enforce the rules above that Verilator does not: the `_q` suffix on
-  `always_ff`-assigned signals, reset-branch-first or `// no-reset:` tag,
-  sync active-low reset polarity, no `always @`, no preprocessor macros in
-  synthesizable code, named-connection instantiation, and the
-  one-driving-block rule. It joins the CTest lint family
-  (`timing_naming_lint` is the precedent) and becomes part of tier 1 when
-  it lands. Until then these rules are enforced by review.
+- The style lint `tools/lint_rtl_style.py` checks three rules: `q-suffix`
+  (a nonblocking target in an `always_ff` block under `rtl/core/` or
+  `rtl/common/` ends in `_q`, § Naming), `no-reset` (every `always_ff`
+  block there opens with a reset branch or carries a `// no-reset:` tag,
+  § No-reset state) and `macro` (no directive but the `ifdef` family and
+  no macro use under `rtl/core/`, `rtl/common/` and `rtl/prim/`, and every
+  `ifdef`/`ifndef` commented, § No flop macros). It is registered as the
+  `rtl_style_lint` CTest (label `lint`) in report mode (`--report-only`):
+  it prints its findings and does not fail.
+- slang-tidy runs per canonical file list as the `rtl_slang_<unit>` CTests
+  (`add_rtl_unit` in `rtl/cmake/RtlGates.cmake`, label `rtl_l0`), failing on
+  any warning. Its check set, written to `build/rtl/slang-tidy.cfg`, covers
+  no `always @`, named-connection instantiation (no `.*`, no implicit
+  `.name`), the `u_` instance prefix, ANSI port declarations, blocking and
+  nonblocking assignment by block kind, latches, and registers with no reset
+  branch (`rst_n`, active low); slang's own elaboration rejects a variable
+  driven from two procedural blocks. `RTL_SLANG_SKIP` excludes the tops that
+  reach `warp_scheduler` (its `pk_q` fails the no-reset check), and
+  parameter-override variants carry no slang test. Sync active-low reset
+  polarity is enforced by review.
 - The multi-frontend parse smoke (`yosys -q -p 'read_verilog -sv …'` per
   canonical file list, § The subset is pinned empirically) runs in tier 1
   beside the Verilator gate, registered as the `rtl_yosys_smoke_<unit>`
-  CTests by `rtl/CMakeLists.txt`.
+  CTests by `add_rtl_unit`.

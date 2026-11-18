@@ -18,15 +18,15 @@
 //   - The producer never starts an entry while !entry_free_q.
 //   - The consumer pops BEATS beats per meta pop and never pops a meta before its last beat.
 //
-// Parameters: BEAT_LANES divides LANES; ENTRIES >= 2; WORD_W == lsu_pkg::ADDR_W; BEAT_REC_W and
-// META_W are pinned to their derivations (elaboration guards below).
+// Parameters: BEAT_LANES divides LANES; ENTRIES >= 2; WORD_W == lsu_pkg::ADDR_W; LANES and
+// DEST_W are lsu_pkg's; BEAT_REC_W and META_W are pinned to their derivations (guards below).
 //
 // Invariants:
 //   1. A valid meta head implies its entry's BEATS beats are resident, ahead of later entries'.
 //   2. An entry is counted from its first beat push, not its meta push.
 //   3. The entry gate keeps both sub-queues within capacity: neither is pushed while full.
 //
-// Meta record layout: lsu_agen's META_*_LSB localparams, restated below.
+// Meta record: {warp, lsu_pkg::agen_meta_t}.
 // Design note: resources/rtl_units/lsu_addr_fifo.md
 module lsu_addr_fifo #(
     // Lanes per warp (spec WARP_SIZE) and lanes per beat record, as lsu_agen generates them.
@@ -40,7 +40,7 @@ module lsu_addr_fifo #(
     parameter int unsigned ENTRIES    = 4,
     // Derived record widths: parameters because the port list needs them.
     parameter int unsigned BEAT_REC_W = 2 * BEAT_LANES * WORD_W,
-    parameter int unsigned META_W     = LANES + 1 + 2 + 1 + DEST_W + WARP_W
+    parameter int unsigned META_W     = lsu_pkg::AGEN_META_W + WARP_W
 ) (
     input  logic                          clk,
     input  logic                          rst_n,
@@ -88,22 +88,15 @@ module lsu_addr_fifo #(
     localparam logic [ECNT_W-1:0] ECNT_ONE  = {{(ECNT_W-1){1'b0}}, 1'b1};
     localparam logic [ECNT_W-1:0] ECNT_FULL = ENTRIES[ECNT_W-1:0];
 
-    // Meta field positions — `lsu_agen`'s layout, restated.
-    localparam int unsigned META_MASK_LSB   = 0;
-    localparam int unsigned META_SIGNED_LSB = META_MASK_LSB + LANES;
-    localparam int unsigned META_SIZE_LSB   = META_SIGNED_LSB + 1;
-    localparam int unsigned META_STORE_LSB  = META_SIZE_LSB + 2;
-    localparam int unsigned META_DEST_LSB   = META_STORE_LSB + 1;
-    localparam int unsigned META_WARP_LSB   = META_DEST_LSB + DEST_W;
-    localparam int unsigned META_TOTAL_W    = META_WARP_LSB + WARP_W;
-
     // Elaboration guards: an instance of a nonexistent module fails elaboration under its name.
     localparam int BAD_BEAT_LANES = ((BEAT_LANES == 0)
                                      || ((LANES % BEAT_LANES) != 0)) ? 1 : 0;
     localparam int BAD_ENTRIES    = (ENTRIES < 2) ? 1 : 0;
     localparam int BAD_DEPTH      = (BEAT_DEPTH < 4) ? 1 : 0;
     localparam int BAD_WORD_W     = (WORD_W != lsu_pkg::ADDR_W) ? 1 : 0;
-    localparam int BAD_META_W     = (META_W != META_TOTAL_W) ? 1 : 0;
+    localparam int BAD_META_W     = (META_W != lsu_pkg::AGEN_META_W + WARP_W) ? 1 : 0;
+    localparam int BAD_META_GEOM  = ((LANES != lsu_pkg::LANES)
+                                     || (DEST_W != lsu_pkg::DEST_W)) ? 1 : 0;
     localparam int BAD_BEAT_REC_W = (BEAT_REC_W != (2 * BEAT_LANES * WORD_W)) ? 1 : 0;
     generate
     if (BAD_BEAT_LANES != 0) begin : g_beat_lanes_guard
@@ -124,15 +117,14 @@ module lsu_addr_fifo #(
     if (BAD_BEAT_REC_W != 0) begin : g_beat_rec_w_guard
         lsu_addr_fifo_beat_record_must_be_an_address_half_and_a_store_half u_static_assert ();
     end
+    if (BAD_META_GEOM != 0) begin : g_meta_geom_guard
+        lsu_addr_fifo_lanes_and_dest_width_must_match_the_meta_record_struct u_static_assert ();
+    end
     endgenerate
 
     // ---- the beat queue -------------------------------------------------------
     // Block-RAM storage through `fifo_ram` (rtl/CLAUDE.md rule 2). `stall` is tied low: the
     // LSU takes no writeback stall (§4.7; lsu_dispatch deduplicates its input instead).
-    logic                            beat_full_q;
-    logic [$clog2(BEAT_DEPTH+1)-1:0] beat_size_q;
-    logic [$clog2(BEAT_DEPTH+1):0]   beat_pushes_q;
-
     fifo_ram #(
         .WIDTH (BEAT_REC_W),
         .DEPTH (BEAT_DEPTH)
@@ -143,17 +135,18 @@ module lsu_addr_fifo #(
         .push_data    (beat_data_q),
         .head_valid_q (bh_valid_q),
         .head_data_q  (bh_data_q),
-        .full_q       (beat_full_q),
-        .size_q       (beat_size_q),
-        .pushes_q     (beat_pushes_q),
+        // PINCONNECTEMPTY waiver: the entry accounting bounds both queues (invariant 3).
+        /* verilator lint_off PINCONNECTEMPTY */
+        .full_q       (),
+        .size_q       (),
+        .pushes_q     (),
+        /* verilator lint_on PINCONNECTEMPTY */
         .pop          (bh_pop),
         .stall        (1'b0)
     );
 
     // ---- the meta sideband ----------------------------------------------------
     // `fifo_reg`: ENTRIES x META_W is small enough for flops.
-    logic              meta_full_q;
-    logic [ECNT_W-1:0] meta_size_q;
     logic [META_W-1:0] meta_head;
 
     fifo_reg #(
@@ -166,8 +159,11 @@ module lsu_addr_fifo #(
         .push_data    (meta_data_q),
         .head_valid_q (mh_valid_q),
         .head_data_q  (meta_head),
-        .full_q       (meta_full_q),
-        .size_q       (meta_size_q),
+        // PINCONNECTEMPTY waiver: the entry gate bounds this queue too (invariant 3).
+        /* verilator lint_off PINCONNECTEMPTY */
+        .full_q       (),
+        .size_q       (),
+        /* verilator lint_on PINCONNECTEMPTY */
         .pushes_q     (meta_pushes_q),
         .pop          (mh_pop),
         .stall        (1'b0)
@@ -175,12 +171,14 @@ module lsu_addr_fifo #(
 
     // The head fields, unpacked. Pure wiring off a registered head, so the
     // ports keep their `_q` classification.
-    assign mh_mask_q     = meta_head[META_MASK_LSB  +: LANES];
-    assign mh_signed_q   = meta_head[META_SIGNED_LSB];
-    assign mh_size_q     = meta_head[META_SIZE_LSB  +: 2];
-    assign mh_is_store_q = meta_head[META_STORE_LSB];
-    assign mh_dest_q     = meta_head[META_DEST_LSB  +: DEST_W];
-    assign mh_warp_q     = meta_head[META_WARP_LSB  +: WARP_W];
+    lsu_pkg::agen_meta_t mh_fields;
+    assign mh_fields     = meta_head[lsu_pkg::AGEN_META_W-1:0];
+    assign mh_mask_q     = mh_fields.mask;
+    assign mh_signed_q   = mh_fields.is_signed;
+    assign mh_size_q     = mh_fields.size;
+    assign mh_is_store_q = mh_fields.is_store;
+    assign mh_dest_q     = mh_fields.dest;
+    assign mh_warp_q     = meta_head[META_W-1 -: WARP_W];
 
     // ---- entry accounting -----------------------------------------------------
     // `in_entry_q`: a beat has been pushed since the last meta push. The first beat push with
@@ -219,12 +217,5 @@ module lsu_addr_fifo #(
             entry_free_q  <= (entry_count_d != ECNT_FULL);
         end
     end
-
-    // ---- sub-queue occupancy this unit does not read --------------------------
-    // The entry accounting keeps both queues within capacity (invariant 3), so nothing steers
-    // on `full_q` or `size_q`. Sunk so the lint gate keeps its unused-signal check elsewhere.
-    logic unused_occupancy_sink;
-    assign unused_occupancy_sink = beat_full_q && (|beat_size_q) && (|beat_pushes_q)
-                                   && meta_full_q && (|meta_size_q);
 
 endmodule

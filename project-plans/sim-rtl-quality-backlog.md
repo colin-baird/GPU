@@ -61,6 +61,41 @@ reported statements in source comments that the code contradicts; 104 of
 them are corrected in 35 files, proven comment-only. What those reports
 found in the code itself is in the findings file.
 
+Third wave (2026-11-18), each item proven on the merged tree as before:
+
+- RTL: RS-02 and RS-03 (the replica bank is one struct view per level; the
+  ports stay bit vectors, see the findings file), RS-05, RS-06 (the sink
+  plumbing), RS-17, RS-18 (the listed sites), RS-19 (the pointer half),
+  RS-21, RS-22, RS-31, RS-36 (the AXI3 half), RS-42, RS-43 (the
+  shape-preserving sites).
+- Simulator: SB-04, SB-05 (the bug was real; a directed test fails without
+  the fix), SB-10, SS-13, SS-19, SS-34, SS-35, SS-36, SS-37, SS-51.
+- Build and tools: B-05, B-09, P-08 (the two points that pass), P-11, P-12.
+- Fit scripts: F-01, F-02, F-03, F-05.
+- Documents: the three mechanical cuts of D-02.
+- Tried and not done, each explained in the findings file: RS-30, SB-03,
+  SS-43.
+
+Still open after three waves, by what each waits for:
+
+- An owner decision: every RX and SX item, RS-04 and RS-41, B-03, B-06,
+  B-08, P-02, P-09, D-04, D-05, F-04, RC-05, and SB-01 with SS-15 (held on
+  a branch). D-01 and D-03 belong here too: D-01 removes the per-unit
+  Cyclone V fit figures from `rtl_arch.md`, which touches the frozen
+  record, and D-03 cuts `UNTESTED.md` to two tables with the detail left to
+  git history.
+- The area list landing first on the same logic: RS-01, RS-12, RS-15,
+  RS-25, RS-44.
+- A Vivado fit: every RR item.
+- A serial pass of its own, because it touches every package or every
+  unit: G-03 with RS-32, RS-40 and the `WARP_W` half of RS-09; G-01 with
+  G-02 and the rest of D-02; SS-31 with SS-56; SS-58; RS-10.
+- A prerequisite inside this list: P-07 (two assertion and build failures
+  to settle first), then SS-54 and SS-55; SS-57 after SB-01; SB-03 with
+  the diagram extractor; SS-43 with the fetch stage; SS-59 (a new checker
+  and a new fault class); RS-26 (optional).
+- Tools the container lacks: P-13, P-14, P-15.
+
 Line numbers below are from before the comment pass (commit `983dba63`); use
 `git show 983dba63:<path>` to see what an anchor pointed at. Points the pass
 could not settle are in `project-plans/sim-rtl-comment-pass-findings.md`.

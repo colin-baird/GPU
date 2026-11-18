@@ -1,32 +1,13 @@
 {
-  "impl_status": {
-    "eq": "Successful",
-    "expect": "The gate every job carries. A control plane on OOC has no pin limit for its AXI4-Lite face plus the per-SM control and observation vectors, so anything but Successful means the RTL did not survive Vivado's frontend -- the portability finding this tier exists to produce.  ROUND 1 HARVESTED 2026-08-31 (vv-soc-csr, xcku5p-ffvb676-2-e, ooc, 3 threads, no physopt, NUM_SMS = 2): Successful -- 0 unrouted nets, 0 routing errors. The control plane's RTL survives a second front end on first submission."
+  "checks": {
+    "impl_status": {"eq": "Successful"},
+    "bram_tile": {"eq": 0},
+    "uram": {"eq": 0},
+    "lut_mem": {"eq": 0},
+    "dsp": {"eq": 0},
+    "worst_setup_slack_ns": {"ge": 0},
+    "lut": {},
+    "ff": {}
   },
-  "bram_tile": {
-    "eq": 0,
-    "expect": "Design rule, and the primary question of this job. The control plane declares NO storage wrapper: the CSR file is a set of named registers, the launch FSM a state register, the \u00a76.5 join a per-SM done vector, the quiesce a timeout counter. A nonzero tile count is inference BEHIND THE DESIGN'S BACK -- the per-SM slice-base / limit register set is the plausible candidate, being an indexed array of small vectors. That is storage outside a wrapper by rule 2's letter and is the finding this job exists to produce.  ROUND 1 HARVESTED 2026-08-31 (vv-soc-csr, xcku5p-ffvb676-2-e, ooc, 3 threads, no physopt, NUM_SMS = 2): 0, as the rule requires. THE PRE-REGISTERED CANDIDATE DID NOT FIRE: the per-SM slice-base / limit register set stayed registers and no indexed array collapsed into storage."
-  },
-  "uram": {
-    "eq": 0,
-    "expect": "Design rule, as on every probe in this flow. Nonzero means inferred storage the design never asked for.  ROUND 1 HARVESTED 2026-08-31 (vv-soc-csr, xcku5p-ffvb676-2-e, ooc, 3 threads, no physopt, NUM_SMS = 2): 0, as the rule requires."
-  },
-  "lut_mem": {
-    "eq": 0,
-    "expect": "Design rule, and the row most likely to move. Two mechanisms could break it, and they are distinguishable in the log: (a) an indexed register array collapsing into distributed RAM -- exactly what happened to tensor_pe's two-deep w_slot_q on the whole-SM run, where a Vivado 'Implied' RAM32M appeared for what Quartus builds from flops; (b) SRL absorption of a reset-free flop chain into SRL16E/SRLC32E, which Vivado counts in this same row. Nonzero is a finding, not a failure of the design -- but it is storage outside a wrapper either way, and the RAM-vs-SRL distinction determines whether the answer is a wrapper or a (* shreg_extract = \"no\" *).  ROUND 1 HARVESTED 2026-08-31 (vv-soc-csr, xcku5p-ffvb676-2-e, ooc, 3 threads, no physopt, NUM_SMS = 2): 0, as the rule requires, and this is the interesting zero of the three. NEITHER mechanism fired: no indexed register array collapsed into distributed RAM (the tensor_pe w_slot_q class, which a per-SM base/limit set was the plausible candidate for here), and no reset-free chain was absorbed into SRLs. The control plane holds no storage outside a wrapper -- rule 2's letter as well as its spirit -- and nothing is owed in remedy."
-  },
-  "dsp": {
-    "eq": 0,
-    "expect": "Design rule: the control plane's arithmetic is a quiesce timeout counter, a settle counter and a reset-hold counter -- adds on small counts. A DSP48E2 means arithmetic was inferred that should not have been.  ROUND 1 HARVESTED 2026-08-31 (vv-soc-csr, xcku5p-ffvb676-2-e, ooc, 3 threads, no physopt, NUM_SMS = 2): 0, as the rule requires. The settle / reset-hold / quiesce-timeout counters cost 17 CARRY8 and no DSP48E2."
-  },
-  "worst_setup_slack_ns": {
-    "ge": 0,
-    "expect": "ONE CLOCK: clk at 4.000 ns = 250 MHz, the F2 deployment shell clock (clk_main_a0) via common/clocks_shell.xdc. That period, and NOT the 150 MHz of common/clocks.xdc, is the honest question for this unit: it exists only in the F2 build, so rule 7's Quartus/A6 authority does not reach it and a Cyclone V figure would be measuring nothing anyone will run it at. On a -2 UltraScale+ part a register file with a launch FSM meeting 250 MHz is not expected to be news. The row is a gate only because a negative number on a design this shallow would mean something structural -- most plausibly the all-SMs-DONE join or the quiesce predicate fanning across every SM's observation vector in one level -- and that would be worth naming before the composed cl_core fit meets it at real placement distance.  ROUND 1 HARVESTED 2026-08-31 (vv-soc-csr, xcku5p-ffvb676-2-e, ooc, 3 threads, no physopt, NUM_SMS = 2): +2.016 ns setup / +0.048 ns hold at 4.000 ns (250 MHz), 0 of 1,259 endpoints failing, pulse width clean. As pre-registered, not news -- and the specific worry the prose named did not materialise: neither the all-SMs-DONE join nor the quiesce predicate fanning across every SM's observation vector produced a deep cone at NUM_SMS = 2. Whether that survives at 8 SMs is a question this geometry cannot answer."
-  },
-  "lut": {
-    "expect": "Measured, no bracket; no Quartus counterpart exists (Vivado-only unit). Expectation of SHAPE: a CSR file's cost is its write decode and its read mux over every readable register, plus the FSM and join logic -- order 1-3K LUTs at NUM_SMS = 2. Dramatically more means the read mux is wider than the register set implies, or a per-SM structure replicated further than intended.  ROUND 1 HARVESTED 2026-08-31 (vv-soc-csr, xcku5p-ffvb676-2-e, ooc, 3 threads, no physopt, NUM_SMS = 2): 515, all logic, 17 CARRY8 -- BELOW the 1-3K prediction. The read mux over the readable register set is narrower than the estimate assumed, and no per-SM structure replicated further than intended. Read against the campaign's census floor (load_router's 281), a control plane costing under twice a window demux is a plausible shape, not a suspicious one; the ff row corroborates that nothing was trimmed to get there."
-  },
-  "ff": {
-    "expect": "Measured, no bracket, and the row to read BEFORE quoting the LUT number (the vv-alu-unit lesson: Vivado ignores Quartus's dont_merge silently). Expectation of shape rather than a number: the CSR registers themselves, the launch FSM state, the per-SM done/fault vectors, the first-fault latch and its captured cause, the settle / reset-hold / quiesce-timeout counters (the last is 21 bits at the default QUIESCE_TIMEOUT). Order high hundreds to low thousands. A large shortfall means registers were merged or trimmed -- likely a CSR field with no reader, which is worth knowing on its own.  ROUND 1 HARVESTED 2026-08-31 (vv-soc-csr, xcku5p-ffvb676-2-e, ooc, 3 threads, no physopt, NUM_SMS = 2): 611 -- the low end of the predicted high-hundreds-to-low-thousands. The CSR registers, the launch FSM state, the per-SM done/fault vectors, the first-fault latch and the settle / reset-hold / quiesce-timeout counters (the last 21 bits at the default QUIESCE_TIMEOUT) account for it. No large shortfall, so no CSR field was trimmed for want of a reader."
-  }
+  "note": "V9: no storage wrapper, so every storage and DSP row is zero; slack is a sanity gate. Record and reasons: README.md, probe V9."
 }

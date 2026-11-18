@@ -11,7 +11,7 @@ model `SfuUnit` (`sim/src/timing/sfu_unit.cpp`).
   `gprf_file`'s read-data registers). The unit acts iff `dp_valid_q` and
   `dp_bundle_q.unit == UNIT_SFU` (§4.5). `op[0]` is the variant (TLOOKUP or
   SFU), `op[4:1]` the function id (`dispatch_pkg`'s SFU op encoding). Both
-  instructions are rs1 + immediate, so `dp_rs2_q` carries nothing. Accept is
+  instructions are rs1 + immediate, so the unit has no rs2 operand port. Accept is
   unconditional and there is no backpressure: the §4.3 unit-busy countdown
   spaces SFU issues `dispatch_pkg::SFU_OCCUPANCY` apart, and an unspaced
   accept would clobber the drain exactly as the sim's `accept()` would.

@@ -1,40 +1,14 @@
 #pragma once
 
 #include "gpu_sim/config.h"
-#include "gpu_sim/stats.h"
-#include "gpu_sim/functional/functional_model.h"
-#include "gpu_sim/timing/branch_predictor.h"
-#include "gpu_sim/timing/warp_state.h"
-#include "gpu_sim/timing/scoreboard.h"
 #include "gpu_sim/timing/branch_shadow_tracker.h"
-#include "gpu_sim/timing/fetch_stage.h"
-#include "gpu_sim/timing/decode_stage.h"
-#include "gpu_sim/timing/warp_scheduler.h"
-#include "gpu_sim/timing/operand_collector.h"
-#include "gpu_sim/timing/alu_unit.h"
-#include "gpu_sim/timing/multiply_unit.h"
-#include "gpu_sim/timing/tensor_unit.h"
-#include "gpu_sim/timing/copy_engine.h"
-#include "gpu_sim/timing/divide_unit.h"
-#include "gpu_sim/timing/sfu_unit.h"
-#include "gpu_sim/timing/ldst_unit.h"
-#include "gpu_sim/timing/shared_memory_unit.h"
-#include "gpu_sim/timing/writeback_arbiter.h"
-#include "gpu_sim/timing/memory_interface.h"
 #include "gpu_sim/timing/dramsim3_memory.h"
-#include "gpu_sim/timing/mem_port_splitter.h"
-#include "gpu_sim/timing/cache.h"
-#include "gpu_sim/timing/coalescing_unit.h"
-#include "gpu_sim/timing/copy_boundary_trace.h"
 #include "gpu_sim/timing/gbar_sync_node.h"
-#include "gpu_sim/timing/issue_boundary_trace.h"
-#include "gpu_sim/timing/ideal_ldst_path.h"
-#include "gpu_sim/timing/load_gather_buffer.h"
-#include "gpu_sim/timing/memory_boundary_trace.h"
-#include "gpu_sim/timing/panic_controller.h"
-#include "gpu_sim/timing/tmem_hazard_tracker.h"
-#include "gpu_sim/timing/tensor_boundary_trace.h"
+#include "gpu_sim/timing/ldst_unit.h"
+#include "gpu_sim/timing/memory_interface.h"
+#include "gpu_sim/timing/scoreboard.h"
 #include "gpu_sim/timing/timing_trace.h"
+#include "gpu_sim/timing/warp_state.h"
 #include <memory>
 #include <optional>
 #include <string>
@@ -42,7 +16,34 @@
 
 namespace gpu_sim {
 
-// An entry of tick()'s sweep arrays (timing_model.cpp).
+class ALUUnit;
+class BranchPredictor;
+class CoalescingUnit;
+class CopyBoundaryTraceWriter;
+class CopyEngine;
+class DecodeStage;
+class DivideUnit;
+class FetchStage;
+class FunctionalModel;
+class IdealLdstPath;
+class IssueBoundaryTraceWriter;
+class L1Cache;
+class LoadGatherBufferFile;
+class MemoryBoundaryTraceWriter;
+class MultiplyUnit;
+class OperandCollector;
+class PanicController;
+class SfuUnit;
+class SharedMemoryUnit;
+struct Stats;
+class TensorBoundaryTraceWriter;
+class TensorUnit;
+class TmemHazardTracker;
+class WarpScheduler;
+class WritebackArbiter;
+enum class CacheStallReason : uint8_t;
+
+// An entry of tick()'s sweep arrays.
 enum class TickStage : uint8_t;
 
 // One SM's cycle-accurate timing model (spec sec 4; RTL rtl/core/sm_top.sv). It owns every
@@ -74,7 +75,7 @@ public:
 
     // Run to completion or to max_cycles. A lone SM plays its own sync node inside tick()
     // (spec sec 4.9.1); one inside the soc composition (soc_seam_applies() in mem_port_link.h)
-    // runs as a one-SM MultiSmMachine and cycle_count() afterwards is the machine's count.
+    // runs through run_in_soc() and cycle_count() afterwards is the machine's count.
     // The multi-SM machine ticks SMs directly and does not call run() (multi_sm_machine.h).
     RunStatus run(uint64_t max_cycles = 0);
 
@@ -103,9 +104,7 @@ public:
     // Post-commit state of the most recently completed tick, built on first query when no
     // structured trace is running. nullopt only before the first tick.
     const std::optional<CycleTraceSnapshot>& current_cycle_snapshot() const;
-    const std::optional<WritebackEntry>& current_committed_writeback() const {
-        return wb_arbiter_->current_committed_entry();
-    }
+    const std::optional<WritebackEntry>& current_committed_writeback() const;
 
 private:
     struct ActiveTraceSlice {
@@ -144,14 +143,13 @@ private:
     void initialize_trace_writer();
     void record_cycle_trace(bool panic_triggered);
     CycleTraceSnapshot build_cycle_snapshot() const;
+    CacheStallReason coalescer_stall_reason() const;
     void emit_cycle_events(const CycleTraceSnapshot& snapshot, bool panic_triggered);
     void update_track_slice(ActiveTraceSlice& slice, int pid, int tid,
                             const std::string& key, const std::string& name,
                             const TraceArgs& args, uint64_t cycle);
     void flush_track_slice(ActiveTraceSlice& slice, int pid, int tid, uint64_t cycle);
     void finalize_trace();
-    // run() for a lone SM inside the soc composition.
-    RunStatus run_in_soc(uint64_t max_cycles);
     // The tail both run() paths share: the budget message and the trace's
     // finalization.
     RunStatus finish_run(bool exhausted, uint64_t max_cycles);
@@ -273,5 +271,13 @@ private:
 
     void trace_cycle() const;
 };
+
+// run()'s one-SM MultiSmMachine (spec sec 6.8), defined in multi_sm_machine.cpp.
+struct SocRun {
+    uint64_t cycles = 0;
+    bool exhausted = false;
+};
+SocRun run_in_soc(TimingModel& sm, FunctionalModel& model, ExternalMemoryInterface* memory,
+                  Stats& stats, const SimConfig& config, uint64_t max_cycles);
 
 } // namespace gpu_sim

@@ -26,21 +26,45 @@ static constexpr uint32_t TENSOR_ARRAY_DIM = 16;
 
 using WarpData = std::array<Word, WARP_SIZE>;
 
+// X(enumerator = ISSUE-boundary token, trace-event name, RTL --trace label) per real unit, in
+// ExecUnit order (dispatch_pkg.sv exec_unit_e matches it by value).
+#define GPU_SIM_EXEC_UNITS(X)      \
+    X(ALU, "alu", "alu")           \
+    X(MULTIPLY, "multiply", "mul") \
+    X(DIVIDE, "divide", "div")     \
+    X(LDST, "ldst", "ldst")        \
+    X(SFU, "sfu", "sfu")           \
+    X(SYSTEM, "system", "sys")     \
+    X(TENSOR, "tensor", "tensor")  \
+    X(COPY, "copy", "copy")
+
+#define GPU_SIM_EXEC_UNIT_ENUMERATOR(unit, trace, rtl) unit,
 enum class ExecUnit : uint8_t {
-    ALU,
-    MULTIPLY,
-    DIVIDE,
-    LDST,
-    SFU,        // unified special-function unit (raw TLOOKUP + PWL SFU ops)
-    SYSTEM,
-    TENSOR,
-    COPY,       // asynchronous global->SMEM copy engine (CPASYNC)
+    GPU_SIM_EXEC_UNITS(GPU_SIM_EXEC_UNIT_ENUMERATOR)
     NONE
 };
+#undef GPU_SIM_EXEC_UNIT_ENUMERATOR
 
-// Count of real execution units (every ExecUnit value except the NONE
-// sentinel). Sizes the per-unit stats arrays indexed by ExecUnit.
-static constexpr uint32_t NUM_REAL_EXEC_UNITS = 8;
+// Sizes the per-unit stats arrays indexed by ExecUnit.
+static constexpr uint32_t NUM_REAL_EXEC_UNITS = static_cast<uint32_t>(ExecUnit::NONE);
+
+struct ExecUnitNames {
+    const char* token;
+    const char* trace;
+    const char* rtl;
+};
+
+#define GPU_SIM_EXEC_UNIT_NAMES(unit, trace, rtl) {#unit, trace, rtl},
+inline constexpr ExecUnitNames kExecUnitNames[NUM_REAL_EXEC_UNITS] = {
+    GPU_SIM_EXEC_UNITS(GPU_SIM_EXEC_UNIT_NAMES)
+};
+#undef GPU_SIM_EXEC_UNIT_NAMES
+
+// nullptr for NONE.
+inline const ExecUnitNames* exec_unit_names(ExecUnit unit) {
+    const auto index = static_cast<uint32_t>(unit);
+    return index < NUM_REAL_EXEC_UNITS ? &kExecUnitNames[index] : nullptr;
+}
 
 enum class InstructionType : uint8_t {
     ALU_R,

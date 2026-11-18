@@ -192,8 +192,8 @@ Five things about it are load-bearing:
 
 Vivado has no `.sdc`-by-convention pickup: constraints go in an **`.xdc`** that
 must be read explicitly. The gate periods are the F2's: `common/clocks_shell.xdc`
-and `common/clocks_f2.xdc`, below. `common/clocks.xdc`, the file a submit
-script falls back to when it selects none, carries a 6.667 ns (150 MHz)
+and `common/clocks_f2.xdc`, below. `common/clocks.xdc`, the file a probe
+falls back to when its `probes.tsv` row selects none, carries a 6.667 ns (150 MHz)
 `create_clock` from the shelved Cyclone V target; a gate run on such a probe
 passes `VV_XDC` explicitly.
 
@@ -309,7 +309,7 @@ pty-holding `ssh` + remote `timeout` under a per-job `flock`, never
 `nohup … &`. Every hardening the Quartus launcher carries was bought with real
 orphaned flows and destroyed rounds, and **none of them is Quartus-specific** —
 they are properties of driving a long job on a laptop VM over ssh. The Vivado
-launcher (`rtl/synth/vivado/submit_common.sh`) implements the same set:
+launcher (`rtl/synth/vivado/submit.sh` over `submit_common.sh`) implements the same set:
 
 - the holder `ssh` allocates a pty (`-tt`), so a dead local holder hangs up the
   remote session instead of orphaning the flow;
@@ -347,8 +347,8 @@ tools in one directory.
 
 ```sh
 cd rtl/synth/vivado
-./submit_alu_unit.sh            # run as a LOCAL background task; blocks by design
-VIVADO_THREADS=1 setsid nohup ./submit_sm_top.sh > <scratchpad>/vv-sm-top.log 2>&1 < /dev/null &
+./submit.sh alu_unit            # run as a LOCAL background task; blocks by design
+setsid nohup ./submit.sh sm_top > <scratchpad>/vv-sm-top.log 2>&1 < /dev/null &
                                 # the whole SM: DETACHED (an hours-long holder outlives
                                 # the harness's 10-min Bash cap only this way), 1 thread
 ./worker_status.sh              # or ../probes/worker_status.sh -- shows both tools
@@ -356,19 +356,34 @@ ssh quartus-vm 'tail -3 builds/vv-alu-unit/run.log'
 ./harvest.sh vv-alu-unit alu_unit alu_unit/expected.json
 ```
 
+Each probe is a row of `rtl/synth/vivado/probes.tsv`: its top, default
+timeout, thread count and XDC, and its sources. `VV_JOB=vv-<name>` gives a
+variant its own job dir beside the baseline's.
+
 The artifact set is `<rev>.metrics.txt`, `<rev>.util.rpt`,
 `<rev>.util_hier.rpt`, `<rev>.route.rpt`, `<rev>.timing.rpt`,
-`<rev>.paths_full.rpt`, `<rev>.paths_pairs.rpt`, `<rev>.vivado.log`, `run.log`
-and `.flow.done`. It lands in `rtl/synth/vivado/results/<job>/` (gitignored),
+`<rev>.paths_full.rpt`, `<rev>.paths_pairs.rpt`, `<rev>.vivado.log`, `run.log`,
+`.flow.done` and `provenance.txt`, which the launcher writes at staging (the
+commit of the sources' tree, `RTL_DIR`'s when it is set; `flow_commit` when
+the checkout holding the flow scripts is at a different commit;
+`dirty=0|1|unknown` for the staged files against their trees; the sources' and
+the XDC's sha256; the staging time). Staging precedes the lock and admission,
+so the harvest ships `provenance.txt` only when it is older than the round's
+`run.log`: a newer one belongs to a later submission that was refused. It lands in
+`rtl/synth/vivado/results/<job>/` (gitignored),
 with the previous round set aside under `prev-<stamp>/` — exactly one prior
 round is kept, because a re-fit reuses every file name and the round being
 compared against is the one an in-place harvest would destroy.
 
 `common/parse_vivado.py` then asserts the harvested numbers against the probe's
-`expected.json`, using the **same constraint vocabulary as the Quartus flow's
-`parse_fit.py`** — `eq` / `le` / `ge` for gates, `expect` for informational
-prose — so an assertion file reads the same whichever tool produced it. The
-keys are Xilinx keys: `lut`, `lut_logic`, `lut_mem`, `ff`, `carry8`,
+`expected.json`: `{"checks": {key: {op: value}}, "note": "..."}`, with the
+Quartus flow's `eq` / `le` / `ge` operators, `{}` for a key the reports must
+carry, and a note of at most 200 characters; the reasons behind the numbers
+live in the probe registry of `rtl/synth/vivado/README.md`. The harvest also
+writes `results/<job>/summary.json` (results, verdict, provenance) and upserts
+the job's row in the tracked `rtl/synth/vivado/results_index.tsv`, which it
+refuses for a dirty or missing provenance unless `VV_INDEX_ALLOW_DIRTY=1`;
+the assertion's exit status is the same either way. The keys are Xilinx keys: `lut`, `lut_logic`, `lut_mem`, `ff`, `carry8`,
 `bram_tile`, `bram36`, `bram18`, `uram`, `dsp`, `io`, plus
 `worst_setup_slack_ns`, `worst_hold_slack_ns` and `impl_status`.
 
@@ -402,7 +417,7 @@ summary lines of the form `N Infos, 0 Warnings, 0 Critical Warnings and
 | `NSTD-1` / `UCIO-1` errors at `write_bitstream` | No `IOSTANDARD`/`PACKAGE_PIN` | Add an XDC, or (smoke only) downgrade both to Warning |
 | Build dies / VM unresponsive | RAM exhaustion from concurrency | Rule V1; serialize |
 | `Killed` in `run.log`, `.flow.done` `status=137`, `journalctl -k` shows `Out of memory: Killed process … (vivado)` | Too many threads for the RAM: one ~3 GB helper process per thread under Rosetta | Re-run with `VIVADO_THREADS=1` or `2`; the 8-thread ladder is for unit probes |
-| Local submit task exits 137 after exactly 10 min, flow keeps running or dies with it | The agent harness caps a foreground/background Bash call at 10 min and kills the pty-holding `ssh` | Launch hours-long jobs detached: `setsid nohup ./submit_<x>.sh > <log> 2>&1 < /dev/null &`, then watch the worker's `run.log` |
+| Local submit task exits 137 after exactly 10 min, flow keeps running or dies with it | The agent harness caps a foreground/background Bash call at 10 min and kills the pty-holding `ssh` | Launch hours-long jobs detached: `setsid nohup ./submit.sh <probe> > <log> 2>&1 < /dev/null &`, then watch the worker's `run.log` |
 | Submission refused, exit 9 | Admission control: 2 Vivado flows already, or RAM below the floor | Wait, or `VIVADO_RAM_FLOOR_MB` if you know better |
 | `run.log` frozen at a 4 KiB boundary mid-line, local submit ends with `flow.sh: echo: I/O error`, `.flow.done` exists but is EMPTY | The VM's root disk is full (measured 2026-08-30: 22 GB of `/var/log/syslog` from a desktop app's error loop, not from the flows) — every write in the flow fails, including the marker's | `df -h ~` before launching a long job; free space (`sudo truncate -s 0 /var/log/syslog`, `journalctl --vacuum-size=…`) and re-submit. An empty marker is NOT a completion: the harvest refuses it (`status=0` is required), and a poll must test the marker's content, not its existence |
 
