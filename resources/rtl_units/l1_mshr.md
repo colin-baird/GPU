@@ -45,7 +45,7 @@ recall.
 **The read request slot.** A primary's fetch is issued here because its id
 is the index just picked (§5.3.4); routing the index through the controller
 would add a cycle to the miss-to-fetch path. The sim publishes the primary's
-read one cycle behind the allocate the same way. The slot has no backward
+read one cycle behind the allocate the same way (unchecked). The slot has no backward
 wire: `lsu_mem_if`'s read acceptance is unconditional.
 
 **The fill receipt.** The transport presents each line as LINE_BEATS beats
@@ -75,8 +75,10 @@ N is the cycle a command stands on the controller's flops.
 Because the pick reads committed state, a full file that releases an entry at
 N still reports full at N: the extra `MSHR_FULL` cycle §5.3.1 names. Every
 entry, primary and secondary, is released at its own drain (§5.3.1); the
-controller presents the release one cycle after the drain's grant, the last
-cycle anything reads the entry's control column.
+controller presents the release `L1_MSHR_RELEASE_LAG_CYCLES` (one) after the
+drain's grant. By then the record is consumed: the controller's rank captured
+the control column at the drain's load and the array latches it at the grant.
+The payload replay outlives the release (invariant 5).
 
 ## Invariants
 
@@ -94,9 +96,11 @@ cycle anything reads the entry's control column.
    tag, pinned); for a chain head that screen does not fail, because the head
    becomes head only when its predecessor is released after a drain that ran
    on the resident line, and the chain pin is set by every install and cleared
-   no earlier than the last member's drain (§5.3.1). The controller applies
-   the screen anyway and a refused candidate waits. Checked by the testbench's
-   chain-promotion cases.
+   no earlier than the last member's drain (§5.3.1). The controller does not
+   re-apply the screen: `lsu_l1`'s `sdrain_ok` tests only its double-drain
+   suppression. The derivation and the lowest-index pick are checked by the
+   testbench's chain-promotion and two-chain cases; the screen argument is
+   unchecked.
 3. **The two control banks are identical.** Both take the same allocate
    write, so neither is authoritative. This holds only because both
    instances name the same three write signals; unchecked.
@@ -126,7 +130,7 @@ cycle anything reads the entry's control column.
    cases.
 6. **The receipt is unconditional and sticky.** Nothing the controller does
    can delay or refuse it, and it stands until release however long the
-   install is deferred; §5.3.4's deferred-fill window and §5.3.3's deadlock
+   install is deferred; §5.3.4's deferred-fill window and deadlock-freedom
    argument depend on that. Checked by the testbench's receipt cases.
 
 **Power-up.** `prim_ram_mlab` models an all-zero array but forbids relying
@@ -145,8 +149,9 @@ replaced by the array's own address decode, so the metadata lives in
 `prim_ram_mlab` instances and the scanned fields stay in flops. The control
 reads are asynchronous and register into the same ranks, on the same cycles,
 as an AND-OR mux would: a combinational element inside one cycle, not a
-stage. The payload read leaves the unit unregistered on `pay_rd_data` and is
-captured by the controller's flop.
+stage. The payload read leaves the unit unregistered on `pay_rd_data`;
+`lsu_l1` steers it combinationally onto the array's payload pin, and
+`l1_data_array`'s payload store captures it.
 
 **Replicated control column, unreplicated payload.** A LUTRAM has one read
 port and the control column has two readers that must both be served every
@@ -154,13 +159,15 @@ cycle. The payload columns have one reader, the drain replay; the entry-read
 port serves the fill path and the primary's drain, and a chain primary is
 always a load (§5.3), so its gather replay needs no payload.
 
-**A link onto a releasing tail.** A merging allocate can be presented on the
-cycle its chain's tail is released: the scan reads committed state, so it
-links onto that entry while the release clears it. The new secondary is then
-pointed at by no valid entry and is its chain's head from the next cycle,
-draining against the installed line; `lsu_l1`'s `chain_grew` keeps the pin
-that the release would otherwise clear. The file needs no special case for
-it.
+**A link onto a releasing tail.** No input contract forbids a merging
+allocate on the cycle its chain's tail is released: the scan reads committed
+state, so it links onto that entry while the release clears it. The new
+secondary is then pointed at by no valid entry and is its chain's head from
+the next cycle. The file needs no special case for it. `lsu_l1` never
+presents it: that release is a chain's last member's, on which
+`pin_clr_valid_q` stands and holds the allocate; `chain_grew` covers merges
+up to the drain's grant. Unchecked here: the testbench's sweep never drives
+an allocate and a release of the same line on one cycle.
 
 **The pin is elsewhere.** The chain pin is per-set state, an MSHR per-line
 state; they share no index, width or update event, and the sim likewise keeps

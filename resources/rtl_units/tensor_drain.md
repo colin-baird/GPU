@@ -34,8 +34,8 @@ row-parity issue gate: an accumulate read is scheduled three cycles from now, an
 its row parity.
 
 **Freeze.** Every register is enabled by `!stall`. The port drives are held, not gated,
-while frozen; `tensor_mem` and `tensor_cmd_fe` are frozen by the same wire and accept each
-exactly once.
+while frozen; `tensor_mem` and `tensor_cmd_fe` are frozen by replicas of the same stall bit
+and accept each exactly once.
 
 ## Schedule
 
@@ -89,7 +89,9 @@ Named properties are in `rtl/formal/tensor_drain_sva.sv`.
    descriptor order and never coincide. A move ahead of a TMMA is consumed by P_tmma + 2
    at the latest, because the TMMA starts no earlier than the move's C. A move behind it
    is consumed no earlier than P_tmma + `TENSOR_TMMA_LAT`, because it starts no earlier
-   than the TMMA's completion. Checked through `p_ovw_payload` against a shadow queue.
+   than the TMMA's completion. The move side is checked by `p_ovw_payload` against a
+   shadow move queue; the TMMA side (each walk takes its own descriptor's row) by the
+   reference-model scenarios of `rtl/tb/tensor_drain/tb_tensor_drain.cpp`.
 5. **The r = 0 bypass is exactly the empty-queue case.** A `TMEMZ` that commits with
    r = 0 reaches its chain point on its own descriptor cycle (P = C), before a registered
    FIFO head could show it, so it is served straight off the descriptor and never pushed.
@@ -105,13 +107,19 @@ Named properties are in `rtl/formal/tensor_drain_sva.sv`.
    A TMMA behind a move starts no earlier than the move's C and presents its first
    accumulate write at its own S + 1 + L + R, long after the move's C + 1. Unchecked here.
 8. **`DESC_DEPTH` ≥ 4.** A TMMA holds an entry for L-1 cycles and TMMAs are at least DIM
-   apart, so at most ceil(L/DIM) = 3 coexist. A move holds its entry for at most its
-   residual lead, and only alongside the TMMA right behind it. The default 8 doubles that.
-   Unchecked (`a_moves_bounded` assumes it).
+   apart, so at most ceil(L/DIM) = 3 coexist. A `TMEMZ` holds its entry for r cycles and a
+   `TMEMLD` for B - 1. A TMMA ahead of a move is consumed before the move is published, but
+   `TMEMZ`s at r = `TENSOR_RD_LEAD` can commit on consecutive cycles (`comp_cnt_q` holds
+   across a `TMEMZ` commit), so up to `TENSOR_RD_LEAD` moves can be queued together. At
+   the shipped constants no mix exceeds 4, and the default 8 doubles that.
+   Unchecked (`a_moves_bounded` assumes only that at most min(`DESC_DEPTH`, 4) moves are
+   pending).
 9. **Read alignment needs `TENSOR_RD_LEAD` = 3.** The port chain is three registers, fixed
    by the §4.3 lookahead, and `LEAD_D` does not depend on `TENSOR_RD_LEAD`. Unchecked by
    any elaboration guard.
-10. **Freeze.** Checked by `p_frozen_holds`.
+10. **Freeze.** Checked by `p_frozen_holds` for the `acc_*`, `head_done_q` and parity
+    outputs; the `ovw_*` hold rests on `tensor_seq`'s frozen descriptor outputs and is
+    unchecked here.
 
 ## Why this shape
 
@@ -120,8 +128,9 @@ three cycles ahead, and only the orchestrator can do it: `tensor_mem` sees rows 
 they arrive. Here the walk is a pure function of P, so the unit runs it three cycles early
 and takes the port drive off it through three registers. The status is therefore exact
 from a run's first beat, which an inverted index or a one-step combinational projection
-would not be at a run boundary. The lead pipe is one stage shorter to absorb those
-registers, so the absolute read cycle does not move.
+would not be at a run boundary. The lead pipe is `LEAD_D` = L-1 deep, three stages
+shorter than an undelayed drive would need, to absorb those registers, so the absolute
+read cycle does not move.
 
 **Three is set by the consumer.** The scheduler evaluates the gate live in its SELECT
 rank, and a `TMEMRD` selected there presents its row query three registered edges later
@@ -138,8 +147,9 @@ its valid, its `last` and its completion pulse all fire on schedule, and only th
 disappears. Completion here is a cycle, never a count of writes, so a fully clamped tile
 completes on time.
 
-**Moves are driven on C.** C is where the data exists: the last burst return lands in
-`tensor_stage`'s `burst_data_valid_q` at S+B, and a `TMEMZ` has no data at all. At r = 0
+**Moves are driven on C.** C is where the data exists: the last burst return is on
+`smem_rd_data_q` at S+B, the cycle `tensor_stage`'s `burst_data_valid_q` is high, and a
+`TMEMZ` has no data at all. At r = 0
 the drain first hears of a `TMEMZ` at P = C, the cycle it drives. `desc_done_q` is wired
 through rather than re-registered so the drive lands on C; it is a flop output of
 `tensor_seq`, so the port still sees registered forward data.

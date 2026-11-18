@@ -138,16 +138,8 @@ module instr_buffer #(
     logic [NUM_WARPS-1:0][DEPTH-1:0]            hold_sel;
     logic [NUM_WARPS-1:0][DEPTH-1:0][ENT_W-1:0] mv_src;
 
-    logic [NUM_WARPS-1:0]                       push_here;
-    logic [NUM_WARPS-1:0]                       flush_here;
-    logic [ENT_W-1:0]                           push_bits;
-
-    // Stored as an opaque vector; only the pending update reads members, from a scalar copy.
-    assign push_bits = push_entry;
-
-    // Both ports arrive one-hot, so each is the per-warp enable directly.
-    assign push_here  = push_oh;
-    assign flush_here = flush_oh;
+    // `push_oh` and `flush_oh` are one-hot per-warp enables; `push_entry` is stored opaque, and
+    // only the pending update reads members, from a scalar copy.
 
     // ---- write select -------------------------------------------------------
     // `wr_oh`: the lowest slot free after this cycle's shift, one-hot, or zero when none is.
@@ -181,7 +173,7 @@ module instr_buffer #(
                 wr_oh[w][i]   = hd_pop[w] ? wr_oh_pop[w][i]
                                           : wr_oh_hold[w][i];
                 // Disjoint and exhaustive: written, shifted into, or held.
-                wr_sel[w][i]   =  push_here[w] & wr_oh[w][i];
+                wr_sel[w][i]   =  push_oh[w] & wr_oh[w][i];
                 mv_sel[w][i]   = ~wr_sel[w][i] &  hd_pop[w];
                 hold_sel[w][i] = ~wr_sel[w][i] & ~hd_pop[w];
             end
@@ -254,6 +246,12 @@ module instr_buffer #(
 
     // pend_upd = (pend_q | set_prev) & ~clr at the slot's own fields (design note, "Why the
     // pending-bit contract holds").
+    function automatic logic pend_next(input logic pend, input logic [REG_W-1:0] field,
+                                       input logic set_w, input logic [REG_W-1:0] set_reg,
+                                       input logic clr_w, input logic [REG_W-1:0] clr_reg);
+        pend_next = (pend || (set_w && (set_reg == field))) && !(clr_w && (clr_reg == field));
+    endfunction
+
     logic [NUM_WARPS-1:0][DEPTH-1:0] unused_slot_bits;
 
     genvar gpw;
@@ -268,18 +266,15 @@ module instr_buffer #(
             assign se = entry_q[gpw][gpk];
             assign unused_slot_bits[gpw][gpk] = ^se;
 
-            assign pend_upd[gpw][gpk][P_RS1] =
-                (pend_q[gpw][gpk][P_RS1]
-                 || (set_here[gpw] && (set_prev_reg_q == se.rs1)))
-                && !(clr_here[gpw] && (cmt_dest_q == se.rs1));
-            assign pend_upd[gpw][gpk][P_RS2] =
-                (pend_q[gpw][gpk][P_RS2]
-                 || (set_here[gpw] && (set_prev_reg_q == se.rs2)))
-                && !(clr_here[gpw] && (cmt_dest_q == se.rs2));
-            assign pend_upd[gpw][gpk][P_RD] =
-                (pend_q[gpw][gpk][P_RD]
-                 || (set_here[gpw] && (set_prev_reg_q == se.rd)))
-                && !(clr_here[gpw] && (cmt_dest_q == se.rd));
+            assign pend_upd[gpw][gpk][P_RS1] = pend_next(pend_q[gpw][gpk][P_RS1], se.rs1,
+                                                         set_here[gpw], set_prev_reg_q,
+                                                         clr_here[gpw], cmt_dest_q);
+            assign pend_upd[gpw][gpk][P_RS2] = pend_next(pend_q[gpw][gpk][P_RS2], se.rs2,
+                                                         set_here[gpw], set_prev_reg_q,
+                                                         clr_here[gpw], cmt_dest_q);
+            assign pend_upd[gpw][gpk][P_RD]  = pend_next(pend_q[gpw][gpk][P_RD],  se.rd,
+                                                         set_here[gpw], set_prev_reg_q,
+                                                         clr_here[gpw], cmt_dest_q);
         end
     end
     endgenerate
@@ -293,9 +288,9 @@ module instr_buffer #(
         pend_d  = '0;
         for (int unsigned w = 0; w < NUM_WARPS; w++) begin
             for (int unsigned i = 0; i < DEPTH; i++) begin
-                valid_d[w][i] = ~flush_here[w] &
+                valid_d[w][i] = ~flush_oh[w] &
                                 (v_shift[w][i] | wr_sel[w][i]);
-                entry_d[w][i] = ({ENT_W{wr_sel[w][i]}}   & push_bits)
+                entry_d[w][i] = ({ENT_W{wr_sel[w][i]}}   & push_entry)
                               | ({ENT_W{mv_sel[w][i]}}   & mv_src[w][i])
                               | ({ENT_W{hold_sel[w][i]}} & entry_q[w][i]);
                 // Same select as the entry (invariant 4); the top slot's shift
@@ -322,7 +317,7 @@ module instr_buffer #(
     // update: a warp's entries change only on its own pop or push.
     always_ff @(posedge clk) begin
         for (int unsigned w = 0; w < NUM_WARPS; w++) begin
-            if (hd_pop[w] || push_here[w]) begin
+            if (hd_pop[w] || push_oh[w]) begin
                 entry_q[w] <= entry_d[w];
             end
         end

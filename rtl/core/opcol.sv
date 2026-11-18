@@ -52,11 +52,13 @@ module opcol (
 );
 
     // Read drive off the issue face, gated by the freeze so the read data holds.
-    assign gr_en_a   = is_valid_q && !wb_stall_q;
+    logic issue_go;
+    assign issue_go  = is_valid_q && !wb_stall_q;
+    assign gr_en_a   = issue_go;
+    assign gr_en_b   = issue_go;
     assign gr_warp_a = is_bundle_q.warp;
-    assign gr_reg_a  = is_bundle_q.rs1;
-    assign gr_en_b   = is_valid_q && !wb_stall_q;
     assign gr_warp_b = is_bundle_q.warp;
+    assign gr_reg_a  = is_bundle_q.rs1;
     assign gr_reg_b  = is_bundle_q.rs2;
 
     // The sideband rank; deact_valid_q is gated and frozen with it.
@@ -73,7 +75,7 @@ module opcol (
 
     // no-reset: dp_bundle_q is only consumed when dp_valid_q (reset) is set.
     always_ff @(posedge clk) begin
-        if (is_valid_q && !wb_stall_q) begin
+        if (issue_go) begin
             dp_bundle_q <= is_bundle_q;
         end
     end

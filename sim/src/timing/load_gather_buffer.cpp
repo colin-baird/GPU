@@ -221,6 +221,7 @@ WritebackEntry LoadGatherBufferFile::consume_result() {
     wb.pc = buf.pc;
     wb.raw_instruction = buf.raw_instruction;
     wb.issue_cycle = buf.issue_cycle;
+    wb.active_mask = buf.expected_mask;
 
     GatherReleaseRequest release;
     release.valid = true;

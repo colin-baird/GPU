@@ -22,17 +22,17 @@ filling slot while the cache face shows the senior. `gb_busy_q` reflects a
 claim from the cycle after `gcl_valid_q`.
 
 **L1 client face (`cmd_*`).** The slots' registers are §5.3.3's command slot;
-every pin is a 2:1 selection steered by the registered `senior_sel_q`.
-Acceptance is `cmd_valid_q && !cmd_stall`, the same term as `lsu_l1`'s
-`lu_accept`. The producer side of the two-clock protocol whose consumer side
-is stated in `resources/rtl_units/lsu_l1.md` (Contract, "Client face"):
+each field pin is a 2:1 steered by the registered `senior_sel_q` (`cmd_valid_q`
+is one register; `cmd_line_addr_lo_q`/`_hi_q`/`cmd_line_sel_q` are unmuxed).
+Acceptance is `cmd_valid_q && !cmd_stall`, equal to `lsu_l1`'s `lu_accept`.
+The producer side of the protocol in `lsu_l1.md` (Contract, "Client face"):
 
-- `cmd_valid_q` falls the cycle after acceptance. `cmd_stall` falls on the
-  outcome cycle, when the cache's `busy_q` has already cleared, so a valid
-  still standing there would be accepted twice.
+- `cmd_valid_q` falls the cycle after acceptance. The cache's `busy_q` clears
+  on the edge that raises `cmd_done_q`, so `cmd_stall` can be low on the
+  outcome cycle and a valid still standing there would be accepted twice.
 - Every data field is held from presentation to the outcome. `lsu_l1` copies
-  the record into the MSHR at its allocate and into the array's operand
-  record at its grant, both inside the attempt window, and replays them later.
+  the record into the MSHR at its allocate and into the array command rank at
+  the rank's load, both inside the attempt window, and replays them later.
 - On `cmd_done_q`, a retry re-presents the identical command at outcome+1 with
   nothing re-elected; a retire with lanes left re-presents the next group at
   outcome+1 (promote) or outcome+3 (fallback); a retire with an empty residual
@@ -43,8 +43,8 @@ read of `u_store_words` at the registered address `{slot, dptr_q}`. Beat 0
 stands while a command is presented. `cmd_dtake` (the store's array grant or
 its chained-miss allocate) starts a walk: beat p stands during dtake+p, then
 the pointer returns to 0. A bounce takes no dtake and leaves beat 0 standing.
-The cache pulses `cmd_dtake` at most once per attempt, stores only, and never
-during a walk: every dtake rides an array grant whose regrant period is at least BEATS cycles.
+The cache owes at most one dtake per attempt, stores only, never during a
+walk (array regrant period >= BEATS; unchecked, not guarded here).
 
 **Entry-retire out (`eret_*_q`).** One pulse per entry with no gather-file
 observable: every store (final retire, or unload if seed-empty) and every
@@ -55,10 +55,10 @@ timing model publishes the same set (`CoalescingUnit::retire_entry`).
 ## Schedule
 
 X is the start-decision cycle; BEATS = LANES / BEAT_LANES; C an acceptance
-cycle; O an outcome cycle. The cache's outcome is C+4 for an allocate-only
-attempt and C+5 for a granted one when unobstructed
-(`LSU_COAL_ALLOC_OUTCOME_CYCLES`, `LSU_COAL_GRANTED_OUTCOME_CYCLES` in
-`sim/include/gpu_sim/timing/coalescing_unit.h`), later if it waits.
+cycle; O an outcome cycle. Unobstructed, the outcome is C+4 allocate-only
+(`LSU_COAL_ALLOC_OUTCOME_CYCLES` = `L1_ACT_LATENCY_CYCLES` + 1 = 3+1) and C+5
+granted (`LSU_COAL_GRANTED_OUTCOME_CYCLES` = `L1_CLIENT_GRANT_LATENCY_CYCLES`
++ 1 = (3+1)+1), later if it waits (`sim/include/gpu_sim/timing/`).
 
 | Event | Cycle |
 |---|---|
@@ -99,12 +99,12 @@ outcome (C+4) it is still in ELECT and presents at outcome+2.
    Checked: `tb_lsu_coalescer` "entries are serviced in FIFO order", "a
    parked junior never presents before the senior's ...".
 2. **Per-warp blocking.** The start gate refuses a head whose warp matches
-   an occupied (not freeing) slot's latched warp; stores included. Checked:
-   "consecutive same-warp entries serialize".
+   the latched warp of a slot neither EMPTY nor freeing on a final retire;
+   stores included. Checked: "consecutive same-warp entries serialize".
 3. **The busy-vector lag cannot admit a full set.** The only claim not yet in
-   `gb_busy_q` is one fired the previous cycle by a slot now in ELECT, which
-   is occupied, so its warp is same-warp-blocked. The lag otherwise only
-   holds a bit high late. The free-entry choice at the last beat rests on the
+   `gb_busy_q` is the one whose `gcl_valid_q` stands this cycle, from a slot
+   in ELECT, which is occupied, so its warp is same-warp-blocked. The lag
+   otherwise only holds a bit high late. The free-entry choice at the last beat rests on the
    same fact: no claim of the warp can land between its start decision and
    its last beat, and bits only clear in that window. Checked: "randomized
    sweep with the gather hazard live".
@@ -127,8 +127,8 @@ outcome (C+4) it is still in ELECT and presents at outcome+2.
    the chain to SH_IDLE. Unchecked.
 8. **Fields held to the outcome.** The senior's line, mask and meta are not
    written between its MATCH edge and its outcome; the junior's election
-   writes only the junior's registers. Checked: the TB monitor's
-   held-fields check on every scenario.
+   writes only the junior's registers. Checked from acceptance to outcome
+   (TB monitor's held-fields check); MATCH edge to acceptance unchecked.
 9. **Payload slot stable across a walk.** `dsel_q` captures the seat at the
    dtake edge; the final retire's handover lands mid-walk. Checked: "the seat
    hands over mid-walk ...", "a walk keeps streaming the freed slot's OLD
@@ -156,13 +156,13 @@ cycle. The leader one-hot is encoded on the edge that already loads the
 residual (no cycle added), ELECT registers the leader's line, MATCH registers
 the group. The column select stays in ELECT: moving it to MATCH would put it
 in series with the compare bank. Keeping select and compare parallel would
-need a 32 × 32 pairwise line comparator, which is associative matching and
-which §5.2 forbids.
+need a 32 × 32 pairwise line comparator: associative matching, which §11
+(principle 5) avoids and §5.2's broadcast compare excludes.
 
 **Seed arms encoded in parallel.** The unload seed (`mh_mask_q`), the shadow
 seed / fallback (`residual_q & ~mask_q`) and the promote re-seed (that less
-`shadow_mask_q`) each have their own `prio_lowest_oh`, and one rank of 2:1s
-selects the encoded one-hots. One encode behind a mask select would put the
+`shadow_mask_q`) each have their own `prio_lowest_oh`, and one three-way
+select picks among the encoded one-hots. One encode behind a mask select would put the
 select, and the promote's control term, in series ahead of the prefix-zero
 network. The unload arm is shared by both slots because the meta head is one
 resource.
@@ -181,8 +181,8 @@ add a level to the deepest cone.
 
 **Last-group bit registered.** The residual-empty test is a 32-input
 reduction feeding the seat handover, the start gate's vacancy, the promote,
-the state decode and the entry-retire pulse. Registering it makes the retire
-an AND of two flops.
+the state decode and the entry-retire pulse. Registering it makes the
+final-retire test (`retire_free`) an AND of registered terms.
 
 **`slot_open` omits the seed-empty arm.** `seed_free` holds only in
 SL_UNLOAD, when `unload_idle` already closes the gate, so dropping it changes

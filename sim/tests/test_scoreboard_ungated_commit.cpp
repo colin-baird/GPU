@@ -50,6 +50,7 @@
 #include "gpu_sim/timing/warp_scheduler.h"
 #include "gpu_sim/timing/warp_state.h"
 #include "gpu_sim/timing/writeback_arbiter.h"
+#include "queued_writeback_source.h"
 #include "rv32_encode.h"
 
 #include <array>

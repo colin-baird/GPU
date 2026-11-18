@@ -17,11 +17,6 @@ struct CompletedDivide {
     uint64_t deadline = 0;
 };
 
-// Completion-slot clear staged by consume_result() and applied at commit().
-struct DivideDrainRequest {
-    bool valid = false;
-};
-
 // Divide unit (spec §4.6), mirroring rtl/core/divide_unit.sv: kNumDivideLanes iterative lanes
 // drain a warp in sequential lane-groups of data-dependent length, then a one-stage push moves
 // the result into a single completion slot. It holds one divide at a time and reports busy
@@ -33,13 +28,13 @@ class DivideUnit : public ExecutionUnit, public RegisteredStage {
 public:
     explicit DivideUnit(Stats& stats) : stats_(stats) {
         register_state(&busy_, &cycles_remaining_, &pending_result_,
-                       &pending_deadline_, &post_cnt_, &post_result_,
+                       &pending_deadline_, &post_valid_, &post_result_,
                        &post_deadline_, &done_valid_, &done_, &logical_cycle_);
     }
 
     // Full occupancy: compute, the push stage, or a buffered result (spec §4.3, §4.6).
     bool current_busy() const override {
-        return busy_.current() || post_cnt_.current() > 0 ||
+        return busy_.current() || post_valid_.current() ||
                done_valid_.current();
     }
 
@@ -63,7 +58,7 @@ public:
     }
     bool current_has_result() const override;
     // A finished result in the push stage, not yet in the completion slot.
-    bool current_post_pending() const { return post_cnt_.current() > 0; }
+    bool current_post_pending() const { return post_valid_.current(); }
     // The buffered result's deadline has arrived; it must drain this cycle.
     bool current_writeback_due() const override;
     WritebackEntry consume_result() override;
@@ -85,8 +80,6 @@ public:
     }
 
 private:
-    static constexpr uint32_t kMaxGroupIterations = kDivideLatency;
-
     // Logical cycles from accept to the reserved-slot deadline. Evaluated at L and accepted at
     // L+4 with logical index n, a divide ends compute at L+K+5 and commits into the slot at
     // L+K+6 with index n+K+2, which the arbiter compares at L+K+7. A worst-case result
@@ -104,9 +97,9 @@ private:
     Reg<WritebackEntry> pending_result_;
     // Deadline of the in-flight divide, fixed at accept() so it does not depend on K.
     Reg<uint64_t> pending_deadline_;
-    // One-stage push from the result rank into the completion slot: set to 1 when compute
-    // finishes; the slot loads when it reaches 0.
-    Reg<uint32_t> post_cnt_;
+    // One-stage push from the result rank into the completion slot: set when compute
+    // finishes; the slot loads the next cycle.
+    Reg<bool> post_valid_;
     Reg<WritebackEntry> post_result_;
     Reg<uint64_t> post_deadline_;
     // The completion slot; while occupied the unit reports busy.
@@ -123,7 +116,7 @@ private:
 
     // Driven by consume_result(); commit() applies it even on a frozen cycle, since a gated
     // clear would drain a held due divide twice (spec §4.7). One per cycle: one arbiter port.
-    Wire<DivideDrainRequest> next_drain_;
+    Wire<bool> next_drain_;
 
     OperandCollector* opcoll_ = nullptr;     // back-pointer
     WritebackArbiter* wb_arbiter_ = nullptr; // back-pointer

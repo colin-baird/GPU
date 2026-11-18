@@ -33,7 +33,7 @@
 //      the boundary contract above hold unchanged at the ports.
 //   4. All no-reset datapath registers here, in pipe_delay and in tensor_pe are qualified by
 //      vld_pipe_q.
-//   5. DIM == 16: the stream counters are 4 bits wide.
+//   5. DIM is a power of two: the stream counters are $clog2(DIM) bits and wrap at DIM.
 //
 // Package references are fully qualified in the port list and aliased via localparam in the
 // body; no import form survives the yosys default frontend (rtl_coding_standard.md § Imports).
@@ -51,7 +51,7 @@ module tensor_array (
 
     // Output rows (REGISTERED forward): one row of DIM signed PSUM_W-bit lanes per cycle.
     output logic                                             out_row_valid_q,
-    output logic [3:0]                                       out_row_idx_q,
+    output logic [$clog2(tensor_pkg::TENSOR_ARRAY_DIM)-1:0]  out_row_idx_q,
     output logic                                             out_row_last_q,
     output logic [tensor_pkg::TENSOR_ARRAY_OUT_ROW_BITS-1:0] out_row_data_q,
 
@@ -107,11 +107,21 @@ module tensor_array (
     end
 
     // ---- stream sequencing ------------------------------------------------
-    // 4-bit counters assume DIM == 16 (unguarded here; the simulator's config rejects
-    // any other tensor_array_dim).
-    logic [3:0] w_cnt_q;
-    logic       wr_sel_q;
-    logic [3:0] a_cnt_q;
+    localparam int               CNT_W    = $clog2(DIM);
+    localparam logic [CNT_W-1:0] CNT_ONE  = CNT_W'(1);
+    localparam logic [CNT_W-1:0] CNT_LAST = CNT_W'(DIM - 1);
+
+    // Elaboration guard: the counters wrap at DIM.
+    localparam int BAD_DIM = (DIM < 2 || (1 << CNT_W) != DIM) ? 1 : 0;
+    generate
+    if (BAD_DIM != 0) begin : g_dim_guard
+        tensor_array_dim_must_be_a_power_of_two_of_at_least_two u_static_assert ();
+    end
+    endgenerate
+
+    logic [CNT_W-1:0] w_cnt_q;
+    logic             wr_sel_q;
+    logic [CNT_W-1:0] a_cnt_q;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -120,13 +130,13 @@ module tensor_array (
             a_cnt_q  <= '0;
         end else if (tick_en) begin
             if (w_in_valid_q) begin
-                w_cnt_q <= w_cnt_q + 4'd1;
-                if (w_cnt_q == 4'd15) begin
+                w_cnt_q <= w_cnt_q + CNT_ONE;
+                if (w_cnt_q == CNT_LAST) begin
                     wr_sel_q <= !wr_sel_q;
                 end
             end
             if (a_in_valid_q) begin
-                a_cnt_q <= a_cnt_q + 4'd1;
+                a_cnt_q <= a_cnt_q + CNT_ONE;
             end
         end
     end
@@ -144,7 +154,7 @@ module tensor_array (
     // Tile-boundary token: marks each tile's activation row 0 and rides the
     // skew + hop path, flipping each PE's read slot as it passes.
     logic tok_inject;
-    assign tok_inject = a_in_valid_q && (a_cnt_q == 4'd0);
+    assign tok_inject = a_in_valid_q && (a_cnt_q == '0);
 
     // ---- PE grid fabric ---------------------------------------------------
     // genvars declared outside the loop headers (rtl_coding_standard.md, frontend subset).
@@ -252,18 +262,18 @@ module tensor_array (
 
     // Row index / last flag ride a matching pipe (no-reset: qualified by
     // out_row_valid_q).
-    logic [4:0] meta_out;
+    logic [CNT_W:0] meta_out;
     pipe_delay #(
-        .WIDTH(5),
+        .WIDTH(CNT_W + 1),
         .DEPTH(CORE_LAT)
     ) u_meta (
         .clk(clk),
         .en (tick_en),
-        .d  ({(a_cnt_q == 4'd15), a_cnt_q}),
+        .d  ({(a_cnt_q == CNT_LAST), a_cnt_q}),
         .q  (meta_out)
     );
-    assign out_row_idx_q  = meta_out[3:0];
-    assign out_row_last_q = meta_out[4];
+    assign out_row_idx_q  = meta_out[CNT_W-1:0];
+    assign out_row_last_q = meta_out[CNT_W];
 
     // East-edge terminations: the last column's forwarded activation/token hops have no
     // consumer by design (trimmed in synthesis); the reduction keeps the unused-signal

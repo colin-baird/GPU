@@ -1,5 +1,6 @@
 #include "catch.hpp"
 #include "gpu_sim/config.h"
+#include "gpu_sim/parse_number.h"
 #include "temp_json.h"
 
 #include <cstdio>
@@ -112,10 +113,22 @@ TEST_CASE("SimConfig::validate requires line size to be multiple of burst",
     REQUIRE_NOTHROW(c.validate());
 }
 
+TEST_CASE("SimConfig::validate rejects a zero burst size before any rule divides by it",
+          "[config]") {
+    for (const char* backend : {"fixed", "dramsim3", "hbm_f2"}) {
+        INFO(backend);
+        SimConfig c;
+        c.memory_backend = backend;
+        c.dramsim3_bytes_per_burst = 0;
+        REQUIRE_THROWS_WITH(c.validate(), "dramsim3_bytes_per_burst must be > 0");
+    }
+}
+
 TEST_CASE("SimConfig::validate rejects undersized DRAMSim3 request FIFO",
           "[config]") {
     SimConfig c;
     c.memory_backend = "dramsim3";
+    c.dramsim3_config_path = "dram.ini";
     // (num_mshrs + copy_engine_max_inflight + write_buffer_depth) *
     // chunks_per_line = (4+16+4)*4 = 96.
     c.dramsim3_request_fifo_depth = 32;
@@ -130,6 +143,23 @@ TEST_CASE("SimConfig::validate rejects undersized DRAMSim3 request FIFO",
     f.memory_backend = "fixed";
     f.dramsim3_request_fifo_depth = 1;
     REQUIRE_NOTHROW(f.validate());
+}
+
+TEST_CASE("SimConfig::validate requires an ini under memory_backend dramsim3",
+          "[config]") {
+    // Without the rule the run fails later, inside the backend's constructor.
+    using Catch::Matchers::Contains;
+    Argv av({"prog", "--memory-backend=dramsim3"});
+    SimConfig c;
+    c.apply_cli_overrides(av.argc(), av.argv());
+    CHECK_THROWS_WITH(c.validate(), Contains("dramsim3_config_path"));
+
+    c.dramsim3_config_path = "dram.ini";
+    CHECK_NOTHROW(c.validate());
+
+    SimConfig f;
+    CHECK(f.dramsim3_config_path.empty());
+    CHECK_NOTHROW(f.validate());
 }
 
 TEST_CASE("SimConfig::apply_cli_overrides sets DRAMSim3 knobs", "[config]") {
@@ -180,6 +210,121 @@ TEST_CASE("SimConfig::apply_cli_overrides ignores backend-owned flags",
     SimConfig b;
     REQUIRE_THROWS_AS(b.apply_cli_overrides(bad.argc(), bad.argv()),
                       std::invalid_argument);
+}
+
+TEST_CASE("SimConfig: an unsigned value is decimal or 0x hex, consumed whole, below 2^32",
+          "[config][parse]") {
+    // A prefix parse reads 0x100 as 0 and 4x as 4, and a cast truncates 2^32 to 0.
+    Argv ok({"prog", "--start-pc=0x100", "--arg0=4294967295", "--arg1=0XfF",
+             "--mem-channel-latency-cycles=0x19,32"});
+    SimConfig c;
+    c.apply_cli_overrides(ok.argc(), ok.argv());
+    CHECK(c.start_pc == 0x100u);
+    CHECK(c.kernel_args[0] == 0xFFFFFFFFu);
+    CHECK(c.kernel_args[1] == 0xFFu);
+    CHECK(c.mem_channel_latency_cycles == std::vector<uint32_t>{25, 32});
+
+    for (const char* bad : {"--num-warps=4x", "--num-warps=-1", "--num-warps=+4",
+                            "--num-warps= 4", "--num-warps=0x", "--num-warps=",
+                            "--external-memory-size-bytes=4294967296",
+                            "--start-pc=0x100000000", "--num-warps=4.0",
+                            "--mem-channel-latency-cycles=25,32x"}) {
+        INFO(bad);
+        Argv av({"prog", bad});
+        SimConfig b;
+        CHECK_THROWS_AS(b.apply_cli_overrides(av.argc(), av.argv()), std::invalid_argument);
+    }
+
+    const std::string json = write_temp_json(
+        "{\n  \"start_pc\": 0x100,\n  \"mem_channel_latency_cycles\": [0x10, 17]\n}\n");
+    const SimConfig j = SimConfig::from_json(json);
+    std::remove(json.c_str());
+    CHECK(j.start_pc == 0x100u);
+    CHECK(j.mem_channel_latency_cycles == std::vector<uint32_t>{16, 17});
+    for (const char* bad : {"\"num_warps\": 4x", "\"num_warps\": \"4x\"",
+                            "\"external_memory_size_bytes\": 4294967296",
+                            "\"num_warps\": -1"}) {
+        INFO(bad);
+        const std::string path = write_temp_json(std::string("{\n  ") + bad + "\n}\n");
+        CHECK_THROWS_AS(SimConfig::from_json(path), std::invalid_argument);
+        std::remove(path.c_str());
+    }
+}
+
+TEST_CASE("parse_u32 and parse_u64 share the config grammar at their own widths",
+          "[config][parse]") {
+    uint32_t u32 = 7;
+    uint64_t u64 = 7;
+    CHECK(parse_u32("0xFFFFFFFF", u32));
+    CHECK(u32 == 0xFFFFFFFFu);
+    CHECK(parse_u32("010", u32));
+    CHECK(u32 == 10u);
+    CHECK(parse_u64("18446744073709551615", u64));
+    CHECK(u64 == UINT64_MAX);
+    CHECK(parse_u64("0x100000000", u64));
+    CHECK(u64 == 0x100000000ull);
+    for (const char* bad : {"", "5x", "-1", "+1", " 5", "5 ", "0x", "0x1g", "1e3",
+                            "4294967296"}) {
+        INFO(bad);
+        u32 = 7;
+        CHECK_FALSE(parse_u32(bad, u32));
+        CHECK(u32 == 7u);
+    }
+    for (const char* bad : {"18446744073709551616", "0x10000000000000000", "5x", "-1"}) {
+        INFO(bad);
+        u64 = 7;
+        CHECK_FALSE(parse_u64(bad, u64));
+        CHECK(u64 == 7u);
+    }
+}
+
+TEST_CASE("SimConfig: a clock value is consumed whole", "[config][parse]") {
+    Argv ok({"prog", "--fpga-clock-mhz=250.5", "--axi-clock-mhz=4.5e2"});
+    SimConfig c;
+    c.apply_cli_overrides(ok.argc(), ok.argv());
+    CHECK(c.fpga_clock_mhz == Approx(250.5));
+    CHECK(c.axi_clock_mhz == Approx(450.0));
+
+    Argv bad({"prog", "--fpga-clock-mhz=250MHz"});
+    SimConfig b;
+    CHECK_THROWS_AS(b.apply_cli_overrides(bad.argc(), bad.argv()), std::invalid_argument);
+    const std::string path = write_temp_json("{\n  \"dram_clock_mhz\": 900x\n}\n");
+    CHECK_THROWS_AS(SimConfig::from_json(path), std::invalid_argument);
+    std::remove(path.c_str());
+}
+
+TEST_CASE("SimConfig: a boolean is true, 1, false or 0 in JSON and on the command line",
+          "[config][parse]") {
+    // Anything else reading as false would turn a mistyped "yes" into the opposite setting.
+    const std::string path = write_temp_json(
+        "{\n  \"trace_enabled\": 1,\n  \"functional_only\": \"true\",\n"
+        "  \"tmemrd_hazard_fatal\": 0,\n  \"l1_banked_line_port\": false\n}\n");
+    const SimConfig j = SimConfig::from_json(path);
+    std::remove(path.c_str());
+    CHECK(j.trace_enabled);
+    CHECK(j.functional_only);
+    CHECK_FALSE(j.tmemrd_hazard_fatal);
+    CHECK_FALSE(j.l1_banked_line_port);
+
+    Argv ok({"prog", "--shared-mem-dual-port=0", "--trace-enabled=true",
+             "--tmemrd-hazard-fatal=false", "--functional-only=1"});
+    SimConfig c;
+    c.apply_cli_overrides(ok.argc(), ok.argv());
+    CHECK_FALSE(c.shared_mem_dual_port);
+    CHECK(c.trace_enabled);
+    CHECK_FALSE(c.tmemrd_hazard_fatal);
+    CHECK(c.functional_only);
+
+    for (const char* bad : {"yes", "TRUE", "on", "", "2"}) {
+        INFO(bad);
+        Argv av({"prog", std::string("--tmemrd-hazard-fatal=") + bad});
+        SimConfig b;
+        CHECK_THROWS_AS(b.apply_cli_overrides(av.argc(), av.argv()), std::invalid_argument);
+        const std::string p =
+            write_temp_json(std::string("{\n  \"shared_mem_dual_port\": ") + bad + "\n}\n");
+        CHECK_THROWS_AS(SimConfig::from_json(p), std::invalid_argument);
+        std::remove(p.c_str());
+    }
 }
 
 TEST_CASE("SimConfig::apply_cli_overrides sets divergence_stack_depth",

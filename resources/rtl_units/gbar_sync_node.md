@@ -3,7 +3,7 @@
 `rtl/core/gbar_sync_node.sv`, the spec §4.9.1 grid-barrier join in a multi-SM
 composition (§6.8). Sim mirror: `GbarSyncNode`
 (`sim/src/timing/gbar_sync_node.cpp`). No datapath and no memory traffic: three
-input flops per SM plus a two-state handshake.
+input flops per SM, plus an armed flag and a per-SM re-arm record.
 
 ## Contract
 
@@ -46,15 +46,15 @@ behaviour depends on when the node fires.
 
 1. **No fire unless some SM is ready** (`|rdy_q`). `&(rdy_q | done_q)` alone
    holds on a machine in which every SM has retired, where nobody waits and
-   there is no epoch boundary to cross. Checked: TB case "an all-retired
-   machine never releases".
+   there is no epoch boundary to cross. Checked: TB cases "an all-retired
+   machine never releases", "an undrained retired SM cannot fire alone".
 2. **`ready` and `inactive` name disjoint states.** The SM's ready predicate
    is false at zero resident warps (`warp_scheduler`, `gbar_all_arrived_q`),
    so a retired SM never presents ready and the OR in the fire term is an
    either-or. Unchecked in this unit.
 3. **A retired SM holds the grid until drained.** The retired arm is
-   `inact_q & drn_q`, not `inact_q`. Checked: TB cases "a retired SM holds the
-   grid until it has drained", "an undrained retired SM cannot fire alone".
+   `inact_q & drn_q`, not `inact_q`. Checked: TB case "a retired SM holds the
+   grid until it has drained".
 4. **One fire per epoch.** After a fire, `armed_q` stays low until every bit
    of `cleared_q | ~rdy_q` is set. Checked: TB cases "exactly one pulse per
    epoch while ready lingers", "re-arm needs every SM's ready seen low",

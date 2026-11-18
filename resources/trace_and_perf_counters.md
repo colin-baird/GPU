@@ -584,7 +584,7 @@ nondecreasing over the file; across streams, compare only within a time base.
 | Record | Fields | Emitted when |
 |--------|--------|--------------|
 | `OP_ACCEPT` | `<cycle> <type> <warp> <effective_row> <tmma_hi> <a_base> <b_base>` | The orchestrator FIFO push commits — the row-7 dispatch pull at the orchestrator's accept (`TensorUnit::accept()`). |
-| `SMEM_EVENT` | `<cycle> <kind> <fill_read> <tmemld_burst> <base>` | The row-21a ownership handshake (`TensorUnit::evaluate()`, the grant block) and read-port activity inside a held grant — a per-cycle `compute_fill_read()` query for staging-fill reads; a `TMEMLD` burst emits one `read` per burst cycle (the schedule block for its first cycle, a scheduled-entry query for the rest — one record at 32 banks, two at the 16-bank default, each one bank row further along). |
+| `SMEM_EVENT` | `<cycle> <kind> <fill_read> <tmemld_burst> <base>` | The row-21a ownership handshake (`TensorUnit::step_smem_grant()`, recorded by `capture_smem_handshake()`) and read-port activity inside a held grant — a per-cycle `compute_fill_read()` query for staging-fill reads; a `TMEMLD` burst emits one `read` per burst cycle (`schedule_next()` for its first cycle, a scheduled-entry query in `capture_smem_reads()` for the rest — one record at 32 banks, two at the 16-bank default, each one bank row further along). |
 | `TMEM_WRITE` | `<cycle> <row> <half> <last>` | One record per `TMMA` accumulate write **presented** at the TMEM write port (RMW-pipe exit). |
 | `TMEM_OVW` | `<cycle> <row>` | The single overwrite write a `TMEMLD`/`TMEMZ` presents. |
 | `COMPLETION` | `<cycle> <warp> <type>` | The row-22 backward per-warp counter decrement fires. |
@@ -1033,9 +1033,9 @@ no other.
 | Record | Staged from | Position in `CopyEngine::evaluate()` / `commit()` |
 |--------|-------------|--------------------------------------------------|
 | `OP_ACCEPT` | `CopyEngine::accept()`, at `fifo_.stage_push()` | the opcoll pull, first thing past the freeze gate |
-| `SMEM_ACQUIRE` / `SMEM_RELEASE` | the grant block | after the response drain, before the row walker |
-| `SMEM_WRITE` | the group-write block | same block, under the committed grant |
-| `LINE_ISSUE` | the row walker, at `mem_if_->set_next_read_request()` | last block of `evaluate()` |
+| `SMEM_ACQUIRE` / `SMEM_RELEASE` | the grant step, `step_write_grant()` | after the response drain, before the row walker |
+| `SMEM_WRITE` | the group-write step, `step_formatter()` | right after the grant step, under the committed grant |
+| `LINE_ISSUE` | the row walker, `walk_rows()`, at `mem_if_->set_next_read_request()` | the last staging step of `evaluate()`, followed only by the readiness and utilization-flag steps |
 | `COMPLETION` | `CopyEngine::commit()`, at `scoreboard_->decrement_outstanding_copy()` | the commit-phase completion block |
 | `STALL` | `CopyEngine::commit()`'s freeze early-return | before anything else in `commit()` |
 
@@ -1743,7 +1743,7 @@ inertness property the engine's introduction was gated on.
 | `copy_mem_wait_cycles` | Busy cycles on which **no row was written while at least one line read was outstanding** (an unreturned read, counted off the row window — *not* off buffer residency, which outlives it) — the memory-latency exposure the in-flight budget exists to hide. Raising `copy_engine_max_inflight` should shrink this with the row/line/descriptor totals unchanged; if it does not, the bottleneck is the write port or the request slot, not memory concurrency. |
 | `copy_fifo_full_stall_cycles` | Scheduler scans where a `CPASYNC` could not issue because the copy engine's command FIFO was full by in-flight occupancy accounting (`copy_issued_total_` minus committed FIFO pushes; §4.3). Surfaced to warp tracks as `WAIT_COPY_FIFO_FULL`. The exact clone of `tensor_fifo_full_stall_cycles`. |
 | `cpwait_stall_cycles` | Scheduler scans where a `CPWAIT imm` warp was held because its own outstanding-**copy** counter was still `> imm` (the unsigned 12-bit wait threshold; `imm = 0` is a full drain). Surfaced as `WAIT_CPWAIT`. |
-| `copy_write_port_blocked_shst_cycles` | Cycles a `SHST` at the head of `shared_mem_fifo_` was withheld because the engine owned — or was acquiring — the scratchpad write ports (§5.7). The **priority-inversion watch counter**: the engine has absolute priority on the write side, and this is the residual cost to the SIMT store path. Structurally bounded (one cycle per bank-row group plus the two-cycle inter-row re-prime the engine spends holding the grant, DRAM-paced), so a large value means an engine-heavy kernel is also doing heavy `SHST` staging — the case to re-examine. Counted by `SharedMemoryUnit::evaluate()`, not by the engine. Always 0 when no descriptor is in flight; loads are never counted here (under dual-port banks they pop regardless; under single-port banks the grant blocks them but this counter stays store-only). |
+| `copy_write_port_blocked_shst_cycles` | Cycles a `SHST` at the head of `shared_mem_fifo_` was withheld because the engine owned — or was acquiring — the scratchpad write ports (§5.7). The **priority-inversion watch counter**: the engine has absolute priority on the write side, and this is the residual cost to the SIMT store path. Structurally bounded (one cycle per bank-row group plus the two-cycle inter-row re-prime the engine spends holding the grant, DRAM-paced), so a large value means an engine-heavy kernel is also doing heavy `SHST` staging — the case to re-examine. Counted by `SharedMemoryUnit::pop_blocked()` (called from its `evaluate()`), not by the engine. Always 0 when no descriptor is in flight; loads are never counted here (under dual-port banks they pop regardless; under single-port banks the grant blocks them but this counter stays store-only). |
 
 ### 6.4 Report formats
 
@@ -1860,7 +1860,7 @@ suites land with them.
 | TENSOR boundary-capture consumers (RTL replay, §4.5) | [`rtl/tb/replay/`](../rtl/tb/replay/) — `boundary_trace.{h,cpp}` (strict parser), `replay_support.{h,cpp}` (time base, seeded operands, divergence report), `replay_schedule.{h,cpp}` (per-op derivation), `replay_tensor_array.cpp`, `replay_tensor_mem.cpp`. The random lockstep cosim in [`rtl/tb/lockstep/`](../rtl/tb/lockstep/) reads no capture, but reuses `replay_support`'s seeded operand generator and divergence report shape, so those two are a shared surface rather than a replay-private one. |
 | §2.2 intra-tile row swizzle (the single authority) | [`sim/include/gpu_sim/isa.h`](../sim/include/gpu_sim/isa.h) (`tensor_tile_row_addr`) |
 | Per-cycle snapshot construction, event emission, slice coalescing | [`sim/src/timing/timing_model.cpp`](../sim/src/timing/timing_model.cpp) (`build_cycle_snapshot`, `record_cycle_trace`, `current_cycle_snapshot`, `emit_cycle_events`, `update_track_slice`, `flush_track_slice`, `finalize_trace`, `trace_cycle`) |
-| Cache trace-event structs | [`sim/include/gpu_sim/timing/cache.h`](../sim/include/gpu_sim/timing/cache.h) (`CacheMissTraceEvent`, `CacheFillTraceEvent`, `CacheSecondaryDrainTraceEvent`, `CachePinStallTraceEvent`) |
+| Cache trace-event structs | [`sim/include/gpu_sim/timing/cache.h`](../sim/include/gpu_sim/timing/cache.h) (`CacheMissTraceEvent`, `CacheFillTraceEvent`, `CacheSecondaryDrainTraceEvent`, `CachePinStallTraceEvent`; the first three derive from `CacheMshrTraceEvent`, the fields copied from the MSHR entry) |
 | Stats struct and reports | [`sim/include/gpu_sim/stats.h`](../sim/include/gpu_sim/stats.h), [`sim/src/stats.cpp`](../sim/src/stats.cpp) |
 | CLI wiring for traces and `--json` | [`runner/src/main.cpp`](../runner/src/main.cpp), [`runner/src/backends/perf_sim_backend.cpp`](../runner/src/backends/perf_sim_backend.cpp) |
 | Example Perfetto SQL queries | [`resources/perfetto_trace_queries.sql`](./perfetto_trace_queries.sql) |

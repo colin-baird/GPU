@@ -35,6 +35,7 @@
 #include "gpu_sim/timing/scoreboard.h"
 #include "gpu_sim/timing/timing_model.h"
 #include "gpu_sim/timing/writeback_arbiter.h"
+#include "queued_writeback_source.h"
 
 #include <array>
 #include <cstdint>

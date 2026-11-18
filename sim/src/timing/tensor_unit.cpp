@@ -381,10 +381,23 @@ void TensorUnit::evaluate() {
         }
     }
 
-    // ---- SMEM-streamer ownership request/grant (spec sec 5.7) -----------
-    // Acquire when needed and the SharedMemoryUnit's committed stream-port-busy is false,
-    // driving smem_acquire_ so it yields a same-cycle idle pop; release when nothing needs
-    // SMEM. Otherwise the grant holds, with absolute priority.
+    const bool needs_smem_now = step_smem_grant(now);
+    capture_smem_handshake(now, needs_smem_now);
+    const std::optional<FillEntry> staged_fill = decide_fill(now);
+    capture_smem_reads(now);
+    schedule_next(now, staged_fill);
+    capture_tmem_write(now);
+    detect_completion(now);
+
+    // Any work resident this cycle: committed FIFO occupancy or a push this cycle.
+    tile_active_this_cycle_.drive(!fifo_.current_empty() || accepted_this_cycle_.value());
+}
+
+// SMEM-streamer ownership request/grant (spec sec 5.7). Acquire when needed and the
+// SharedMemoryUnit's committed stream-port-busy is false, driving smem_acquire_ so it yields
+// a same-cycle idle pop; release when nothing needs SMEM. Otherwise the grant holds, with
+// absolute priority. Returns the request level.
+bool TensorUnit::step_smem_grant(uint64_t now) {
     const bool needs_smem_now = compute_needs_smem_request(now);
     const bool stream_port_busy =
         shared_mem_unit_ != nullptr &&
@@ -395,173 +408,176 @@ void TensorUnit::evaluate() {
     } else if (smem_owned_.current() && !needs_smem_now) {
         smem_owned_.set_next(false);
     }
+    return needs_smem_now;
+}
 
-    // Boundary capture of the ownership handshake: the request level and the acquire and
-    // release edges.
-    if (boundary_trace_ != nullptr) {
-        if (needs_smem_now) {
+// Boundary capture of the ownership handshake: the request level and the acquire and
+// release edges.
+void TensorUnit::capture_smem_handshake(uint64_t now, bool needs_smem_now) const {
+    if (boundary_trace_ == nullptr) return;
+    if (needs_smem_now) {
+        boundary_trace_->stage_smem_event(
+            now, TensorSmemEventKind::GRANT_REQUEST, false, false, 0);
+    }
+    if (smem_acquire_.value()) {
+        boundary_trace_->stage_smem_event(now, TensorSmemEventKind::ACQUIRE,
+                                          false, false, 0);
+    }
+    if (smem_owned_.current() && !needs_smem_now) {
+        boundary_trace_->stage_smem_event(now, TensorSmemEventKind::RELEASE,
+                                          false, false, 0);
+    }
+}
+
+// Operand staging buffer: decide a fill, if eligible. At most stage_pair_slots_ TMMAs hold
+// a slot, from fill decision to stream end; a TMMA's fill also needs the committed grant.
+// Deciding claims the slot and latches the descriptor; the reads follow on the next
+// fetch_cycles cycles (spec sec 4.6.1). The returned entry lets schedule_next() consume a
+// zero-cost TMEMLD/TMEMZ entry this same cycle; a fetching fill's ready_cycle is always
+// later than `now`.
+std::optional<TensorUnit::FillEntry> TensorUnit::decide_fill(uint64_t now) {
+    if (!compute_stage_fill_startable(now)) return std::nullopt;
+    const TensorOp& fill_op = fifo_.current()[filled_.current_size()];
+    FillEntry fill;
+    if (!uses_stage_buffer(fill_op.type)) {
+        // TMEMLD/TMEMZ: no staging work, no slot, no start constraint.
+        filled_.stage_push(fill);
+        return fill;
+    }
+    if (!smem_owned_.current()) return std::nullopt;
+    const uint32_t fetch_cycles =
+        compute_stage_fetch_cycles(fill_op.a_base, fill_op.b_base);
+    fill.fetch_cycles = fetch_cycles;
+    fill.fill_end_cycle = now + fetch_cycles;
+    fill.ready_cycle = compute_stage_fill_ready(now, fetch_cycles);
+    fill.occupies_slot = true;
+    filled_.stage_push(fill);
+    FillRecord rec;
+    rec.valid = true;
+    rec.fetch_cycles = fetch_cycles;
+    stage_fill_this_cycle_.drive(rec);
+    return fill;
+}
+
+// Boundary capture of the staging fill's addressed read: at most one per cycle, and never
+// on a TMEMLD burst cycle.
+void TensorUnit::capture_smem_reads(uint64_t now) const {
+    if (boundary_trace_ == nullptr) return;
+    const FillReadEvent fill_read = compute_fill_read(now);
+    if (fill_read.valid) {
+        boundary_trace_->stage_smem_event(now, TensorSmemEventKind::READ,
+                                          /*fill_read=*/true,
+                                          /*tmemld_burst=*/false,
+                                          fill_read.address);
+    }
+    // A multi-row TMEMLD burst's reads k >= 1, at a_base + k*row_bytes; read 0 is
+    // emitted where schedule_next() starts the op.
+    const uint32_t burst = tmemld_burst_cycles();
+    if (burst <= 1) return;
+    const auto& sched_q = scheduled_.current();
+    const auto& ops_q = fifo_.current();
+    for (size_t i = 0; i < sched_q.size() && i < ops_q.size(); ++i) {
+        if (sched_q[i].type != InstructionType::TMEM_LOAD) continue;
+        const uint64_t start = sched_q[i].completion_cycle - burst - 1;
+        if (now > start && now < start + burst) {
+            const uint32_t k = static_cast<uint32_t>(now - start);
             boundary_trace_->stage_smem_event(
-                now, TensorSmemEventKind::GRANT_REQUEST, false, false, 0);
-        }
-        if (smem_acquire_.value()) {
-            boundary_trace_->stage_smem_event(now, TensorSmemEventKind::ACQUIRE,
-                                              false, false, 0);
-        }
-        if (smem_owned_.current() && !needs_smem_now) {
-            boundary_trace_->stage_smem_event(now, TensorSmemEventKind::RELEASE,
-                                              false, false, 0);
+                now, TensorSmemEventKind::READ,
+                /*fill_read=*/false, /*tmemld_burst=*/true,
+                ops_q[i].a_base + k * num_banks_ * 4u);
         }
     }
+}
 
-    // ---- Operand staging buffer: decide a fill, if eligible --------------
-    // At most stage_pair_slots_ TMMAs hold a slot, from fill decision to stream end; a
-    // TMMA's fill also needs the committed grant. Deciding claims the slot and latches the
-    // descriptor; the reads follow on the next fetch_cycles cycles (spec sec 4.6.1).
-    // `staged_fill` lets the schedule block below consume a zero-cost TMEMLD/TMEMZ entry this
-    // same cycle; a fetching fill's ready_cycle is always later than `now`.
-    const FillEntry* staged_fill = nullptr;
-    FillEntry staged_fill_storage;
-    if (compute_stage_fill_startable(now)) {
-        const TensorOp& fill_op = fifo_.current()[filled_.current_size()];
-        if (!uses_stage_buffer(fill_op.type)) {
-            // TMEMLD/TMEMZ: no staging work, no slot, no start constraint.
-            filled_.stage_push(staged_fill_storage);
-            staged_fill = &staged_fill_storage;
-        } else if (smem_owned_.current()) {
-            const uint32_t fetch_cycles =
-                compute_stage_fetch_cycles(fill_op.a_base, fill_op.b_base);
-            staged_fill_storage.fetch_cycles = fetch_cycles;
-            staged_fill_storage.fill_end_cycle = now + fetch_cycles;
-            staged_fill_storage.ready_cycle =
-                compute_stage_fill_ready(now, fetch_cycles);
-            staged_fill_storage.occupies_slot = true;
-            filled_.stage_push(staged_fill_storage);
-            staged_fill = &staged_fill_storage;
-            FillRecord rec;
-            rec.valid = true;
-            rec.fetch_cycles = fetch_cycles;
-            stage_fill_this_cycle_.drive(rec);
-        }
-    }
-
-    // ---- Boundary capture of the staging fill's addressed read ----------
-    // At most one fill read per cycle, and never on a TMEMLD burst cycle.
-    if (boundary_trace_ != nullptr) {
-        const FillReadEvent fill_read = compute_fill_read(now);
-        if (fill_read.valid) {
-            boundary_trace_->stage_smem_event(now, TensorSmemEventKind::READ,
-                                              /*fill_read=*/true,
-                                              /*tmemld_burst=*/false,
-                                              fill_read.address);
-        }
-        // A multi-row TMEMLD burst's reads k >= 1, at a_base + k*row_bytes; read 0 is
-        // emitted where the op is scheduled below.
-        const uint32_t burst = tmemld_burst_cycles();
-        if (burst > 1) {
-            const auto& sched_q = scheduled_.current();
-            const auto& ops_q = fifo_.current();
-            for (size_t i = 0; i < sched_q.size() && i < ops_q.size(); ++i) {
-                if (sched_q[i].type != InstructionType::TMEM_LOAD) continue;
-                const uint64_t start =
-                    sched_q[i].completion_cycle - burst - 1;
-                if (now > start && now < start + burst) {
-                    const uint32_t k = static_cast<uint32_t>(now - start);
-                    boundary_trace_->stage_smem_event(
-                        now, TensorSmemEventKind::READ,
-                        /*fill_read=*/false, /*tmemld_burst=*/true,
-                        ops_q[i].a_base + k * num_banks_ * 4u);
-                }
-            }
-        }
-    }
-
-    // ---- Schedule the next not-yet-scheduled FIFO entry, if eligible -----
-    // Scheduling proceeds strictly in FIFO order.
+// Schedules the next not-yet-scheduled FIFO entry, if eligible, strictly in FIFO order.
+void TensorUnit::schedule_next(uint64_t now,
+                               const std::optional<FillEntry>& staged_fill) {
     const size_t scheduled_count = scheduled_.current_size();
     const size_t fifo_size = fifo_.current_size();
     const size_t filled_count = filled_.current_size();
+    if (scheduled_count >= fifo_size) return;
     const FillEntry* op_fill = nullptr;
     if (scheduled_count < filled_count) {
         op_fill = &filled_.current()[scheduled_count];
-    } else if (scheduled_count == filled_count) {
-        op_fill = staged_fill;  // may be null
+    } else if (scheduled_count == filled_count && staged_fill.has_value()) {
+        op_fill = &*staged_fill;
     }
-    if (scheduled_count < fifo_size) {
-        const TensorOp& next_op = fifo_.current()[scheduled_count];
-        const uint64_t earliest = compute_pipeline_earliest(next_op.type, now);
-        // A TMEMLD reads the scratchpad directly, so it starts only under the committed
-        // grant (spec sec 5.7).
-        const bool smem_ok = next_op.type != InstructionType::TMEM_LOAD ||
-                             smem_owned_.current();
-        // The start gate (spec sec 4.6.1): the op's fill entry exists and is ready.
-        const bool operands_resident =
-            op_fill != nullptr && now >= op_fill->ready_cycle;
-        if (now >= earliest && smem_ok && !operands_resident) {
-            stage_start_stalled_.drive(true);
-        }
-        if (now >= earliest && smem_ok && operands_resident) {
-            ScheduledEntry entry;
-            entry.completion_cycle = compute_completion(next_op.type, now);
-            entry.type = next_op.type;
-            scheduled_.stage_push(entry);
-            // Boundary capture of a TMEMLD's burst read 0, on its start cycle.
-            if (boundary_trace_ != nullptr &&
-                next_op.type == InstructionType::TMEM_LOAD) {
-                boundary_trace_->stage_smem_event(now, TensorSmemEventKind::READ,
-                                                  /*fill_read=*/false,
-                                                  /*tmemld_burst=*/true,
-                                                  next_op.a_base);
-            }
-            // Observation only: the operand-contract check, for commit().
-            if (needs_smem(next_op.type)) {
-                ScheduledAnalysis staged;
-                staged.valid = true;
-                staged.analysis =
-                    analyze_stream_banks(next_op.type, next_op.a_base,
-                                         next_op.b_base, array_dim_, num_banks_);
-                staged.type = next_op.type;
-                staged.warp_id = next_op.warp_id;
-                staged.pc = next_op.pc;
-                staged.a_base = next_op.a_base;
-                staged.b_base = next_op.b_base;
-                scheduled_analysis_.drive(staged);
-            }
-        }
+    const TensorOp& next_op = fifo_.current()[scheduled_count];
+    const uint64_t earliest = compute_pipeline_earliest(next_op.type, now);
+    // A TMEMLD reads the scratchpad directly, so it starts only under the committed
+    // grant (spec sec 5.7).
+    const bool smem_ok = next_op.type != InstructionType::TMEM_LOAD ||
+                         smem_owned_.current();
+    // The start gate (spec sec 4.6.1): the op's fill entry exists and is ready.
+    const bool operands_resident =
+        op_fill != nullptr && now >= op_fill->ready_cycle;
+    if (now < earliest || !smem_ok) return;
+    if (!operands_resident) {
+        stage_start_stalled_.drive(true);
+        return;
     }
+    ScheduledEntry entry;
+    entry.completion_cycle = compute_completion(next_op.type, now);
+    entry.type = next_op.type;
+    scheduled_.stage_push(entry);
+    // Boundary capture of a TMEMLD's burst read 0, on its start cycle.
+    if (boundary_trace_ != nullptr &&
+        next_op.type == InstructionType::TMEM_LOAD) {
+        boundary_trace_->stage_smem_event(now, TensorSmemEventKind::READ,
+                                          /*fill_read=*/false,
+                                          /*tmemld_burst=*/true,
+                                          next_op.a_base);
+    }
+    // Observation only: the operand-contract check, for commit().
+    if (needs_smem(next_op.type)) {
+        ScheduledAnalysis staged;
+        staged.valid = true;
+        staged.analysis =
+            analyze_stream_banks(next_op.type, next_op.a_base,
+                                 next_op.b_base, array_dim_, num_banks_);
+        staged.type = next_op.type;
+        staged.warp_id = next_op.warp_id;
+        staged.pc = next_op.pc;
+        staged.a_base = next_op.a_base;
+        staged.b_base = next_op.b_base;
+        scheduled_analysis_.drive(staged);
+    }
+}
 
-    // ---- Boundary capture of the array->TMEM write edge -----------------
-    // An op scheduled this cycle cannot contribute: its first write is
-    // array_latency() + rmw_pipeline_depth_ + 1 cycles away.
-    if (boundary_trace_ != nullptr) {
-        const TmemWriteEvent write = compute_tmem_write(now);
-        if (write.valid) {
-            boundary_trace_->stage_tmem_write(now, write.row, write.half,
-                                              write.last);
-        }
+// Boundary capture of the array->TMEM write edge. An op scheduled this cycle cannot
+// contribute: its first write is array_latency() + rmw_pipeline_depth_ + 1 cycles away.
+void TensorUnit::capture_tmem_write(uint64_t now) const {
+    if (boundary_trace_ == nullptr) return;
+    const TmemWriteEvent write = compute_tmem_write(now);
+    if (write.valid) {
+        boundary_trace_->stage_tmem_write(now, write.row, write.half,
+                                          write.last);
     }
+}
 
-    // ---- Completion check --------------------------------------------
-    // At most one completion per cycle, through the FIFO head.
-    if (!scheduled_.current_empty() &&
-        now >= scheduled_.current_front().completion_cycle) {
-        const TensorOp& done = fifo_.current_front();
-        CompletionRequest req;
-        req.valid = true;
-        req.warp_id = done.warp_id;
-        req.type = done.type;
-        next_completion_.drive(req);
-        // Boundary capture of the completion and, for a move, its overwrite, which is
-        // presented on this same cycle.
-        if (boundary_trace_ != nullptr) {
-            if (done.type != InstructionType::TMMA) {
-                boundary_trace_->stage_tmem_ovw(now, done.effective_row);
-            }
-            boundary_trace_->stage_completion(now, done.warp_id, done.type);
-        }
+// At most one completion per cycle, through the FIFO head.
+void TensorUnit::detect_completion(uint64_t now) {
+    if (scheduled_.current_empty() ||
+        now < scheduled_.current_front().completion_cycle) {
+        return;
     }
+    const TensorOp& done = fifo_.current_front();
+    CompletionRequest req;
+    req.valid = true;
+    req.warp_id = done.warp_id;
+    req.type = done.type;
+    next_completion_.drive(req);
+    capture_completion(now, done);
+}
 
-    // Any work resident this cycle: committed FIFO occupancy or a push this cycle.
-    tile_active_this_cycle_.drive(!fifo_.current_empty() || accepted_this_cycle_.value());
+// Boundary capture of the completion and, for a move, its overwrite, which is presented
+// on this same cycle.
+void TensorUnit::capture_completion(uint64_t now, const TensorOp& done) const {
+    if (boundary_trace_ == nullptr) return;
+    if (done.type != InstructionType::TMMA) {
+        boundary_trace_->stage_tmem_ovw(now, done.effective_row);
+    }
+    boundary_trace_->stage_completion(now, done.warp_id, done.type);
 }
 
 void TensorUnit::commit() {

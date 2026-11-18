@@ -121,10 +121,8 @@ public:
     // Source of the copy-FIFO occupancy gate (spec sec 4.3, WAIT_COPY_FIFO_FULL).
     void set_copy_engine(CopyEngine* copy_engine) { copy_engine_ = copy_engine; }
 
-    // Read by three gates: the shared-path population (issued total against
-    // current_completions_total()) for the shared-FIFO and SHLD reservation gates,
-    // that population plus current_store_path_quiescent() for the sec 5.7
-    // TMMA/TMEMLD RAW gate, and the quiescence pin for the sec 4.9 barrier release.
+    // Source of the shared-path completion total and the store-path quiescence
+    // pin (spec sec 4.3, 4.9, 5.7).
     void set_shared_mem_unit(const SharedMemoryUnit* smem) { smem_unit_ = smem; }
     // Fast-path SHLD schedule constants (spec sec 4.3, 4.7), which TimingModel derives from
     // config. 0 disables the reserved-writeback path. wb_offset is the reserved
@@ -250,9 +248,39 @@ private:
         bool path_copy = false;
     };
 
+    // SELECT's scan result.
+    struct Pick {
+        bool valid = false;
+        WarpId warp = 0;
+        BufferEntry entry{};
+        bool shld_reserve = false;
+        bool any_active = false;
+        bool any_buffer_empty = false;
+    };
+
     void act_rank();
     PickEffects select_rank();
+    void release_barrier();
+    Pick scan();
+    void count_idle(const Pick& pick);
+    PickEffects book_issue(const Pick& pick);
+    void book_ldst(const Pick& pick, IssueOutput& out, PickEffects& picked);
+    void book_divide(const DecodedInstruction& d);
+    void book_tensor(PickEffects& picked);
+    void book_copy(bool desc_faulted, PickEffects& picked);
+    void book_fixed(const DecodedInstruction& d);
     void elig_rank(const PickEffects& picked);
+    // The judge_* gates return false having refused `v`.
+    IssueVerdict judge_candidate(WarpId w, const PickEffects& picked) const;
+    static bool refuse(IssueVerdict& v, SchedulerIssueOutcome outcome,
+                       StallBin bin);
+    bool judge_ldst(WarpId w, const DecodedInstruction& d, bool own,
+                    const PickEffects& picked, IssueVerdict& v) const;
+    bool judge_divide(const DecodedInstruction& d, IssueVerdict& v) const;
+    bool judge_tensor(const DecodedInstruction& d, bool own,
+                      const PickEffects& picked, IssueVerdict& v) const;
+    bool judge_copy(bool own, const PickEffects& picked, IssueVerdict& v) const;
+    bool judge_fixed(const DecodedInstruction& d, IssueVerdict& v) const;
     // Credit the stall counters for a refused verdict, once per cycle at SELECT.
     void count_verdict_stall(WarpId warp, const IssueVerdict& v);
     // The spec sec 4.3 occupancy margin: room a candidate must leave in a FIFO
@@ -261,6 +289,11 @@ private:
     static uint32_t occupancy_margin(bool own_warp, bool pick_took_path) {
         return (own_warp || pick_took_path) ? 1 : 2;
     }
+    // The spec sec 4.3 occupancy gate; a depth of 0 (no FIFO wired) never fills.
+    static bool fifo_over(uint32_t size, uint32_t in_flight, uint32_t margin,
+                          uint32_t depth) {
+        return depth != 0 && size + in_flight + margin > depth;
+    }
 
     // RAW/WAW against the scoreboard's committed plane, plus one register
     // (`extra_pending_rd`, 0 = none) this cycle's pick armed for the same warp.
@@ -268,13 +301,13 @@ private:
                              uint32_t extra_pending_rd) const;
     static SchedulerIssueOutcome unit_busy_outcome(ExecUnit unit);
 
-    // Common tail of the issue-consumed arms: pop the buffer, record the outcome
-    // in the diagnostics, count the issue.
-    void issue_consumed(WarpId warp, const DecodedInstruction& d,
-                        SchedulerIssueOutcome outcome = SchedulerIssueOutcome::ISSUED);
+    // Issue-consumed ops (BARRIER, GBARRIER, TWAIT, CPWAIT, TMEMBASE, INVALID,
+    // EBREAK) take the issue slot and execute functionally, but produce no
+    // issue-face record, reach no unit, reserve no writeback slot and set no
+    // pending bit. Returns false, having done nothing, for any other op.
+    bool consume_at_issue(WarpId warp, const BufferEntry& entry);
 
-    // Bin one issuing instruction into the issue-mix histograms. Called from
-    // every path that increments total_instructions_issued.
+    // Bin one issuing instruction into the issue-mix histograms.
     void count_issue_mix(const DecodedInstruction& d);
     uint32_t issue_to_writeback_offset(ExecUnit unit) const;
     size_t bitmap_slot(uint32_t offset) const;
@@ -353,18 +386,14 @@ private:
     Reg<ProducerTotals> prod_prev_;
 
     // Per-unit structural-hazard countdown; issue to the unit is blocked while
-    // > 0 (spec sec 4.3). Armed with multiply_iteration_latency_,
-    // sfu_iteration_latency_, ldst_iteration_latency_ (the single addr-gen slot)
-    // or kDivideTravelWindow; never armed for the ALU.
+    // > 0 (spec sec 4.3).
     Reg<std::array<uint32_t, kExecUnitCount>> unit_busy_;
 
     // LDST addr-gen spacing, ceil(WARP_SIZE / num_ldst_units), from the wired
     // LdSt unit; 0 when none is wired.
     uint32_t ldst_iteration_latency_ = 0;  // config
 
-    // MULTIPLY issue spacing, compute_multiply_drain_groups(num_multiply_lanes),
-    // derived at construction; unlike ldst_iteration_latency_ it needs no unit
-    // back-pointer.
+    // MULTIPLY issue spacing, compute_multiply_drain_groups(num_multiply_lanes).
     uint32_t multiply_iteration_latency_ = 1;  // config
 
     // SFU issue spacing, compute_sfu_occupancy(num_sfu_lanes).
@@ -386,9 +415,8 @@ private:
     // CPASYNC ever handed to the copy engine; the copy FIFO gate's in-transit term.
     Reg<uint64_t> copy_issued_total_;
 
-    // SHLD/SHST ever issued. Minus the unit's completion total it is the whole
-    // shared-path population, read by the shared-FIFO gate and as the SHLD
-    // reservation's path-empty test (spec sec 4.3).
+    // SHLD/SHST ever issued; minus the unit's completion total, the whole
+    // shared-path population (spec sec 4.3).
     Reg<uint64_t> smem_issued_total_;
 
     // Logical (non-frozen) cycle counter: +1 per evaluate() past the freeze

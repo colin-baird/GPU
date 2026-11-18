@@ -156,13 +156,12 @@ NEXT_PREFIX_COMMITTED_ALIASES: dict[str, str] = {
 # Concrete classes that the unit hierarchy collapses to a single
 # MODULE_ORDER position. A read through an `ExternalMemoryInterface*`
 # resolves to the abstract base; its concrete backends share the base's
-# dataflow slot. Likewise the gather-buffer source wrapper.
+# dataflow slot.
 MODULE_NAME_REWRITE: dict[str, str] = {
     "FixedLatencyMemory":    "ExternalMemoryInterface",
     "DRAMSim3Memory":        "ExternalMemoryInterface",
     "MemPortSplitter":       "ExternalMemoryInterface",
     "MemPortLink":           "ExternalMemoryInterface",
-    "QueuedWritebackSource": "LoadGatherBufferFile",
 }
 
 # Classes the lint inspects. Other classes/structs declared in the
@@ -199,7 +198,6 @@ TIMING_MODULES: set[str] = {
     "TimingModel",
     "PipelineStage",
     "ExecutionUnit",
-    "QueuedWritebackSource",
 }
 
 # Helper buffers owned *inside* a pipeline module — not stages themselves,

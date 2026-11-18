@@ -172,6 +172,14 @@ private:
 
     // Committed emptiness of the shared-memory FIFO; an unwired FIFO is empty.
     bool fifo_committed_empty() const;
+    void finish_service();
+    bool pop_blocked(const AddrGenFIFOEntry& front,
+                     bool streamer_holds_read_ports);
+    void start_service(const AddrGenFIFOEntry& front,
+                       bool streamer_holds_read_ports);
+    void count_pop(const AddrGenFIFOEntry& front, uint32_t degree,
+                   bool fixed_fast, uint32_t fixed_slow_words,
+                   bool streamer_holds_read_ports);
 
     RegFifo<AddrGenFIFOEntry>* shared_mem_fifo_ = nullptr;  // back-pointer
     LdStUnit* ldst_ = nullptr;                              // back-pointer

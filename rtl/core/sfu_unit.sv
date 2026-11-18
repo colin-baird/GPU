@@ -32,7 +32,7 @@
 //   6. The result and skid ranks are never valid together at the occupancy accept spacing.
 //   7. Out-of-range table addresses wrap to the low TBL_ADDR_W bits (§2.3.3).
 //   8. An op with no rd or rd == x0 drains but never raises fx_valid_q (§4.7).
-//   9. Occupancy is dr_act_q | v0_q..v6_q | col_last_q | fx_valid_q | fxs_valid_q (§4.5).
+//   9. Occupancy is dr_act_q | (|v_q) | col_last_q | fx_valid_q | fxs_valid_q (§4.5).
 //  10. Bit-exact with the model over model-defined descriptors and the architected inputs.
 //
 // Design note: resources/rtl_units/sfu_unit.md
@@ -70,7 +70,6 @@ module sfu_unit #(
     input  logic [dispatch_pkg::WB_SKID_REPL-1:0]  wb_stall_skid_q
 );
 
-    // Geometry aliases (package-qualified, no import: rtl_coding_standard.md § Imports).
     localparam int unsigned LANES      = dispatch_pkg::LANES;
     localparam int unsigned WORD_W     = dispatch_pkg::WORD_W;
     localparam int unsigned WARP_W     = dispatch_pkg::WARP_W;
@@ -79,9 +78,9 @@ module sfu_unit #(
     localparam int unsigned GROUPS     = LANES / NUM_LANES;
     localparam int unsigned GRP_DATA_W = NUM_LANES * WORD_W;
     localparam int unsigned TBL_WORDS  = dispatch_pkg::SFU_TABLE_WORDS;
-    localparam int unsigned TBL_ADDR_W = 10;   // $clog2(TBL_WORDS)
+    localparam int unsigned TBL_ADDR_W = $clog2(TBL_WORDS);
     localparam int unsigned NUM_DESC   = dispatch_pkg::SFU_NUM_DESC;
-    localparam int unsigned DESC_SEL_W = 4;    // $clog2(NUM_DESC)
+    localparam int unsigned DESC_SEL_W = $clog2(NUM_DESC);
     // The §2.3.2 fixed CLZ-family fraction width, in the field's own width.
     localparam logic [4:0]  CLZ_FW     = dispatch_pkg::SFU_CLZ_FW[4:0];
 
@@ -102,10 +101,15 @@ module sfu_unit #(
     localparam logic [2:0] POST_ADD_E = 3'd4;
     localparam logic [2:0] POST_NPACK = 3'd5;
 
-    // The §2.3.1 COMPL complement constant (the Q0.15 representation of 1.0)
-    // and the WRAP quarter-point saturation value (exactly +1.0 in S Q1.14).
+    // The funnel word's fraction half (the index lands at bit FUN_LO_W), the WRAP fold's
+    // S Q1.14 fraction width, and the §2.3.1 EXP_SPLIT integer-part clamp.
+    localparam logic [5:0]  FUN_LO_W = 6'd16;
+    localparam logic [4:0]  WRAP_FW  = 5'd14;
+    localparam logic [4:0]  EXP_IMAX = 5'd18;
+
+    // The §2.3.1 COMPL constant (1.0 in Q0.15) and the WRAP quarter-point value (1.0).
     localparam logic [WORD_W-1:0] COMPL_ONE = 32'd32768;
-    localparam logic [WORD_W-1:0] WRAP_ONE  = 32'd16384;
+    localparam logic [WORD_W-1:0] WRAP_ONE  = WORD_W'(1) << WRAP_FW;
 
     // ==== Load face and write-time descriptor decode ========================
 
@@ -114,6 +118,39 @@ module sfu_unit #(
     genvar gs;
     genvar gsk;
 
+    // One decoded record per descriptor slot (invariant 1); member order is the stored layout.
+    typedef struct packed {
+        logic [WORD_W-1:0]     shcar5;
+        logic [WORD_W-1:0]     shcar4;
+        logic [TBL_ADDR_W-1:0] tbase;
+        logic [18:0]           boundm1;
+        logic [15:0]           l2h_oh;
+        logic [15:0]           kmask;
+        logic [15:0]           fmask;
+        logic [1:0]            aux;
+        logic [5:0]            shb;
+        logic [3:0]            fin;
+        logic                  bunsg;
+        logic                  ovf_sub;
+        logic                  sym_any;
+        logic                  sym_compl;
+        logic                  sym_glu;
+        logic                  sym_odd;
+        logic                  clzpass;
+        logic                  npack;
+        logic                  adde;
+        logic                  shift;
+        logic                  clz;
+        logic                  wrap;
+        logic                  ceven;
+        logic                  exp;
+        logic                  clamp;
+        logic                  nraw;
+    } sfu_desc_t;
+
+    sfu_desc_t w_pd;
+    localparam int unsigned PD_W = $bits(w_pd);
+
     // §2.3.3 descriptor fields, split off the incoming image word.
     logic [3:0] w_pre;
     logic [1:0] w_sym;
@@ -121,35 +158,32 @@ module sfu_unit #(
     logic       w_ovf;
     logic [3:0] w_fin;
     logic [3:0] w_l2s;
-    logic [9:0] w_tbase;
-    logic       w_bunsg;
     logic [1:0] w_aux;
-    assign w_pre   = tl_data[3:0];
-    assign w_sym   = tl_data[5:4];
-    assign w_post  = tl_data[8:6];
-    assign w_ovf   = tl_data[9];
-    assign w_fin   = tl_data[13:10];
-    assign w_l2s   = tl_data[17:14];
-    assign w_tbase = tl_data[27:18];
-    assign w_bunsg = tl_data[28];
-    assign w_aux   = tl_data[30:29];
+    assign w_pre      = tl_data[3:0];
+    assign w_sym      = tl_data[5:4];
+    assign w_post     = tl_data[8:6];
+    assign w_ovf      = tl_data[9];
+    assign w_fin      = tl_data[13:10];
+    assign w_l2s      = tl_data[17:14];
+    assign w_pd.tbase = tl_data[27:18];
+    assign w_pd.bunsg = tl_data[28];
+    assign w_aux      = tl_data[30:29];
 
     // PRE class one-hots, not yet qualified by the variant bit (DSEL does that: a TLOOKUP
     // forces the raw path, §2.3). A PRE code above the defined range lights no class.
-    logic w_nraw;
     logic w_clamp;
     logic w_exp;
     logic w_cnorm;
     logic w_ceven;
     logic w_wrap;
     logic w_clz;
-    assign w_nraw  = (w_pre != PRE_RAW);
-    assign w_clamp = (w_pre == PRE_CLAMP);
-    assign w_exp   = (w_pre == PRE_EXP);
-    assign w_cnorm = (w_pre == PRE_CNORM);
-    assign w_ceven = (w_pre == PRE_CEVEN);
-    assign w_wrap  = (w_pre == PRE_WRAP);
-    assign w_clz   = w_cnorm || w_ceven;
+    assign w_pd.nraw = (w_pre != PRE_RAW);
+    assign w_clamp   = (w_pre == PRE_CLAMP);
+    assign w_exp     = (w_pre == PRE_EXP);
+    assign w_cnorm   = (w_pre == PRE_CNORM);
+    assign w_ceven   = (w_pre == PRE_CEVEN);
+    assign w_wrap    = (w_pre == PRE_WRAP);
+    assign w_clz     = w_cnorm || w_ceven;
 
     // Result-arm classes. Only CLZ_NORM reads the POST field (EXP_SPLIT always shifts by
     // its integer part, CLZ_NORM_EVEN by e/2; CLAMP and WRAP run their own fixups), and
@@ -157,24 +191,21 @@ module sfu_unit #(
     logic w_shift;
     logic w_adde;
     logic w_npack;
-    logic w_clzpass;
-    assign w_shift   = w_exp || w_ceven || (w_cnorm && (w_post == POST_SHR_E));
-    assign w_adde    = w_cnorm && (w_post == POST_ADD_E);
-    assign w_npack   = w_cnorm && (w_post == POST_NPACK);
-    assign w_clzpass = w_cnorm && !w_shift && !w_adde && !w_npack;
+    assign w_shift      = w_exp || w_ceven || (w_cnorm && (w_post == POST_SHR_E));
+    assign w_adde       = w_cnorm && (w_post == POST_ADD_E);
+    assign w_npack      = w_cnorm && (w_post == POST_NPACK);
+    assign w_pd.clzpass = w_cnorm && !w_shift && !w_adde && !w_npack;
 
     // SYM folds apply to CLAMP alone (WRAP carries its own half-wave sign), and the
     // linear-overflow substitution only under GLU.
     logic w_sym_odd;
     logic w_sym_glu;
     logic w_sym_compl;
-    logic w_sym_any;
-    logic w_ovf_sub;
-    assign w_sym_odd   = w_clamp && (w_sym == SYM_ODD);
-    assign w_sym_glu   = w_clamp && (w_sym == SYM_GLU);
-    assign w_sym_compl = w_clamp && (w_sym == SYM_COMPL);
-    assign w_sym_any   = w_sym_odd || w_sym_glu || w_sym_compl;
-    assign w_ovf_sub   = w_sym_glu && w_ovf;
+    assign w_sym_odd    = w_clamp && (w_sym == SYM_ODD);
+    assign w_sym_glu    = w_clamp && (w_sym == SYM_GLU);
+    assign w_sym_compl  = w_clamp && (w_sym == SYM_COMPL);
+    assign w_pd.sym_any = w_sym_odd || w_sym_glu || w_sym_compl;
+    assign w_pd.ovf_sub = w_sym_glu && w_ovf;
 
     // The funnel's right-shift base, 32 - net (the CLZ families add e per lane).
     // CLZ_NORM_EVEN normalizes against the half-width index, hence the extra +1.
@@ -182,19 +213,19 @@ module sfu_unit #(
     always_comb begin
         w_shb = 6'd0;
         if (w_clamp) begin
-            w_shb = 6'd16 - {2'b0, w_l2s} + {2'b0, w_fin} + {4'b0, w_aux};
+            w_shb = FUN_LO_W - {2'b0, w_l2s} + {2'b0, w_fin} + {4'b0, w_aux};
         end
         if (w_exp) begin
-            w_shb = 6'd16 - {2'b0, w_l2s} + {2'b0, w_fin};
+            w_shb = FUN_LO_W - {2'b0, w_l2s} + {2'b0, w_fin};
         end
         if (w_wrap) begin
-            w_shb = 6'd30 - {2'b0, w_l2s};
+            w_shb = FUN_LO_W + {1'b0, WRAP_FW} - {2'b0, w_l2s};
         end
         if (w_cnorm) begin
-            w_shb = 6'd16 - {2'b0, w_l2s};
+            w_shb = FUN_LO_W - {2'b0, w_l2s};
         end
         if (w_ceven) begin
-            w_shb = 6'd17 - {2'b0, w_l2s};
+            w_shb = FUN_LO_W + 6'd1 - {2'b0, w_l2s};
         end
     end
 
@@ -210,7 +241,7 @@ module sfu_unit #(
             w_fw = {1'b0, w_fin} - {1'b0, w_l2s};
         end
         if (w_wrap) begin
-            w_fw = 5'd14 - {1'b0, w_l2s};
+            w_fw = WRAP_FW - {1'b0, w_l2s};
         end
         if (w_clz) begin
             w_fw = CLZ_FW;
@@ -218,10 +249,9 @@ module sfu_unit #(
     end
     // Thermometer as one compare per bit: bit i of ~(16'hFFFF >> fw) is (fw >= 16 - i),
     // exact for all 32 values of fw, the saturating ones included.
-    logic [15:0] w_fmask;
     generate
     for (gd = 0; gd < 16; gd++) begin : g_fmask
-        assign w_fmask[gd] = (w_fw >= 5'(16 - gd));
+        assign w_pd.fmask[gd] = (w_fw >= 5'(16 - gd));
     end
     endgenerate
 
@@ -229,17 +259,15 @@ module sfu_unit #(
     // odd-exponent case ORs in. Bit i of 16'hFFFF >> (16 - l2eff) is (l2eff > i), exact for
     // all 16 values of l2eff, including the 15 a degenerate LOG2SEGS-0 CLZ_NORM_EVEN gives.
     logic [3:0]  w_l2eff;
-    logic [15:0] w_kmask;
-    logic [15:0] w_l2h_oh;
     assign w_l2eff = w_ceven ? (w_l2s - 4'd1) : w_l2s;
     generate
     for (gd = 0; gd < 16; gd++) begin : g_kmask
-        assign w_l2h_oh[gd] = w_ceven && (w_l2eff == 4'(gd));
+        assign w_pd.l2h_oh[gd] = w_ceven && (w_l2eff == 4'(gd));
         if (gd == 15) begin : g_ktop
             // A 4-bit width never exceeds 15, so bit 15 is never set.
-            assign w_kmask[gd] = 1'b0;
+            assign w_pd.kmask[gd] = 1'b0;
         end else begin : g_kbit
-            assign w_kmask[gd] = (w_l2eff > 4'(gd));
+            assign w_pd.kmask[gd] = (w_l2eff > 4'(gd));
         end
     end
     endgenerate
@@ -248,11 +276,10 @@ module sfu_unit #(
     // clamp share it. Bit i of 19'h7FFFF >> (19 - bshift) is (bshift > i); bshift spans
     // 0..18, so 19 - bshift never wraps.
     logic [4:0]  w_bshift;
-    logic [18:0] w_boundm1;
     assign w_bshift = {1'b0, w_fin} + {3'b0, w_aux};
     generate
     for (gd = 0; gd < 19; gd++) begin : g_boundm1
-        assign w_boundm1[gd] = (w_bshift > 5'(gd));
+        assign w_pd.boundm1[gd] = (w_bshift > 5'(gd));
     end
     endgenerate
 
@@ -278,17 +305,22 @@ module sfu_unit #(
     end
     endgenerate
 
-    // The decoded record, one per descriptor slot (invariant 1).
-    localparam int unsigned PD_FLAGS_W = 16;
-    localparam int unsigned PD_W = PD_FLAGS_W + 4 + 6 + 2 + 16 + 16 + 16
-                                   + 19 + TBL_ADDR_W + 2*WORD_W;
-
-    logic [PD_W-1:0] w_pd;
-    assign w_pd = {w_shcar, w_tbase, w_boundm1, w_l2h_oh, w_kmask, w_fmask,
-                   w_aux, w_shb, w_fin,
-                   w_bunsg, w_ovf_sub, w_sym_any, w_sym_compl, w_sym_glu,
-                   w_sym_odd, w_clzpass, w_npack, w_adde, w_shift, w_clz,
-                   w_wrap, w_ceven, w_exp, w_clamp, w_nraw};
+    assign w_pd.shcar5    = w_shcar[5];
+    assign w_pd.shcar4    = w_shcar[4];
+    assign w_pd.aux       = w_aux;
+    assign w_pd.shb       = w_shb;
+    assign w_pd.fin       = w_fin;
+    assign w_pd.sym_compl = w_sym_compl;
+    assign w_pd.sym_glu   = w_sym_glu;
+    assign w_pd.sym_odd   = w_sym_odd;
+    assign w_pd.npack     = w_npack;
+    assign w_pd.adde      = w_adde;
+    assign w_pd.shift     = w_shift;
+    assign w_pd.clz       = w_clz;
+    assign w_pd.wrap      = w_wrap;
+    assign w_pd.ceven     = w_ceven;
+    assign w_pd.exp       = w_exp;
+    assign w_pd.clamp     = w_clamp;
 
     // Load rank between the decode and the store: a word presented in cycle N is written
     // at the edge that ends N+1, one word per cycle. Outside the freeze: loads arrive only
@@ -298,7 +330,7 @@ module sfu_unit #(
     logic                ld_v_q;
     logic [TBL_ADDR_W:0] ld_addr_q;
     logic [WORD_W-1:0]   ld_data_q;
-    logic [PD_W-1:0]     ld_pd_q;
+    sfu_desc_t           ld_pd_q;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -335,7 +367,7 @@ module sfu_unit #(
     // §4.5 SFU op encoding: op[0] is the variant, op[4:1] the function id.
     logic                  face_pwl;
     logic [DESC_SEL_W-1:0] face_fid;
-    logic [PD_W-1:0]       face_pd;
+    sfu_desc_t             face_pd;
     assign face_pwl = dp_bundle_q.op[0] == dispatch_pkg::SFU_V_SFU;
     assign face_fid = dp_bundle_q.op[4:1];
 
@@ -355,37 +387,6 @@ module sfu_unit #(
         .rdata(face_pd)
     );
 
-    logic                  d_nraw;
-    logic                  d_clamp;
-    logic                  d_exp;
-    logic                  d_ceven;
-    logic                  d_wrap;
-    logic                  d_clz;
-    logic                  d_shift;
-    logic                  d_adde;
-    logic                  d_npack;
-    logic                  d_clzpass;
-    logic                  d_sym_odd;
-    logic                  d_sym_glu;
-    logic                  d_sym_compl;
-    logic                  d_sym_any;
-    logic                  d_ovf_sub;
-    logic                  d_bunsg;
-    logic [3:0]            d_fin;
-    logic [5:0]            d_shb;
-    logic [1:0]            d_aux;
-    logic [15:0]           d_fmask;
-    logic [15:0]           d_kmask;
-    logic [15:0]           d_l2h_oh;
-    logic [18:0]           d_boundm1;
-    logic [TBL_ADDR_W-1:0] d_tbase;
-    logic [5:4][WORD_W-1:0] d_shcar;
-    assign {d_shcar, d_tbase, d_boundm1, d_l2h_oh, d_kmask, d_fmask, d_aux,
-            d_shb, d_fin,
-            d_bunsg, d_ovf_sub, d_sym_any, d_sym_compl, d_sym_glu,
-            d_sym_odd, d_clzpass, d_npack, d_adde, d_shift, d_clz,
-            d_wrap, d_ceven, d_exp, d_clamp, d_nraw} = face_pd;
-
     // The variant qualification, the whole of DSEL's logic: a TLOOKUP forces the raw path
     // whatever the addressed descriptor holds.
     logic f_raw;
@@ -403,35 +404,34 @@ module sfu_unit #(
     logic f_sym_compl;
     logic f_sym_any;
     logic f_ovf_sub;
-    assign f_raw       = !(face_pwl && d_nraw);
-    assign f_clamp     = face_pwl && d_clamp;
-    assign f_exp       = face_pwl && d_exp;
-    assign f_ceven     = face_pwl && d_ceven;
-    assign f_wrap      = face_pwl && d_wrap;
-    assign f_clz       = face_pwl && d_clz;
-    assign f_shift     = face_pwl && d_shift;
-    assign f_adde      = face_pwl && d_adde;
-    assign f_npack     = face_pwl && d_npack;
-    assign f_clzpass   = face_pwl && d_clzpass;
-    assign f_sym_odd   = face_pwl && d_sym_odd;
-    assign f_sym_glu   = face_pwl && d_sym_glu;
-    assign f_sym_compl = face_pwl && d_sym_compl;
-    assign f_sym_any   = face_pwl && d_sym_any;
-    assign f_ovf_sub   = face_pwl && d_ovf_sub;
+    assign f_raw       = !(face_pwl && face_pd.nraw);
+    assign f_clamp     = face_pwl && face_pd.clamp;
+    assign f_exp       = face_pwl && face_pd.exp;
+    assign f_ceven     = face_pwl && face_pd.ceven;
+    assign f_wrap      = face_pwl && face_pd.wrap;
+    assign f_clz       = face_pwl && face_pd.clz;
+    assign f_shift     = face_pwl && face_pd.shift;
+    assign f_adde      = face_pwl && face_pd.adde;
+    assign f_npack     = face_pwl && face_pd.npack;
+    assign f_clzpass   = face_pwl && face_pd.clzpass;
+    assign f_sym_odd   = face_pwl && face_pd.sym_odd;
+    assign f_sym_glu   = face_pwl && face_pd.sym_glu;
+    assign f_sym_compl = face_pwl && face_pd.sym_compl;
+    assign f_sym_any   = face_pwl && face_pd.sym_any;
+    assign f_ovf_sub   = face_pwl && face_pd.ovf_sub;
 
     // The raw base: the sign-extended immediate for a TLOOKUP, the table base for a RAW
     // descriptor. Only the table-address bits are kept (the §2.3.3 wrap).
     logic [TBL_ADDR_W-1:0] f_rawbase;
-    assign f_rawbase = face_pwl ? d_tbase : dp_bundle_q.imm[TBL_ADDR_W-1:0];
+    assign f_rawbase = face_pwl ? face_pd.tbase : dp_bundle_q.imm[TBL_ADDR_W-1:0];
 
     // Delta masks of the shift-amount select: bit k of plane j is set when bit j of
     // shb + k differs from shb[j], i.e. k[j] XOR the carry out of the low j bits. Planes
     // 0..3 form here; planes 4 and 5 come from the record's carry vectors (w_shcar).
     logic [5:0][WORD_W-1:0] f_shdlt;
-    assign f_shdlt[4] = d_shcar[4] ^ SHDLT_KPAT4;
-    assign f_shdlt[5] = d_shcar[5] ^ SHDLT_KPAT5;
+    assign f_shdlt[4] = face_pd.shcar4 ^ SHDLT_KPAT4;
+    assign f_shdlt[5] = face_pd.shcar5 ^ SHDLT_KPAT5;
 
-    // genvars declared ahead of the generate region (rtl_coding_standard.md pinned subset).
     genvar gj;
     genvar gk;
     generate
@@ -446,7 +446,7 @@ module sfu_unit #(
                 assign f_shdlt[gj][gk] = KBIT;
             end else begin : g_carry
                 assign f_shdlt[gj][gk] =
-                    ((d_shb & 6'((1 << gj) - 1)) >= 6'((1 << gj) - KLOW))
+                    ((face_pd.shb & 6'((1 << gj) - 1)) >= 6'((1 << gj) - KLOW))
                     ^ KBIT;
             end
         end
@@ -459,7 +459,7 @@ module sfu_unit #(
     logic [5:0][WORD_W-1:0] f_shsel;
     generate
     for (gj = 0; gj < 6; gj++) begin : g_shsel
-        assign f_shsel[gj] = {WORD_W{d_shb[gj]}}
+        assign f_shsel[gj] = {WORD_W{face_pd.shb[gj]}}
                            ^ ({WORD_W{f_clz}} & f_shdlt[gj]);
     end
     endgenerate
@@ -517,17 +517,17 @@ module sfu_unit #(
             op_ovf_sub_q   <= f_ovf_sub;
             // Derived constants ride in unqualified: under a TLOOKUP they are dead
             // (invariant 4).
-            op_bunsg_q     <= d_bunsg;
-            op_fin_q       <= d_fin;
+            op_bunsg_q     <= face_pd.bunsg;
+            op_fin_q       <= face_pd.fin;
             op_shsel_q     <= f_shsel;
-            op_fmask_q     <= d_fmask;
+            op_fmask_q     <= face_pd.fmask;
             // Cleared for a raw op, so the S2 addend is zero and the raw address rides the
             // base mux.
-            op_kmask_q     <= f_raw ? 16'd0 : d_kmask;
-            op_l2h_oh_q    <= d_l2h_oh;
-            op_boundm1_q   <= d_boundm1;
-            op_phase_q     <= {d_aux, 14'b0};
-            op_tbase_q     <= d_tbase;
+            op_kmask_q     <= f_raw ? 16'd0 : face_pd.kmask;
+            op_l2h_oh_q    <= face_pd.l2h_oh;
+            op_boundm1_q   <= face_pd.boundm1;
+            op_phase_q     <= {face_pd.aux, 14'b0};
+            op_tbase_q     <= face_pd.tbase;
             op_rawbase_q   <= f_rawbase;
         end
     end
@@ -542,7 +542,7 @@ module sfu_unit #(
             4'd13:   isat_hi = 5'd7;
             4'd14:   isat_hi = 5'd3;
             4'd15:   isat_hi = 5'd1;
-            default: isat_hi = 5'd18;
+            default: isat_hi = EXP_IMAX;
         endcase
     end
 
@@ -637,7 +637,7 @@ module sfu_unit #(
         feed_sel  = take ? dp_rs1_q[0 +: GRP_DATA_W] : sh_q[0];
     end
 
-    // no-reset: consumed during S0 only, qualified by v0_q (reset).
+    // no-reset: consumed during S0 only, qualified by v_q[0] (reset).
     logic [GRP_DATA_W-1:0] sel_q;
     always_ff @(posedge clk) begin
         if (!wb_stall_q && feed_v) begin
@@ -647,37 +647,19 @@ module sfu_unit #(
 
     // ==== Shadow valid pipe (S0..S6) ========================================
 
-    // Seven valids for eight lane stages: S7's valid is col_en_x_q.
-    logic v0_q;
-    logic v1_q;
-    logic v2_q;
-    logic v3_q;
-    logic v4_q;
-    logic v5_q;
-    logic v6_q;
+    // v_q[k] is stage Sk's valid; S7's valid is col_en_x_q.
+    logic [6:0] v_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            v0_q <= 1'b0;
-            v1_q <= 1'b0;
-            v2_q <= 1'b0;
-            v3_q <= 1'b0;
-            v4_q <= 1'b0;
-            v5_q <= 1'b0;
-            v6_q <= 1'b0;
+            v_q <= '0;
         end else if (!wb_stall_q) begin
-            v0_q <= feed_v;
-            v1_q <= v0_q;
-            v2_q <= v1_q;
-            v3_q <= v2_q;
-            v4_q <= v3_q;
-            v5_q <= v4_q;
-            v6_q <= v5_q;
+            v_q <= {v_q[5:0], feed_v};
         end
     end
 
     // The completing flag, delayed to S6: one stage ahead of the results, because the S7
-    // enables are registered off v6_q.
-    // no-reset (pipe_delay): qualified by v6_q (reset) at the only consumer.
+    // enables are registered off v_q[6].
+    // no-reset (pipe_delay): qualified by v_q[6] (reset) at the only consumer.
     logic s6_last;
     pipe_delay #(
         .WIDTH (1),
@@ -700,9 +682,9 @@ module sfu_unit #(
             col_last_q <= 1'b0;
         end else if (!wb_stall_q) begin
             for (int unsigned g = 0; g < GROUPS; g++) begin
-                col_en_x_q[g] <= {NUM_LANES{v6_q}};
+                col_en_x_q[g] <= {NUM_LANES{v_q[6]}};
             end
-            col_last_q <= v6_q && s6_last;
+            col_last_q <= v_q[6] && s6_last;
         end
     end
 
@@ -716,7 +698,6 @@ module sfu_unit #(
     logic [NUM_LANES-1:0][WORD_W-1:0] lane_res;
     logic [NUM_LANES-1:0]             lane_unused;
 
-    // genvars declared ahead of the generate region (rtl_coding_standard.md pinned subset).
     genvar gl;
     genvar gb;
     generate
@@ -752,10 +733,10 @@ module sfu_unit #(
         logic        s0_ibig;
         logic [4:0]  s0_isat;
         assign s0_hi   = |x[WORD_W-1:16];
-        assign s0_u16  = s0_hi ? 16'hFFFF : x[15:0];
+        assign s0_u16  = s0_hi ? '1 : x[15:0];
         assign s0_ish  = 5'(x[15:0] >> op_fin_q);
         assign s0_ibig = ({1'b0, x[15:0]} >= i18_thr);
-        assign s0_isat = s0_hi ? isat_hi : (s0_ibig ? 5'd18 : s0_ish);
+        assign s0_isat = s0_hi ? isat_hi : (s0_ibig ? EXP_IMAX : s0_ish);
 
         // WRAP: the phase add, the quarter-wave fold and the exact quarter-point saturation.
         // The saturation flag is qualified by the mode because every lane computes the fold.
@@ -767,10 +748,10 @@ module sfu_unit #(
         logic        s0_qneg;
         assign s0_p16  = x[15:0] + op_phase_q;
         assign s0_r14  = s0_p16[13:0];
-        assign s0_t15  = s0_p16[14] ? (15'h4000 - {1'b0, s0_r14})
+        assign s0_t15  = s0_p16[14] ? (WRAP_ONE[14:0] - {1'b0, s0_r14})
                                     : {1'b0, s0_r14};
         assign s0_sat  = op_wrap_q && s0_t15[14];
-        assign s0_t14  = s0_t15[14] ? 14'h3FFF : s0_t15[13:0];
+        assign s0_t14  = s0_t15[14] ? '1 : s0_t15[13:0];
         assign s0_qneg = s0_p16[15];
 
         // The leading-one one-hot by prefix NOR. Bit 0 also takes u == 0, so the vector is
@@ -827,7 +808,7 @@ module sfu_unit #(
         assign s0_raddr = x[TBL_ADDR_W-1:0] + op_rawbase_q;
 
         // The p0 rank: the S1 funnel's operands and the POST shift amount's ingredients.
-        // no-reset: consumed during S1 only, qualified by v1_q (reset).
+        // no-reset: consumed during S1 only, qualified by v_q[1] (reset).
         logic [WORD_W-1:0]     p0_src_q;
         logic [5:0]            p0_sh_q;
         logic [TBL_ADDR_W-1:0] p0_raddr_q;
@@ -846,7 +827,7 @@ module sfu_unit #(
         end
 
         // The S0 sideband, delayed to S6 where the POST arms consume it.
-        // no-reset (pipe_delay): qualified by v6_q (reset) at the consumer.
+        // no-reset (pipe_delay): qualified by v_q[6] (reset) at the consumer.
         logic [SB_W-1:0] sb_in;
         logic [SB_W-1:0] sb_out;
         assign sb_in = {s0_xa, s0_neg, s0_over, s0_sat, s0_qneg};
@@ -889,7 +870,7 @@ module sfu_unit #(
         assign s1_base = op_raw_q ? p0_raddr_q : op_tbase_q;
 
         // no-reset: consumed during S2 only, where the table RAM's read is
-        // enabled by v2_q (reset).
+        // enabled by v_q[2] (reset).
         logic [TBL_ADDR_W-1:0] p1_base_q;
         logic [TBL_ADDR_W-1:0] p1_k_q;
         always_ff @(posedge clk) begin
@@ -900,7 +881,7 @@ module sfu_unit #(
         end
 
         // The fraction rides to S4, where the DSP operand bank consumes it.
-        // no-reset (pipe_delay): qualified by v4_q (reset) at the consumer.
+        // no-reset (pipe_delay): qualified by v_q[4] (reset) at the consumer.
         logic [15:0] s4_f16;
         pipe_delay #(
             .WIDTH (16),
@@ -919,7 +900,7 @@ module sfu_unit #(
                                  : {1'b0, p0_e_q};
 
         // The S1 sideband, delayed to S6 (one stage shallower than the S0 sideband).
-        // no-reset (pipe_delay): qualified by v6_q (reset) at the consumer.
+        // no-reset (pipe_delay): qualified by v_q[6] (reset) at the consumer.
         logic [RB_W-1:0] rb_in;
         logic [RB_W-1:0] rb_out;
         assign rb_in = {s1_r, p0_e_q};
@@ -954,12 +935,12 @@ module sfu_unit #(
             .wen     (tbl_wen),
             .waddr   (tbl_waddr),
             .wdata   (ld_data_q),
-            .ren     (v2_q && !wb_stall_q),
+            .ren     (v_q[2] && !wb_stall_q),
             .raddr   (s2_addr),
             .rdata_q (tbl_rdata)
         );
 
-        // no-reset: consumed during S4 only, qualified by v4_q (reset).
+        // no-reset: consumed during S4 only, qualified by v_q[4] (reset).
         logic [WORD_W-1:0] rd_q;
         always_ff @(posedge clk) begin
             if (!wb_stall_q) begin

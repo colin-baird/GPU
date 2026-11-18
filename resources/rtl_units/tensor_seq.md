@@ -13,8 +13,9 @@ two beat counters, two order countdowns, a descriptor register and three short s
 chains (`tmma_take_sr_q`, `done_pipe_q`, `ld_lag_q`).
 
 **Admitted-op view in** (`str_valid`, `str_cmd`, slots, `str_ready_next3`): REGISTERED
-forward, show-ahead. `str_ready_next3` is the start gate `TENSOR_RD_LEAD` cycles early.
-`str_queued` is `str_valid` without `tensor_stage`'s same-cycle head bypass.
+forward, show-ahead, except that for an op on `tensor_stage`'s same-cycle head bypass
+`str_valid` is its admission cone (the data are still flops). `str_ready_next3` is the
+start gate `TENSOR_RD_LEAD` cycles early. `str_queued` is `str_valid` without the bypass.
 
 **`str_take`** (COMBINATIONAL backward): pops the admitted head, on the op's take cycle.
 
@@ -33,7 +34,8 @@ is the only driver of those read ports and drives them on beat cycles alone, so
 start order, at most one per cycle, plus the separate `desc_done_q` wire.
 
 **`start_gap`** (COMBINATIONAL backward, to `tensor_stage`'s scratchpad request
-condition): high while a taken op has not passed its start cycle.
+condition): high on [take, S] of a TMMA or a queued `TMEMZ`; never for a `TMEMLD`,
+whose take is its S (per class under Why this shape).
 
 **Freeze**: every register is enabled by `!stall`; `str_take` and the read enables are
 gated by it. The whole schedule runs in logical time, so a frozen cycle re-evaluates
@@ -67,9 +69,10 @@ chain point, when the drain presents its write.
 | TMEMLD | scratchpad port; first burst read on the take cycle | S | S |
 
 A `TMEMZ`'s residual lead r is `comp_cnt_q` on its commit cycle, at most `TENSOR_RD_LEAD`.
-r is the whole lead when the op has waited at the head, and 0 when it only just became the
-head: a `TMEMZ` accepted at A reaches the head at A+1, commits there with r = 0, drives its
-row write at A+2 and has it presented at A+3. The clamp delays the commit, never S.
+r is the whole lead when the op has waited at the head, smaller when it became the head
+later than S - `TENSOR_RD_LEAD`, and 0 when it became the head at or after its order bound:
+a `TMEMZ` accepted at A by an idle unit reaches the head at A+1, commits there with r = 0,
+drives its row write at A+2 and has it presented at A+3. The clamp delays the commit, never S.
 
 **Index and data.** An index driven at X is on the read port at X + `TENSOR_RD_LEAD`:
 
@@ -111,7 +114,10 @@ Named properties are in `rtl/formal/tensor_seq_sva.sv`.
 1. **One commit per op.** The head advances only on the take, so `tmma_pend` blocks a
    second commit during a TMMA's lead. At the shipped geometry the countdowns already
    exclude it (`CAD_LOAD` is far above the lead); `tmma_pend` makes it hold for any DIM.
-   Checked by `p_no_double_take`.
+   `p_no_double_take` checks that no command word is taken twice in a row; a second TMMA
+   commit inside the lead takes the op behind, which that property misses, but it breaks
+   `p_w_row_in_order` and `p_desc_tracks_commit`. The TB and SVA run at DIM = 16 only, so
+   the `tmma_pend` arm itself is unchecked.
 2. **A TMMA takes exactly `TENSOR_RD_LEAD` after its commit.** Checked by
    `p_tmma_take_at_lead`, `p_tmma_take_is_due`.
 3. **A `TMEMLD` takes only under the grant.** Checked by `p_tmemld_take_owns_port`.
@@ -124,8 +130,10 @@ Named properties are in `rtl/formal/tensor_seq_sva.sv`.
    commit and its chain point comes r + 1 cycles later. Holding the descriptor back to C
    would collide with the descriptor of a TMMA behind it when r = 1. A TMMA's completion
    and a move's never coincide, because a move after a TMMA starts no earlier than the
-   TMMA's C, and a TMMA after a move completes `TENSOR_TMMA_LAT` after its own start. Checked by
-   `p_desc_tracks_commit`, `p_desc_payload`, `p_done_needs_move`, `p_done_deadline`.
+   TMMA's C, and a TMMA after a move completes `TENSOR_TMMA_LAT` after its own start. The
+   descriptor stream and the done stream are checked by `p_desc_tracks_commit`,
+   `p_desc_payload`, `p_done_needs_move`, `p_done_deadline`. The TMMA/move non-coincidence
+   is unchecked here (`tensor_drain`'s `p_done_no_merge` asserts it on the drain's input).
 6. **Overlapping move arms are safe.** Two arms in one cycle would mean two equal chain
    points, and the schedule is strictly ordered. Only a `TMEMZ` injects into
    `done_pipe_q`: injection needs a nonzero `comp_cnt_q`, and a `TMEMLD` commits only at
@@ -156,8 +164,9 @@ request and acquire the grant early, and since its start gate is the grant, star
 - The window includes S. The model's start cursor is a committed count: an op pushed onto
   `scheduled_` during S is reported only from S+1, so on S the model still names the
   starting op.
-- TMMA: the window is {S}, which is `tmma_take`. It matters because on that cycle the
-  admit queue can empty and the head bypass can present the op behind the TMMA.
+- TMMA: the window is {S}, which is `tmma_take`. On that cycle `tensor_stage`'s `TMEMLD`
+  clause reads its admit-queue head flop, which still holds the TMMA, so the term does not
+  change the request.
 - TMEMZ: the window is [X, S] for commit X = S - r. The commit term covers X, and
   `|done_pipe_q` covers [X+1, S]. The commit term reads `str_queued`, not `str_valid`. A
   `TMEMZ` taken through the head bypass needs no report, because on that cycle the op at
@@ -165,8 +174,8 @@ request and acquire the grant early, and since its start gate is the grant, star
   on the queued flop keeps the request condition off `tensor_stage`'s live admit cone.
 - TMEMLD: excluded. It takes at its own S, and on that cycle the model still names the
   `TMEMLD`, so the request must stay asserted: its burst drives the port then.
-  Suppressing it would release ownership on the burst cycle. This is also why the
-  `TMEMLD` arm delay rides its own `ld_lag_q` and not `done_pipe_q`.
+  Suppressing it would release ownership on the burst cycle. The `TMEMLD` arm delay rides
+  its own `ld_lag_q`, so `done_pipe_q`, and with it `start_gap`, carries `TMEMZ` arms only.
 - No `tick_en` term. `start_gap` is a level, as `tensor_stage`'s `smem_req` is. Its
   inputs all hold through a freeze, so it holds too. Gating it would drop it on frozen
   cycles and let the suppressed request reappear mid-freeze. That is harmless to state,

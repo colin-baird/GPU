@@ -4,6 +4,19 @@
 
 namespace gpu_sim {
 
+namespace {
+
+void stamp_mshr_event(CacheMshrTraceEvent& ev, const MSHREntry& entry) {
+    ev.valid = true;
+    ev.warp_id = entry.warp_id;
+    ev.line_addr = entry.cache_line_addr;
+    ev.is_store = entry.is_store;
+    ev.pc = entry.pc;
+    ev.raw_instruction = entry.raw_instruction;
+}
+
+} // namespace
+
 L1Cache::L1Cache(uint32_t cache_size, uint32_t line_size, uint32_t num_mshrs,
                  uint32_t write_buffer_depth,
                  ExternalMemoryInterface& mem_if,
@@ -311,12 +324,7 @@ void L1Cache::commit_miss_alloc() {
     const int mshr_idx = mshrs_.allocate(act.entry);
 
     auto& miss_ev = last_miss_event_.next_mut();
-    miss_ev.valid = true;
-    miss_ev.warp_id = act.entry.warp_id;
-    miss_ev.line_addr = act.entry.cache_line_addr;
-    miss_ev.is_store = act.entry.is_store;
-    miss_ev.pc = act.entry.pc;
-    miss_ev.raw_instruction = act.entry.raw_instruction;
+    stamp_mshr_event(miss_ev, act.entry);
     miss_ev.merged_secondary = act.merged_secondary;
 
     if (act.merged_secondary) {
@@ -644,12 +652,7 @@ void L1Cache::grant_fill_install() {
     if (tags[set].valid && tags[set].pinned && tags[set].tag != new_tag) {
         stats_.line_pin_stall_cycles++;
         auto& fill_ev = last_fill_event_.next_mut();
-        fill_ev.valid = true;
-        fill_ev.warp_id = mshr.warp_id;
-        fill_ev.line_addr = mshr.cache_line_addr;
-        fill_ev.is_store = mshr.is_store;
-        fill_ev.pc = mshr.pc;
-        fill_ev.raw_instruction = mshr.raw_instruction;
+        stamp_mshr_event(fill_ev, mshr);
         fill_ev.chain_length_at_fill = 0;
         fill_ev.deferred = true;
         return;
@@ -684,12 +687,7 @@ void L1Cache::grant_fill_install() {
     pf.granted = true;
 
     auto& fill_ev = last_fill_event_.next_mut();
-    fill_ev.valid = true;
-    fill_ev.warp_id = mshr.warp_id;
-    fill_ev.line_addr = mshr.cache_line_addr;
-    fill_ev.is_store = mshr.is_store;
-    fill_ev.pc = mshr.pc;
-    fill_ev.raw_instruction = mshr.raw_instruction;
+    stamp_mshr_event(fill_ev, mshr);
     fill_ev.chain_length_at_fill = chain_length;
 }
 
@@ -797,13 +795,7 @@ void L1Cache::drain_chain_head() {
 
         if (cand.is_secondary) {
             stats_.secondary_drain_cycles++;
-            auto& drain_ev = last_drain_event_.next_mut();
-            drain_ev.valid = true;
-            drain_ev.warp_id = cand.warp_id;
-            drain_ev.line_addr = line_addr;
-            drain_ev.is_store = cand.is_store;
-            drain_ev.pc = cand.pc;
-            drain_ev.raw_instruction = cand.raw_instruction;
+            stamp_mshr_event(last_drain_event_.next_mut(), cand);
         }
         // Released at the drain's grant: presented next cycle
         // (L1_MSHR_RELEASE_LAG_CYCLES), with the pin clear for a chain's last member.
@@ -835,8 +827,8 @@ void L1Cache::drain_write_buffer() {
 }
 
 void L1Cache::evaluate() {
-    // Seed in place; load_cmd_, store_cmd_ and attempt_outcome_ are PulseRegs,
-    // which clear at commit.
+    seed_all();
+    mshrs_.seed_next();
     stalled_.reset();
     stall_reason_.reset();
     fill_installed_set_.reset();
@@ -844,42 +836,6 @@ void L1Cache::evaluate() {
     pin_cleared_line_.reset();
     read_holds_port_.reset();
     fill_taken_.reset();
-    // Trace events default to not-valid; the other fields are dead then. Each
-    // clear is guarded on the flag being set, because next_mut() marks the
-    // register dirty and would defeat the dirty-flag skip (reg.h); when the flag
-    // is already clear, staged and committed values are identical.
-    last_miss_event_.seed();
-    if (last_miss_event_.next().valid) {
-        last_miss_event_.next_mut().valid = false;
-    }
-    last_fill_event_.seed();
-    if (last_fill_event_.next().valid || last_fill_event_.next().deferred) {
-        auto& fill_ev = last_fill_event_.next_mut();
-        fill_ev.valid = false;
-        fill_ev.deferred = false;
-    }
-    last_drain_event_.seed();
-    if (last_drain_event_.next().valid) {
-        last_drain_event_.next_mut().valid = false;
-    }
-    last_pin_stall_event_.seed();
-    if (last_pin_stall_event_.next().valid) {
-        last_pin_stall_event_.next_mut().valid = false;
-    }
-    pending_fill_.seed();
-    tags_.seed();
-    mshrs_.seed_next();
-    line_port_beats_left_.seed();
-    pending_applies_.seed();
-    writer_row_.seed();
-    writer_block_left_.seed();
-    client_act_.seed();
-    client_hold_left_.seed();
-    pending_release_.seed();
-    read_queue_.seed();
-    read_screen_valid_.seed();
-    read_screen_match_.seed();
-    miss_act_.seed();
 
     // Age the client face's cadence hold before anything reads it.
     if (client_hold_left_.current() > 0) {

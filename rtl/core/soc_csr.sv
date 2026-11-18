@@ -21,7 +21,7 @@
 //   status, bridge, host-window and panic planes
 //                        in from soc_top's outbound pipes, the bridges and host_data_bridge.
 //
-// Parameters: NUM_WARPS <= 32 and NUM_SMS * NUM_CHANNELS * 2 <= 64 (elaboration guards).
+// Parameters: NUM_WARPS <= 32, NUM_SMS*NUM_CHANNELS*2 <= 64, 2*NUM_CHANNELS <= 2**BASE_W (guarded).
 //
 // States (§6.2, §6.6):
 //   IDLE --START--> PRELOAD --> LAUNCH --> RUNNING --quiet--> DONE --START--> RELAUNCH
@@ -171,6 +171,30 @@ module soc_csr #(
     localparam logic [QTO_W-1:0]    QTO_LAST    = QUIESCE_TIMEOUT[QTO_W-1:0];
     localparam logic [QTO_W-1:0]    QTO_ONE     = {{(QTO_W-1){1'b0}}, 1'b1};
 
+    localparam logic [11:0] REG_CTRL        = 12'h000;
+    localparam logic [11:0] REG_STATUS      = 12'h004;
+    localparam logic [11:0] REG_NUM_WARPS   = 12'h008;
+    localparam logic [11:0] REG_START_PC    = 12'h00C;
+    localparam logic [11:0] REG_ARG0        = 12'h020;
+    localparam logic [11:0] REG_ARG1        = 12'h024;
+    localparam logic [11:0] REG_ARG2        = 12'h028;
+    localparam logic [11:0] REG_ARG3        = 12'h02C;
+    localparam logic [11:0] REG_ARG4        = 12'h030;
+    localparam logic [11:0] REG_ARG5        = 12'h034;
+    localparam logic [11:0] REG_PANIC_SM    = 12'h040;
+    localparam logic [11:0] REG_PANIC_WARP  = 12'h044;
+    localparam logic [11:0] REG_PANIC_PC    = 12'h048;
+    localparam logic [11:0] REG_PANIC_CAUSE = 12'h04C;
+    localparam logic [11:0] REG_GBAR_READY  = 12'h060;
+    localparam logic [11:0] REG_GBAR_CYCLES = 12'h064;
+    localparam logic [11:0] REG_CYCLE_LO    = 12'h068;
+    localparam logic [11:0] REG_CYCLE_HI    = 12'h06C;
+    localparam logic [11:0] REG_ID          = 12'h070;
+    localparam logic [11:0] REG_GEOM0       = 12'h074;
+    localparam logic [11:0] REG_GEOM1       = 12'h078;
+    localparam logic [11:0] REG_GEOM2       = 12'h07C;
+    localparam logic [3:0]  REG_SLICE_PAGE  = 4'h1;
+
     localparam logic [31:0] IDENT = 32'h4632_4743;   // "F2GC"
     localparam logic [31:0] GEOM0 = {LANES[7:0], NUM_CHANNELS[7:0],
                                      NUM_WARPS[7:0], NUM_SMS[7:0]};
@@ -185,6 +209,7 @@ module soc_csr #(
 
     localparam int BAD_WARPS  = (NUM_WARPS > 32) ? 1 : 0;
     localparam int BAD_SLICES = (SLICE_REGS > 64) ? 1 : 0;
+    localparam int BAD_IDENT  = (((2 * NUM_CHANNELS - 1) >> BASE_W) != 0) ? 1 : 0;
     generate
     if (BAD_WARPS != 0) begin : g_warps_guard
         // NUM_WARPS CSR and lch mask live in one 32-bit register.
@@ -193,6 +218,9 @@ module soc_csr #(
     if (BAD_SLICES != 0) begin : g_slice_guard
         // The slice window is 0x100..0x1FC — 64 word registers.
         $error("soc_csr: NUM_SMS*NUM_CHANNELS*2 slice registers must fit 64");
+    end
+    if (BAD_IDENT != 0) begin : g_ident_guard
+        $error("soc_csr: the identity slice map's bases (up to 2*NUM_CHANNELS-1) must fit BASE_W");
     end
     endgenerate
 
@@ -535,8 +563,7 @@ module soc_csr #(
     assign host_allow  = (state_q == CS_IDLE) || (state_q == CS_DONE) ||
                          (state_q == CS_PANICKED);
 
-    // The flat slice file restored to its (sm, channel, half) structure by
-    // elaboration constants.
+    // The flat slice file in its (sm, channel, half) structure.
     genvar gr;
     generate
     for (gr = 0; gr < SLICE_REGS; gr++) begin : g_slice_map
@@ -571,10 +598,10 @@ module soc_csr #(
     logic wr_is_ctrl;
     logic wr_is_cfg;
     logic wr_is_slice;
-    assign wr_is_ctrl  = (aw_addr_q == 12'h000);
-    assign wr_is_cfg   = (aw_addr_q == 12'h008) || (aw_addr_q == 12'h00C) ||
-                         ((aw_addr_q >= 12'h020) && (aw_addr_q <= 12'h034));
-    assign wr_is_slice = (aw_addr_q[11:8] == 4'h1) &&
+    assign wr_is_ctrl  = (aw_addr_q == REG_CTRL);
+    assign wr_is_cfg   = (aw_addr_q == REG_NUM_WARPS) || (aw_addr_q == REG_START_PC) ||
+                         ((aw_addr_q >= REG_ARG0) && (aw_addr_q <= REG_ARG5));
+    assign wr_is_slice = (aw_addr_q[11:8] == REG_SLICE_PAGE) &&
                          ({26'd0, aw_addr_q[7:2]} < SLICE_REGS[31:0]);
 
     // The config-write gate: the launch registers are writable while the
@@ -606,29 +633,29 @@ module soc_csr #(
     always_comb begin
         rd_mux = '0;
         case (s_araddr)
-            12'h004: rd_mux = status_w;
-            12'h008: rd_mux = num_warps_q;
-            12'h00C: rd_mux = start_pc_q;
-            12'h020: rd_mux = args_q[0];
-            12'h024: rd_mux = args_q[1];
-            12'h028: rd_mux = args_q[2];
-            12'h02C: rd_mux = args_q[3];
-            12'h030: rd_mux = args_q[4];
-            12'h034: rd_mux = args_q[5];
-            12'h040: rd_mux = {24'd0, panic_sm_q};
-            12'h044: rd_mux[WARP_W-1:0] = panic_warp_q;
-            12'h048: rd_mux = panic_pc_q;
-            12'h04C: rd_mux = {28'd0, panic_cause_q};
-            12'h060: rd_mux[NUM_SMS-1:0] = gbar_ready_q;
-            12'h064: rd_mux = gbar_cycles_q;
-            12'h068: rd_mux = cycles_q[31:0];
-            12'h06C: rd_mux = cycles_q[63:32];
-            12'h070: rd_mux = IDENT;
-            12'h074: rd_mux = GEOM0;
-            12'h078: rd_mux = GEOM1;
-            12'h07C: rd_mux = GEOM2;
+            REG_STATUS:      rd_mux = status_w;
+            REG_NUM_WARPS:   rd_mux = num_warps_q;
+            REG_START_PC:    rd_mux = start_pc_q;
+            REG_ARG0:        rd_mux = args_q[0];
+            REG_ARG1:        rd_mux = args_q[1];
+            REG_ARG2:        rd_mux = args_q[2];
+            REG_ARG3:        rd_mux = args_q[3];
+            REG_ARG4:        rd_mux = args_q[4];
+            REG_ARG5:        rd_mux = args_q[5];
+            REG_PANIC_SM:    rd_mux = {24'd0, panic_sm_q};
+            REG_PANIC_WARP:  rd_mux[WARP_W-1:0] = panic_warp_q;
+            REG_PANIC_PC:    rd_mux = panic_pc_q;
+            REG_PANIC_CAUSE: rd_mux = {28'd0, panic_cause_q};
+            REG_GBAR_READY:  rd_mux[NUM_SMS-1:0] = gbar_ready_q;
+            REG_GBAR_CYCLES: rd_mux = gbar_cycles_q;
+            REG_CYCLE_LO:    rd_mux = cycles_q[31:0];
+            REG_CYCLE_HI:    rd_mux = cycles_q[63:32];
+            REG_ID:          rd_mux = IDENT;
+            REG_GEOM0:       rd_mux = GEOM0;
+            REG_GEOM1:       rd_mux = GEOM1;
+            REG_GEOM2:       rd_mux = GEOM2;
             default: begin
-                if ((s_araddr[11:8] == 4'h1) &&
+                if ((s_araddr[11:8] == REG_SLICE_PAGE) &&
                     ({26'd0, s_araddr[7:2]} < SLICE_REGS[31:0])) begin
                     rd_mux[BASE_W-1:0] =
                         slice_q[s_araddr[2 +: SLICE_IDX_W]];
@@ -699,14 +726,14 @@ module soc_csr #(
                         cfg_err_q <= 1'b1;       // config write while busy
                     end else begin
                         case (aw_addr_q)
-                            12'h008: num_warps_q <= w_data_q;
-                            12'h00C: start_pc_q  <= w_data_q;
-                            12'h020: args_q[0]   <= w_data_q;
-                            12'h024: args_q[1]   <= w_data_q;
-                            12'h028: args_q[2]   <= w_data_q;
-                            12'h02C: args_q[3]   <= w_data_q;
-                            12'h030: args_q[4]   <= w_data_q;
-                            12'h034: args_q[5]   <= w_data_q;
+                            REG_NUM_WARPS: num_warps_q <= w_data_q;
+                            REG_START_PC:  start_pc_q  <= w_data_q;
+                            REG_ARG0:      args_q[0]   <= w_data_q;
+                            REG_ARG1:      args_q[1]   <= w_data_q;
+                            REG_ARG2:      args_q[2]   <= w_data_q;
+                            REG_ARG3:      args_q[3]   <= w_data_q;
+                            REG_ARG4:      args_q[4]   <= w_data_q;
+                            REG_ARG5:      args_q[5]   <= w_data_q;
                             default: begin
                                 // Guarded: an UNALIGNED address inside the
                                 // cfg range also reaches this arm, and must

@@ -257,6 +257,15 @@ private:
     uint64_t compute_stage_fill_ready(uint64_t decide,
                                       uint32_t fetch_cycles) const;
 
+    bool step_smem_grant(uint64_t now);
+    std::optional<FillEntry> decide_fill(uint64_t now);
+    void schedule_next(uint64_t now, const std::optional<FillEntry>& staged_fill);
+    void detect_completion(uint64_t now);
+    void capture_smem_handshake(uint64_t now, bool needs_smem_now) const;
+    void capture_smem_reads(uint64_t now) const;
+    void capture_tmem_write(uint64_t now) const;
+    void capture_completion(uint64_t now, const TensorOp& done) const;
+
     uint32_t array_dim_;   // config (tensor_array_dim)
     uint32_t mac_pipeline_depth_;  // config (tensor_mac_pipeline_depth)
     uint32_t array_input_stage_depth_;  // config (tensor_array_input_stage_depth)

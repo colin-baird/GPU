@@ -26,9 +26,9 @@
   `fd_warp_q` / `fd_pc_q`; the word is `instr_mem`'s `rdata_q`. `fd_live`
   (COMBINATIONAL) is `fd_valid_q` with every doom masked; decode gates its rank
   load on it.
-- **No writeback-stall input.** §4.2: the front end is not frozen by the §4.7
-  stall and applies a flush on the first cycle; a frozen front end would drop
-  the redirect apply of a branch resolving into a stalled cycle.
+- **No writeback-stall input.** §4.2: the front end is outside the §4.7 freeze;
+  a redirect registered on the branch's first resolve cycle is applied on the
+  next, frozen or not. A frozen front end would drop that apply.
 - **No fault port.** A wrong-path or past-the-end PC is speculation (§4.2,
   §4.8.4); `instr_mem` aliases it within the image, and an illegal word on the
   committed path panics at issue (§4.8).
@@ -44,7 +44,7 @@ Every cycle runs three ranks.
   The next cycle `arr_taken` qualifies that bit with `arr_valid_q`, the target
   is formed from `arr_pc_q`, and `nxt_q` takes it on a taken verdict.
 - **Precompute.** `elig_d` and `pblk_d` for the next cycle from committed
-  state, this cycle's pick and the pointer's next value.
+  state, this cycle's pop and pick, and the pointer's next value.
 
 A taken word standing in the fetch register at cycle A whose warp is picked at
 A and again at A+1 produces two dead words; the target is fetched at A+2. A
@@ -52,24 +52,24 @@ warp not re-picked until A+2 produces none.
 
 A redirect or retirement standing at cycle R is applied at R; the doom window
 covers R and R+1.
+
 ## Invariants
 
-1. **Eligibility is exact.** `elig_q[w]` is residency AND
-   `S[w] < IB_DEPTH`, with `S = size + inflight` (§4.2). Checked by
-   `p_elig_matches_the_gate` (`rtl/formal/fetch_unit_sva.sv`), which checks the
-   threshold arithmetic; the conservation argument below is exercised by the
-   L1 suite's enrollment ledger (`rtl/tb/fetch_unit_l1/`).
+1. **Eligibility is exact.** `elig_q[w]` is residency AND `S[w] < IB_DEPTH`, with
+   `S = size + inflight` (§4.2). `p_elig_matches_the_gate` (`rtl/formal/fetch_unit_sva.sv`)
+   checks the threshold arithmetic; the conservation argument below is unchecked here (the
+   L1 suite drives the decode faces as free pins; `tb_frontend_cluster.cpp` runs the gate
+   against the real decode rank and buffer, without `busy_q`).
 2. **The pick is one-hot or zero.** `p_pick_onehot0`, `p_pick_matches_the_scan`.
 3. **`fd_oh_q` is non-zero exactly while `fd_valid_q`.** `p_fd_onehot_is_its_binary_twin`.
-4. **The raw direction bit equals the predictor map on the captured word.**
-   `p_taken_bit_matches_the_word`; a divergence would send the PC file
-   somewhere the exported verdict never claimed.
-5. **A doomed word is never enrolled.** `p_transient_dooms_its_word`, `p_stale_pick_word_is_not_live`.
-6. **A word's arrival writes the PC file once.** `arr_valid_q` takes
+4. **The raw direction bit equals the predictor map on the captured word.** Checked by
+   `p_taken_bit_matches_the_word`; a divergence would steer the PC file off the exported verdict.
+5. **A doomed word is never enrolled.** Transient doom: `p_transient_dooms_its_word`,
+   `p_stale_pick_word_is_not_live`; squash: the L1 suite's enrollment ledger.
+6. **A word's arrival writes the PC file at most once.** `arr_valid_q` takes
    `fd_live && fd_new_q`; a held word re-arriving would revert a sequential
    increment issued behind it. `p_verdict_inert_without_a_new_live_word`.
-7. **Residency agrees with the scheduler's from a launch onward.** Unchecked;
-   see "Two residency planes".
+7. **Residency agrees with the scheduler's from a launch onward, retirements aside.** Unchecked.
 
 ### The maintained quantity
 
@@ -176,7 +176,7 @@ standing word is itself spec-doomed its `arr_valid_q` is clear, so only
 - **`im_ren = !hold`, not `fetch_go`.** The read enable shares the address's
   budget, so the pick's "anything won" reduction stays out of it. A read
   accepted with nothing picked lands a word `fd_valid_q` marks absent, and the
-  word it overwrites was either taken by decode or doomed.
+  word it overwrites was taken by decode, doomed, or itself marked absent.
 - **The hold is guarded by `fd_live`.** An empty or doomed fetch register is
   refilled under `busy_q`; holding it would cost a fetch slot on every bubble
   that coincides with a decode stall. The round-robin pointer advances under a
@@ -192,9 +192,9 @@ standing word is itself spec-doomed its `arr_valid_q` is clear, so only
 
 `warp_scheduler` keeps its own `active_q`, reset all-active; this unit keeps a
 second, reset all-inactive per §6.6, so nothing is fetched before a launch.
-Both take the same launch and retirement pulses. They apply a launch
-differently: here a launch sets the named warps and leaves the rest; the
-scheduler replaces its plane with `lch_warps`, which keeps an unlaunched warp
-out of §4.9's barrier-release target. They agree because §6.2's launch is a
-whole-kernel operation from idle; a subset launch while a kernel runs would
-make them disagree.
+Both take the same launch pulse; of `opcol`'s retirement face the scheduler takes the
+unfrozen cycle, this unit `frontend_cluster`'s copy a cycle later, frozen or not, so the
+planes differ around a retirement. Here a launch sets the named warps and leaves the rest;
+the scheduler replaces its plane with `lch_warps`, which keeps an unlaunched warp out of
+§4.9's barrier-release target. That agrees because §6.2's launch is a whole-kernel
+operation from idle; a subset launch while a kernel runs would make them disagree.

@@ -42,6 +42,7 @@
 #include "gpu_sim/timing/execution_unit.h"
 #include "gpu_sim/timing/scoreboard.h"
 #include "gpu_sim/timing/writeback_arbiter.h"
+#include "queued_writeback_source.h"
 #include "rv32_encode.h"
 
 #include <array>

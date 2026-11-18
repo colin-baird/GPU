@@ -2,6 +2,7 @@
 
 #include "gpu_sim/timing/pipeline_stage.h"
 #include "gpu_sim/timing/execution_unit.h"
+#include "gpu_sim/timing/operand_collector.h"
 #include "gpu_sim/timing/scoreboard.h"
 #include "gpu_sim/timing/reg.h"
 #include "gpu_sim/stats.h"
@@ -12,15 +13,32 @@ namespace gpu_sim {
 
 class IssueBoundaryTraceWriter;
 
+// A dispatched op's result entry: valid only for a write to a register other than x0, the
+// only kind that reserved a writeback slot at issue.
+inline WritebackEntry make_writeback_entry(const DispatchInput& input, ExecUnit unit,
+                                           uint64_t issue_cycle) {
+    WritebackEntry entry;
+    entry.valid = input.decoded.has_rd && input.decoded.rd != 0;
+    entry.warp_id = input.warp_id;
+    entry.dest_reg = input.decoded.rd;
+    entry.values = input.trace.results;
+    entry.source_unit = unit;
+    entry.pc = input.pc;
+    entry.raw_instruction = input.decoded.raw;
+    entry.issue_cycle = issue_cycle;
+    entry.active_mask = input.trace.active_mask;
+    return entry;
+}
+
 // Writeback arbiter (spec §4.7), mirroring rtl/core/wb_arbiter.sv: grants the single GPRF
 // write port each cycle. The LDST-typed sources (LoadGatherBufferFile, SharedMemoryUnit) are
 // variable latency; ALU, MULTIPLY and SFU present on reserved bitmap slots through their
-// selected face; DivideUnit reserves a worst-case slot and may drain earlier. The tensor
-// orchestrator and copy engine never register here. Priority: one load (first registered
-// wins, the loser holds) > {fixed, due divide} > opportunistic divide. A load displacing a due
-// writeback raises the stall equation, which current_writeback_stalled() presents registered,
-// freezing the domain the next cycle. The port and commit() are outside the freeze. The
-// arbiter runs first in the evaluate sweep for next_busy() and the boundary-capture window.
+// selected face; DivideUnit reserves a worst-case slot and may drain earlier. Priority: one
+// load (first registered wins, the loser holds) > {fixed, due divide} > opportunistic divide.
+// A load displacing a due writeback raises the stall equation, which
+// current_writeback_stalled() presents registered, freezing the domain the next cycle. The
+// port and commit() are outside the freeze. The arbiter runs first in the evaluate sweep for
+// next_busy() and the boundary-capture window.
 class WritebackArbiter : public PipelineStage, public RegisteredStage {
 public:
     WritebackArbiter(Scoreboard& scoreboard, Stats& stats);
@@ -42,7 +60,7 @@ public:
     }
     // COMBINATIONAL backward: a grant this cycle, or a source still presenting a result (one
     // produced this cycle, after the arbiter ran). Read by
-    // TimingModel::execution_units_drained(), and through it pipeline_drained().
+    // TimingModel::execution_units_drained().
     bool next_busy() const;
     uint32_t ready_source_count() const;
 
@@ -71,8 +89,7 @@ public:
     void set_sim_cycle(const uint64_t* cycle) { sim_cycle_ = cycle; }
 
 private:
-    // Fixed sources (ALU, MULTIPLY, SFU) whose selected face holds a result; the scheduler's
-    // bitmap keeps it <= 1, asserted in evaluate().
+    // Fixed sources whose selected face holds a result; the scheduler's bitmap keeps it <= 1.
     uint32_t count_fixed_with_result() const;
     // The fixed source with a result on its selected face, or nullptr.
     ExecutionUnit* first_fixed_with_result() const;
@@ -88,10 +105,9 @@ private:
     Reg<std::optional<WritebackEntry>> entry_;
     // This cycle's stall equation: the D input of writeback_stalled_.
     Wire<bool> writeback_stall_event_;
-    // A winner was granted this cycle; read through next_busy().
+    // A grant this cycle; read through next_busy().
     Wire<bool> busy_;
-    // Last cycle's stall equation, latched by the ungated commit(); a silent cycle latches
-    // false (PulseReg).
+    // Last cycle's stall equation; a silent cycle latches false.
     PulseReg<bool> writeback_stalled_;
     // writeback_stalled_ delayed by one cycle.
     Reg<bool> was_frozen_last_cycle_;

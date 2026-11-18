@@ -28,7 +28,7 @@
 //   3. An op with !has_rd or rd == x0 drains normally but never raises fx_valid_q.
 //   4. fx_valid_q is high for exactly one unfrozen cycle per writing op.
 //   5. The skid rank is the result rank one unfrozen edge behind.
-//   6. Panic-drain occupancy (§4.5) is dr_act_q, s1..s3_v_q, fx_valid_q or fxs_valid_q.
+//   6. Panic-drain occupancy (§4.5) is dr_act_q, s_v_q, fx_valid_q or fxs_valid_q.
 module multiply_unit #(
     parameter int unsigned NUM_LANES = 4   // num_multiply_lanes (spec §4.6)
 ) (
@@ -64,6 +64,9 @@ module multiply_unit #(
     localparam int unsigned OPERAND_W  = dispatch_pkg::OPERAND_W;
     localparam int unsigned GROUPS     = LANES / NUM_LANES;
     localparam int unsigned GRP_DATA_W = NUM_LANES * WORD_W;
+    localparam int unsigned EXT_W      = WORD_W + 1;
+    localparam int unsigned PROD_W     = 2 * EXT_W;
+    localparam int unsigned PROD_HI_W  = PROD_W - 2 * WORD_W;
 
     // Drain-cursor start: group 1, since group 0 feeds straight off the face.
     localparam logic [GROUPS-1:0] GRP1_OH = {{(GROUPS-2){1'b0}}, 1'b1, 1'b0};
@@ -113,7 +116,7 @@ module multiply_unit #(
 
     // The op sideband captured at the face.
     // no-reset: consumed only while dr_act_q (reset) drains, and via the
-    // cs1/cs2 ranks qualified by the s1/s2 shadow valids (reset).
+    // cs_q ranks qualified by the s_v_q shadow valids (reset).
     logic                 cap_a_sgn_q;
     logic                 cap_b_sgn_q;
     logic                 cap_high_q;
@@ -179,20 +182,20 @@ module multiply_unit #(
 
     // Each operand is extended into bit 32 per the variant, so one signed 33x33 multiply serves
     // all four products; the 66-bit product's top two bits are unreachable.
-    logic [NUM_LANES*66-1:0] lane_p;
+    logic [NUM_LANES*PROD_W-1:0] lane_p;
     genvar gl;
     generate
     for (gl = 0; gl < NUM_LANES; gl++) begin : g_lane
-        logic [WORD_W-1:0]  a_w;
-        logic [WORD_W-1:0]  b_w;
-        logic signed [32:0] a_ext;
-        logic signed [32:0] b_ext;
+        logic [WORD_W-1:0]       a_w;
+        logic [WORD_W-1:0]       b_w;
+        logic signed [EXT_W-1:0] a_ext;
+        logic signed [EXT_W-1:0] b_ext;
         assign a_w   = feed_a[gl*WORD_W +: WORD_W];
         assign b_w   = feed_b[gl*WORD_W +: WORD_W];
         assign a_ext = {feed_a_sgn && a_w[WORD_W-1], a_w};
         assign b_ext = {feed_b_sgn && b_w[WORD_W-1], b_w};
 
-        logic signed [65:0] p_ext;
+        logic signed [PROD_W-1:0] p_ext;
         prim_mult33_s_p3 u_mult (
             .clk (clk),
             .en  (!wb_stall_q),
@@ -200,84 +203,67 @@ module multiply_unit #(
             .b   (b_ext),
             .p   (p_ext)
         );
-        assign lane_p[gl*66 +: 66] = $unsigned(p_ext);
+        assign lane_p[gl*PROD_W +: PROD_W] = $unsigned(p_ext);
     end
     endgenerate
 
-    // Shadow of the wrapper's three register stages: whether a group sits at each stage, and
-    // the op controls its landing needs (no group identity: the result rank shifts).
-    logic              s1_v_q;
-    logic              s2_v_q;
-    logic              s3_v_q;
+    // Shadow of the wrapper's register stages, bit k for stage k: whether a group sits there,
+    // and the op controls its landing needs (no group identity: the result rank shifts).
+    localparam int unsigned MULT_STAGES = 3;
+
+    logic [MULT_STAGES:1] s_v_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            s1_v_q <= 1'b0;
-            s2_v_q <= 1'b0;
-            s3_v_q <= 1'b0;
+            s_v_q <= '0;
         end else if (!wb_stall_q) begin
-            s1_v_q <= feed_v;
-            s2_v_q <= s1_v_q;
-            s3_v_q <= s2_v_q;
+            s_v_q <= {s_v_q[MULT_STAGES-1:1], feed_v};
         end
     end
 
-    // no-reset: qualified by s1_v_q/s2_v_q/s3_v_q (reset) at every consumer.
-    logic              s1_last_q;
-    logic              s2_last_q;
-    logic              s3_last_q;
-    logic              s1_high_q;
-    logic              s2_high_q;
-    logic              s3_high_q;
+    // no-reset: qualified by s_v_q (reset) at every consumer.
+    logic [MULT_STAGES:1] s_last_q;
+    logic [MULT_STAGES:1] s_high_q;
     always_ff @(posedge clk) begin
         if (!wb_stall_q) begin
-            s1_last_q <= feed_last;
-            s1_high_q <= feed_high;
-            s2_last_q <= s1_last_q;
-            s2_high_q <= s1_high_q;
-            s3_last_q <= s2_last_q;
-            s3_high_q <= s2_high_q;
+            s_last_q <= {s_last_q[MULT_STAGES-1:1], feed_last};
+            s_high_q <= {s_high_q[MULT_STAGES-1:1], feed_high};
         end
     end
 
     // Completing-op sideband, delayed beside the last group; the cap_* rank may be overwritten
     // by the next accept one cycle after the last feed, so it cannot be read at the landing.
-    // no-reset: cs1 is qualified by s1_v_q && s1_last_q, cs2 by
-    // s2_v_q && s2_last_q, cs3 by s3_v_q && s3_last_q (all reset-qualified
-    // shadows).
-    logic [WARP_W-1:0] cs1_warp_q;
-    logic [DEST_W-1:0] cs1_dest_q;
-    logic [LANES-1:0]  cs1_mask_q;
-    logic              cs1_wb_q;
-    logic [WARP_W-1:0] cs2_warp_q;
-    logic [DEST_W-1:0] cs2_dest_q;
-    logic [LANES-1:0]  cs2_mask_q;
-    logic              cs2_wb_q;
-    logic [WARP_W-1:0] cs3_warp_q;
-    logic [DEST_W-1:0] cs3_dest_q;
-    logic [LANES-1:0]  cs3_mask_q;
-    logic              cs3_wb_q;
+    // no-reset: cs_q[k] is read only under s_v_q[k] && s_last_q[k].
+    typedef struct packed {
+        logic [WARP_W-1:0] warp;
+        logic [DEST_W-1:0] dest;
+        logic [LANES-1:0]  mask;
+        logic              wb;
+    } cs_t;
+
+    cs_t cap_cs;
+    assign cap_cs.warp = cap_warp_q;
+    assign cap_cs.dest = cap_dest_q;
+    assign cap_cs.mask = cap_mask_q;
+    assign cap_cs.wb   = cap_wb_q;
+
+    // Flat: yosys mis-elaborates packed struct arrays.
+    localparam int unsigned CS_W = $bits(cap_cs);
+    logic [MULT_STAGES:1][CS_W-1:0] cs_q;
     always_ff @(posedge clk) begin
         if (!wb_stall_q) begin
             if (feed_v && feed_last) begin
-                cs1_warp_q <= cap_warp_q;
-                cs1_dest_q <= cap_dest_q;
-                cs1_mask_q <= cap_mask_q;
-                cs1_wb_q   <= cap_wb_q;
+                cs_q[1] <= cap_cs;
             end
-            if (s1_v_q && s1_last_q) begin
-                cs2_warp_q <= cs1_warp_q;
-                cs2_dest_q <= cs1_dest_q;
-                cs2_mask_q <= cs1_mask_q;
-                cs2_wb_q   <= cs1_wb_q;
-            end
-            if (s2_v_q && s2_last_q) begin
-                cs3_warp_q <= cs2_warp_q;
-                cs3_dest_q <= cs2_dest_q;
-                cs3_mask_q <= cs2_mask_q;
-                cs3_wb_q   <= cs2_wb_q;
+            for (int unsigned k = 2; k <= MULT_STAGES; k++) begin
+                if (s_v_q[k-1] && s_last_q[k-1]) begin
+                    cs_q[k] <= cs_q[k-1];
+                end
             end
         end
     end
+
+    cs_t cs_land;
+    assign cs_land = cs_q[MULT_STAGES];
 
     // ==== COLLECT: the §4.7 FIXED_MUL result rank, end of N+7+g
 
@@ -286,8 +272,8 @@ module multiply_unit #(
     always_comb begin
         for (int unsigned l = 0; l < NUM_LANES; l++) begin
             col_data[l*WORD_W +: WORD_W] =
-                s3_high_q ? lane_p[l*66 + 32 +: WORD_W]
-                          : lane_p[l*66 +: WORD_W];
+                s_high_q[MULT_STAGES] ? lane_p[l*PROD_W + WORD_W +: WORD_W]
+                                      : lane_p[l*PROD_W +: WORD_W];
         end
     end
 
@@ -302,7 +288,7 @@ module multiply_unit #(
             fx_valid_q <= 1'b0;
         end else if (!wb_stall_q) begin
             // High for one unfrozen cycle; an x0-destined op lands data but never raises valid.
-            fx_valid_q <= s3_v_q && s3_last_q && cs3_wb_q;
+            fx_valid_q <= s_v_q[MULT_STAGES] && s_last_q[MULT_STAGES] && cs_land.wb;
         end
     end
 
@@ -311,7 +297,7 @@ module multiply_unit #(
     // so after GROUPS consecutive unfrozen landings group g stands at lane-major position g.
     always_ff @(posedge clk) begin
         if (!wb_stall_q) begin
-            if (s3_v_q) begin
+            if (s_v_q[MULT_STAGES]) begin
                 for (int unsigned g = 0; g < GROUPS; g++) begin
                     if (g == GROUPS - 1) begin
                         fx_data_q[g*GRP_DATA_W +: GRP_DATA_W] <= col_data;
@@ -321,10 +307,10 @@ module multiply_unit #(
                     end
                 end
             end
-            if (s3_v_q && s3_last_q) begin
-                fx_warp_q <= cs3_warp_q;
-                fx_dest_q <= cs3_dest_q;
-                fx_mask_q <= cs3_mask_q;
+            if (s_v_q[MULT_STAGES] && s_last_q[MULT_STAGES]) begin
+                fx_warp_q <= cs_land.warp;
+                fx_dest_q <= cs_land.dest;
+                fx_mask_q <= cs_land.mask;
             end
         end
     end
@@ -382,11 +368,11 @@ module multiply_unit #(
 
     // Unused: rs1/rs2 addresses (the operands arrive as dp_rs1_q/dp_rs2_q), pc, imm and
     // op[9:2] (nothing for MULTIPLY, §4.5), and the unreachable product bits.
-    logic [2*NUM_LANES-1:0] lane_p_hi;
+    logic [PROD_HI_W*NUM_LANES-1:0] lane_p_hi;
     genvar gu;
     generate
     for (gu = 0; gu < NUM_LANES; gu++) begin : g_unused
-        assign lane_p_hi[gu*2 +: 2] = lane_p[gu*66 + 64 +: 2];
+        assign lane_p_hi[gu*PROD_HI_W +: PROD_HI_W] = lane_p[gu*PROD_W + 2*WORD_W +: PROD_HI_W];
     end
     endgenerate
     /* verilator lint_off UNUSEDSIGNAL */

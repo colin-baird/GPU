@@ -3,7 +3,8 @@
 The dual-clock FIFO (`rtl/common/fifo_async.sv`): Gray-coded binary pointers
 crossed through `sync_2ff`, storage in a `prim_ram_sdp_dc` instance, and a
 show-ahead REGISTERED head on the read side. `avl_axi3_bridge` and
-`host_data_bridge` use it for their clock-domain crossings (spec §5.6.2).
+`host_data_bridge` use it for their clock-domain crossings (spec §5.6.2,
+§6.7).
 
 ## Contract
 
@@ -22,11 +23,13 @@ show-ahead REGISTERED head on the read side. `avl_axi3_bridge` and
   and `stall` make it deliberately not port-compatible: substituting a
   single-clock FIFO at a domain boundary is a design error, not a
   parameterization.
-- **Reset.** Each domain resets its own pointers and stages to zero, and
-  `sync_2ff` resets the crossed images to zero. Both sides must be held in
-  reset together before traffic (spec §6.6 resets the whole machine). A
-  one-sided reset misaligns the pointer pair and is not a state this module
-  can detect.
+- **Reset.** Each domain resets its own pointers, `full_q` / `nonempty_q`
+  and valid bits to zero, and `sync_2ff` resets the crossed images to zero;
+  `head_data_q` and the storage read register are not reset (`head_data_q`
+  is read only under `head_valid_q`). Both sides must be held in reset
+  together before traffic. In `cl_core` both resets are the CL's power-on
+  reset: a §6.6 `CTRL.RESET` does not reach the crossings. A one-sided reset
+  misaligns the pointer pair and is not a state this module can detect.
 
 ## Schedule
 
@@ -52,8 +55,9 @@ behind every pop, sustaining one entry per read cycle.
 
 1. **The crossed write pointer feeds exactly one flop, `nonempty_q`.** The
    RAM read enable (the storage wrapper's `WIDTH`-bit read-register enable),
-   the pointer advance and the bus and head valid bits hang off that flop and
-   its registered companions, never off the synchronizer-plus-compare cone.
+   the pointer advance and the bus and head valid bits hang off that flop,
+   its registered companions and the consumer's `pop`, never off the
+   synchronizer-plus-compare cone.
    Unchecked (structural).
 2. **`nonempty_q` is never optimistic.** It compares the crossed write Gray
    against the read pointer's next-state Gray (`rgray_d`), so a read issued
@@ -77,9 +81,9 @@ behind every pop, sustaining one entry per read cycle.
 ## Why this shape
 
 - **A registered non-empty term.** Everything wide on the read side is
-  driven from flops, so the crossing's timing cone ends at one flop. Its cost
-  is one edge of latency on an empty FIFO; while entries are in the RAM the
-  term holds high and throughput is unaffected.
+  driven from flops and `pop`, so the crossing's timing cone ends at one
+  flop. Its cost is one edge of latency on an empty FIFO; while entries are
+  in the RAM the term holds high and throughput is unaffected.
 - **Power-of-two `DEPTH >= 4`.** The pointers carry one wrap bit above the
   address, and the Gray full test inverts the top two pointer bits, which
   needs at least three pointer bits.

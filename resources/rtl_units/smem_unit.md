@@ -38,8 +38,8 @@ Port groups and their REGISTERED / COMBINATIONAL classes are in the source heade
 - **Store-path quiescence** (spec §5.7 Synchronization). Any queued entry counts,
   because the in-order queue can hide a store behind a blocked load head.
 - **Input contracts, unchecked** (listed in the source header). A zero
-  `active_mask` would leave the residual empty and the occupancy would never end,
-  the non-termination the sim asserts against.
+  `active_mask` agrees on every detector fold, so it runs as an ordinary fast access
+  that captures and writes no lane; the sim asserts against a zero mask.
 
 ## Schedule
 
@@ -61,14 +61,14 @@ ready bit. The pop gates on that bit, so the entry pops at p+2 at the earliest.
 The spec charges `shared_mem_bram_latency_cycles + n`. A latency of 1 is
 structural: the capture stage is that cycle.
 
-**Timeline**, pop at t:
+**Timeline**, pop at t (a store's "bank access" is its record presentation):
 
 - **t** — pop fires: head valid, its sidecar slot ready, `!busy_q`, grant gate
   passes. `residual_q <= active_mask`. `busy_q` is still low during t.
 - **Fast access** — phase p's bank access in t+1+p (`pop_phase_q[p]`); the last is t+PHASES.
 - **Slow access** — election k's E1 (gather; registers `lw_word_q`) in t+2k-1, E2
   (serve; residual update) in t+2k; delivery rank 1 in t+2k+1, rank 2 (the bank
-  access) in t+2k+2. W elections end at t+2W+2.
+  access) in t+2k+2. The last E2 is t+2W, the last rank 2 t+2W+2.
 - **Capture** — one cycle behind each bank access (t+2+p fast, t+2k+3 slow). A store
   is done there: its last cycle is t+n+1. A load's routed word leaves the read
   network one cycle later (`cap2_*_q`), where the result slots are written; its
@@ -98,8 +98,9 @@ quiescence, pulsing on every presenting cycle.
    winner tree decides, not the phase order.
 4. **Mirror pointers track the queue.** The queue is strictly in order and a pop
    never moves its write side, so the k-th push and the k-th pop name the same
-   sidecar slot. A push targets an occupied slot only at size == FIFO_D, where the
-   push is illegal. Requires FIFO_D a power of two. Checked: `g_depth_guard`.
+   sidecar slot; a push targets an occupied slot only at size == FIFO_D, where it is
+   illegal. FIFO_D must be a power of two: `g_depth_guard`. The tracking is checked
+   for two slots by `tb_smem_unit` "back-to-back pushes each pop with their own verdict".
 5. **The detector rank cannot be overwritten before its combine.** `sc_arm_q` is
    `fifo_push` delayed one cycle; push A writes `det_part_q` at t, A is combined on
    t+1, and a push B on t+1 writes at the t+1 edge, after A's slot write is
@@ -119,12 +120,10 @@ quiescence, pulsing on every presenting cycle.
    access is t+n+3. `g_wnet_guard` pins `WNET_LAT == 2`; the ordering is unchecked.
 10. **`completions_q` and `busy_q` agree.** `completions_q` increments, and `busy_q`
     clears, on exactly `(drain_done && !wb_expected) || (wb_valid_q && wb_take)`; the
-    arms are exclusive because a take is strictly later than its own access's drain.
-    Unchecked.
+    arms are exclusive: a take is strictly later than its own access's drain. Unchecked.
 11. **Result clear is safe one cycle late.** The clear fires on `just_popped_q`
     (t+1); the earliest capture write is t+3 (a fast load's cap2 rank), and the
-    previous result left through `wb_data_q` at its take, before this pop.
-    Unchecked.
+    previous result left through `wb_data_q` at its take, before this pop. Unchecked.
 12. **Quiescence needs no sidecar term:** an unarmed entry is already head-valid.
     Unchecked.
 
@@ -137,9 +136,10 @@ quiescence, pulsing on every presenting cycle.
   consumer would withdraw its own update while the staged pop still applied.
   Freeze safety is the producers' obligation on all three input edges.
 - **Fast and slow on one datapath.** An access is fast when its lane-to-bank mapping
-  is in the per-bit XOR/force family the butterflies realize and, for a load, each
-  phase's lanes share one bank row (the read side drives one row per cycle). A slow
-  access runs the same datapath serially: one distinct word per election, the read
+  is in the per-bit XOR/force family the butterflies realize and each phase's lanes
+  share one bank row (the read side drives one row per cycle); a store is also fast
+  when its mapping is all-XOR, since each record carries its own row. A slow access
+  runs the same datapath serially: one distinct word per election, the read
   network in duplicate (force) mode so every same-word lane captures it, the write
   network all-XOR with value `winner ^ bank` so the winner's record reaches the
   elected bank. That is exact at position width because
@@ -152,11 +152,11 @@ quiescence, pulsing on every presenting cycle.
   reduction is the expense and the collapsing OR is a couple of gate levels.
 - **Sidecar as a packed vector.** A variable-index write to an unpacked array is the
   RAM-inference pattern; the sidecar must be flops with a FIFO_D:1 read mux.
-- **Every bank enable and network input is a flop.** Fast issue reads the
-  pop-registered `pend_fast_*_q`, the phase one-hot and the sidecar fields; slow
-  issue reads delivery rank 2. Neither election half, nor anything folded on one,
-  reaches a bank in its own cycle: rank 1 registers the election, rank 2 registers
-  the winner tree and the last-step verdict that read rank 1.
+- **Every term on a bank enable or network input is a flop**, or the per-lane range
+  OR (`lane_oob`) over `pend_word_q`. Fast issue reads `pend_fast_*_q`, the phase
+  one-hot, `pend_ctrl_q` and `residual_q`; slow issue reads delivery rank 2. Neither
+  election half, nor anything folded on one, reaches a bank in its own cycle: rank 1
+  registers the election, rank 2 the winner tree and the last-step verdict that read it.
 - **Elections take two cycles.** The drain cell's gather (priority select plus a
   30-bit AND-OR) and serve (32 equality compares feeding the residual update)
   cannot share a period, so the leader word is registered between them; the next
@@ -173,8 +173,8 @@ quiescence, pulsing on every presenting cycle.
 - **Two networks, one direction each.** Payloads differ in width (32-bit words out,
   42-bit records in) and merge semantics (the write side collapses duplicates and
   picks a winner, the read side duplicates one word onto many lanes). Each is
-  BANKS positions wide, one phase of lanes; the write network has one AND-OR
-  phase-select rank ahead of its input. Controls travel with the payload, so
+  BANKS positions wide, one phase of lanes; the write network has an AND-OR
+  phase select ahead of its input register. Controls travel with the payload, so
   back-to-back records land each routed by its own controls: the presentation cycle
   stays the service cycle, consecutive phases may use different rows, and the read
   side steers each captured step by its own bank.

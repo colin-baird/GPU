@@ -305,11 +305,57 @@ module issue_cluster #(
         stall_idx = (STALL_REPL == 1) ? 0 : idx;
     endfunction
 
-    // STALL_REPL is 1 or covers every index used at or below this node (0..16).
     localparam int BAD_STALL_REPL = (STALL_REPL != 1 && STALL_REPL < 17) ? 1 : 0;
+    // Package constants against each other; Yosys takes $bits of a value, not a type.
+    localparam issue_pkg::ib_entry_t IB_ENTRY_ZERO = '0;
+    localparam int BAD_OP_W     = (issue_pkg::OP_W != dispatch_pkg::OP_W) ? 1 : 0;
+    localparam int BAD_UNIT_W   = (issue_pkg::UNIT_W != $bits(dp_bundle_q.unit)) ? 1 : 0;
+    localparam int BAD_NUM_REGS = (issue_pkg::NUM_REGS != dispatch_pkg::NUM_REGS) ? 1 : 0;
+    localparam int BAD_IB_W     = (issue_pkg::IB_ENTRY_W != $bits(IB_ENTRY_ZERO)) ? 1 : 0;
+    localparam int BAD_BUNDLE_W = (dispatch_pkg::BUNDLE_W != $bits(dp_bundle_q)) ? 1 : 0;
+    localparam int BAD_OFF_SFU  =
+        (issue_pkg::WB_OFF_SFU != dispatch_pkg::SFU_OCCUPANCY + 4) ? 1 : 0;
+    localparam int BAD_OFF_DIV  =
+        (issue_pkg::WB_OFF_DIVIDE != dispatch_pkg::DIV_WC_COMPUTE + 7) ? 1 : 0;
+    localparam int BAD_OFF_MUL  =
+        (issue_pkg::WB_OFF_MULTIPLY != 4 + 4 + issue_pkg::SPACING_MULTIPLY - 1) ? 1 : 0;
+    localparam int BAD_BM_LEN   =
+        (issue_pkg::BITMAP_LEN != issue_pkg::WB_OFF_DIVIDE + 1) ? 1 : 0;
+    localparam int BAD_SPC_SFU  =
+        (issue_pkg::SPACING_SFU != dispatch_pkg::SFU_OCCUPANCY) ? 1 : 0;
     generate
     if (BAD_STALL_REPL != 0) begin : g_stall_repl_guard
         issue_cluster_stall_bank_must_cover_every_freeze_consumer u_static_assert ();
+    end
+    if (BAD_OP_W != 0) begin : g_op_w_guard
+        issue_cluster_op_width_must_agree_across_packages u_static_assert ();
+    end
+    if (BAD_UNIT_W != 0) begin : g_unit_w_guard
+        issue_cluster_unit_width_must_be_the_exec_unit_enum_width u_static_assert ();
+    end
+    if (BAD_NUM_REGS != 0) begin : g_num_regs_guard
+        issue_cluster_register_count_must_agree_across_packages u_static_assert ();
+    end
+    if (BAD_IB_W != 0) begin : g_ib_w_guard
+        issue_cluster_ib_entry_width_must_equal_the_entry_struct u_static_assert ();
+    end
+    if (BAD_BUNDLE_W != 0) begin : g_bundle_w_guard
+        issue_cluster_bundle_width_must_equal_the_bundle_struct u_static_assert ();
+    end
+    if (BAD_OFF_SFU != 0) begin : g_off_sfu_guard
+        issue_cluster_sfu_offset_must_be_occupancy_plus_issue_edges u_static_assert ();
+    end
+    if (BAD_OFF_DIV != 0) begin : g_off_div_guard
+        issue_cluster_divide_offset_must_be_worst_compute_plus_seven u_static_assert ();
+    end
+    if (BAD_OFF_MUL != 0) begin : g_off_mul_guard
+        issue_cluster_multiply_offset_must_follow_its_drain_groups u_static_assert ();
+    end
+    if (BAD_BM_LEN != 0) begin : g_bm_len_guard
+        issue_cluster_bitmap_must_end_at_the_divide_offset u_static_assert ();
+    end
+    if (BAD_SPC_SFU != 0) begin : g_spc_sfu_guard
+        issue_cluster_sfu_spacing_must_be_its_occupancy u_static_assert ();
     end
     endgenerate
 

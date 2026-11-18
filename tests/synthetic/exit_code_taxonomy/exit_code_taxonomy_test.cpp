@@ -16,10 +16,8 @@
 // code AND, for the panic cases, the `PANIC:` line on stderr in BOTH the
 // timing (default) and --functional-only backends.
 //
-// This is a self-checking harness: it returns 0 iff every assertion holds and a
-// nonzero diagnostic code otherwise (CTest treats exit 0 as pass). Those local
-// diagnostic codes are NOT the runner taxonomy — the runner taxonomy is exactly
-// what this test VERIFIES, via the shared runner_exit constants.
+// The harness returns 0 iff every assertion holds; its own nonzero code is not
+// part of the runner taxonomy it verifies.
 
 #include "runner/exit_codes.h"
 #include "gpu_sim/isa.h"
@@ -30,6 +28,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <sys/wait.h>
@@ -172,6 +171,32 @@ int main() {
         std::remove(missing.c_str());  // ensure absent
         RunResult r = run_runner(missing, "missing");
         expect_code("load-error/missing-file", r.exit_code, runner_exit::LOAD_CONFIG);  // 4
+    }
+
+    // (e) A malformed number exits 4 whether a config field or a runner flag carries it.
+    {
+        const std::string bin = temp_path("numeric.bin");
+        const std::string data = temp_path("numeric.dat");
+        write_raw_binary(bin, {ECALL()});
+        write_raw_binary(data, {0});
+        const std::pair<const char*, std::string> cases[] = {
+            {"config/num-warps", "--num-warps=4x"},
+            {"flag/max-cycles-suffix", "--max-cycles=5x"},
+            {"flag/max-cycles-negative", "--max-cycles=-1"},
+            {"flag/max-cycles-space", "'--max-cycles= 5'"},
+            {"flag/data-address", "--data=" + data + "@0x10zz"},
+            {"flag/data-address-overflow", "--data=" + data + "@0x100000000"},
+        };
+        for (const auto& [what, flag] : cases) {
+            RunResult r = run_runner(bin + " --num-warps=1 " + flag, "numeric");
+            expect_code(std::string("malformed-number/") + what, r.exit_code,
+                        runner_exit::LOAD_CONFIG);
+        }
+        RunResult ok = run_runner(bin + " --num-warps=1 --max-cycles=0x100 --data=" + data +
+                                      "@0x2000", "numeric_ok");
+        expect_code("well-formed-number/hex", ok.exit_code, runner_exit::CLEAN);
+        std::remove(bin.c_str());
+        std::remove(data.c_str());
     }
 
     if (g_failures == 0) {

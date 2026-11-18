@@ -35,6 +35,27 @@ committed:
   `rtl/cmake/` (791 lines in all), with the registered tests unchanged.
 - G-04: `tools/check_sim_rtl_constants.py` compares 84 constant pairs.
 
+Source-level wave (2026-11-17), each item proven by `tools/rtl_equiv.sh` or
+by byte-identical benchmark output in an isolated build, then by the gate:
+
+- RTL: RS-08, RS-09 (the `IFT_W` half), RS-11 (the package-side guards),
+  RS-13, RS-14, RS-16, RS-20, RS-23, RS-24, RS-35 (the counters), RS-38,
+  RS-39, RS-45.
+- Simulator: SB-02, SB-07, SB-08, SB-09, SS-01 (the dead branch; the table
+  stays because the constants check reads it), SS-03, SS-04, SS-05, SS-06,
+  SS-07, SS-08, SS-12, SS-16 to SS-18, SS-20 to SS-28, SS-30, SS-33, SS-40
+  to SS-42, SS-50, SS-52, SS-53.
+- Held on the local branch `hbm-f2-time-base-fix` for an owner decision:
+  SB-01 with SS-15. It moves the three six-SM `hbm_f2` sweep entries by
+  about half a percent and its agreement with the Verilated CL core is
+  mixed.
+- Withdrawn, on the local branch `build-warnings-and-presets`: P-07. An
+  assertions-on build exposes two problems that have to be settled first
+  (see the findings file).
+- Not done because the item's premise or scope was wrong, each explained
+  in the findings file: RS-07, RS-33, RS-37, SS-02, SS-10, SS-11, SS-14,
+  SS-32, SB-06, and the rename half of RS-35.
+
 Line numbers below are from before the comment pass (commit `983dba63`); use
 `git show 983dba63:<path>` to see what an anchor pointed at. Points the pass
 could not settle are in `project-plans/sim-rtl-comment-pass-findings.md`.

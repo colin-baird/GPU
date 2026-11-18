@@ -18,6 +18,7 @@
 #include "gpu_sim/timing/sfu_unit.h"
 #include "gpu_sim/timing/warp_scheduler.h"
 #include "gpu_sim/timing/writeback_arbiter.h"
+#include "queued_writeback_source.h"
 #include "rv32_encode.h"
 
 using namespace gpu_sim;
@@ -1473,9 +1474,8 @@ TEST_CASE("SfuUnit: occupies the unit for exactly compute_sfu_occupancy(kNumSfuL
     // Spec §2.3.4/§4.5 model the SFU as a pipelined unit reading 2 lanes/cycle
     // through an 8-stage lane pipeline: ceil(32/2) drain groups +
     // SFU_PIPE_DEPTH = 24 cycles at the default lanes. The timing model
-    // collapses the 32 lanes into a single countdown (kUnitIterationLatency
-    // marks the unit iterative), so the only observable contract at the unit
-    // interface is the 24-cycle aggregate occupancy. Pin it directly: the unit
+    // collapses the 32 lanes into a single countdown, so the only observable
+    // contract at the unit interface is the 24-cycle aggregate occupancy. Pin it directly: the unit
     // stays busy and surfaces no result until exactly compute_sfu_occupancy(kNumSfuLanes) evaluates
     // after accept, and the collapsed countdown preserves the per-lane payload.
     Stats stats;

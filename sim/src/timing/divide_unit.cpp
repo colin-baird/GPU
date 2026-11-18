@@ -33,7 +33,7 @@ uint32_t DivideUnit::compute_cycles(const DispatchInput& input) {
     // Spec §4.6. Each group with an active lane (§2.6) charges INIT + k_g + FIXUP. k_g models a
     // restoring FSM that starts at the deepest active dividend msb: msb(|dividend|) + 1
     // iterations per lane (1 for zero), independent of the divisor, maximized over the group
-    // and clamped to [1, kMaxGroupIterations]. Masked-off lanes cost nothing. Divide-by-zero is
+    // and clamped to [1, kDivideLatency]. Masked-off lanes cost nothing. Divide-by-zero is
     // not special-cased; the functional model produces its result.
     const bool is_signed = (input.decoded.muldiv_op == MulDivOp::DIV ||
                             input.decoded.muldiv_op == MulDivOp::REM);
@@ -54,30 +54,22 @@ uint32_t DivideUnit::compute_cycles(const DispatchInput& input) {
             group_iters = std::max(group_iters, lane_iters);
         }
         if (group_active) {
-            warp_cycles += std::clamp(group_iters, 1u, kMaxGroupIterations) + 2;
+            warp_cycles += std::clamp(group_iters, 1u, kDivideLatency) + 2;
         }
     }
     return warp_cycles == 0 ? 3u : warp_cycles;
 }
 
 void DivideUnit::accept(const DispatchInput& input, uint64_t cycle) {
-    assert(!busy_.next() && post_cnt_.next() == 0 && !done_valid_.next() &&
+    assert(!busy_.next() && !post_valid_.next() && !done_valid_.next() &&
            "divide accepted while occupied — the scheduler's full-occupancy "
            "busy gate must make this impossible");
     busy_.set_next(true);
     // +2: the accept/face cycle and the operand-select cycle (spec §4.6).
     cycles_remaining_.set_next(compute_cycles(input) + 2);
-    WritebackEntry& pr = pending_result_.next_mut();
-    // A write to x0 reserved no writeback slot, so it skips the completion slot; the divider
-    // is still occupied for its full count.
-    pr.valid = input.decoded.has_rd && input.decoded.rd != 0;
-    pr.warp_id = input.warp_id;
-    pr.dest_reg = input.decoded.rd;
-    pr.values = input.trace.results;
-    pr.source_unit = ExecUnit::DIVIDE;
-    pr.pc = input.pc;
-    pr.raw_instruction = input.decoded.raw;
-    pr.issue_cycle = cycle;
+    // An invalid result (a write to x0) skips the completion slot; the divider is still
+    // occupied for its full count.
+    pending_result_.set_next(make_writeback_entry(input, ExecUnit::DIVIDE, cycle));
     // logical_cycle_.next() is this cycle's index: evaluate() stages it before accept(), and a
     // unit test calling accept() directly reads the seeded value.
     pending_deadline_.set_next(logical_cycle_.next() + kDeadlineOffset);
@@ -98,20 +90,18 @@ void DivideUnit::evaluate() {
         }
     }
 
-    // The push stage advances before the compute body, so a compute finish this cycle loads a
-    // fresh count rather than decrementing it.
-    if (post_cnt_.next() > 0) {
-        post_cnt_.next_mut()--;
-        if (post_cnt_.next() == 0) {
-            assert(!done_valid_.next() &&
-                   "divide completion slot occupied at load — the "
-                   "full-occupancy busy gate keeps a successor out until "
-                   "the previous result drains");
-            done_valid_.set_next(true);
-            CompletedDivide& done = done_.next_mut();
-            done.result = post_result_.next();
-            done.deadline = post_deadline_.next();  // fixed at accept (K-independent)
-        }
+    // The push stage advances before the compute body, so a compute finish this cycle enters it
+    // and loads the slot next cycle.
+    if (post_valid_.next()) {
+        post_valid_.set_next(false);
+        assert(!done_valid_.next() &&
+               "divide completion slot occupied at load — the "
+               "full-occupancy busy gate keeps a successor out until "
+               "the previous result drains");
+        done_valid_.set_next(true);
+        CompletedDivide& done = done_.next_mut();
+        done.result = post_result_.next();
+        done.deadline = post_deadline_.next();  // fixed at accept (K-independent)
     }
 
     // Sampled before the body may clear busy_.
@@ -121,10 +111,10 @@ void DivideUnit::evaluate() {
         if (cycles_remaining_.next() == 0) {
             // Only a result that writes back enters the push stage.
             if (pending_result_.next().valid) {
-                assert(post_cnt_.next() == 0 &&
+                assert(!post_valid_.next() &&
                        "divide PUSH stage collision — the full-occupancy "
                        "busy gate keeps successive completions apart");
-                post_cnt_.set_next(1);
+                post_valid_.set_next(true);
                 post_result_.set_next(pending_result_.next());
                 post_deadline_.set_next(pending_deadline_.next());
             }
@@ -137,7 +127,7 @@ void DivideUnit::commit() {
     // The completion-slot clear is exempt from the freeze, so it applies, with its own latch,
     // above the gate (spec §4.7). It never races the push stage's slot load, which asserts the
     // slot empty.
-    if (next_drain_.value().valid) {
+    if (next_drain_.value()) {
         done_valid_.set_next(false);
         done_valid_.commit();
     }
@@ -174,7 +164,7 @@ bool DivideUnit::current_writeback_due() const {
 WritebackEntry DivideUnit::consume_result() {
     // Pure read; the clear lands at this unit's commit(). The caller checks
     // current_has_result() first.
-    next_drain_.drive(DivideDrainRequest{true});
+    next_drain_.drive(true);
     return done_.current().result;
 }
 

@@ -7,8 +7,9 @@ with an entry-grain occupancy count in front of both.
 ## Contract
 
 - **Push face** (from `lsu_agen`'s `g_` face): REGISTERED forward,
-  guaranteed-accept, no backward wire. `lsu_agen` reads `entry_free_q` once,
-  before it starts a walk, and the walk then pushes without stalling.
+  guaranteed-accept, no backward wire. `lsu_agen` reads `entry_free_q` only
+  before it starts a walk (each cycle it waits), and the walk then pushes
+  without stalling.
 - **Occupancy out**, all REGISTERED:
   - `entry_free_q`: at least one whole entry slot is free.
   - `entry_count_q`: outstanding entries, the §5.1 FIFO occupancy.
@@ -47,7 +48,7 @@ A is `lsu_agen`'s accepting cycle and `BEATS = LANES / BEAT_LANES`.
 | A+2+k | beat k pushed |
 | A+BEATS | earliest accept of a back-to-back successor (`lsu_agen`'s drain cycle) |
 | A+BEATS+1 | last beat push and meta push, same cycle |
-| A+BEATS+2 | meta head visible; all `BEATS` beats already resident |
+| A+BEATS+2 | meta head visible if no older meta is queued; all `BEATS` beats already resident |
 
 A meta pop on cycle P lowers `entry_count_d` on P, unless an entry also
 starts on P. `entry_free_q` reflects the freed slot from P+1.
@@ -56,10 +57,11 @@ starts on P. `entry_free_q` reflects the freed slot from P+1.
 
 1. **A valid meta head implies that its entry's `BEATS` beats are resident,
    ahead of any later entry's beats.** The meta pushes on the cycle of its
-   entry's final beat. Both queues have the same one-cycle show-ahead push
-   latency. Both are strictly FIFO, and the producer is serial. So once
-   `mh_valid_q` is set, the consumer may pop `BEATS` beats unconditionally, and
-   no partial entry is ever visible.
+   entry's final beat. Both queues count a push from the next cycle, show a
+   push to an empty queue at the head the next cycle, and show the next entry
+   the cycle after a pop at occupancy >= 2. Both are strictly FIFO, and the
+   producer is serial. So once `mh_valid_q` is set, the consumer may pop
+   `BEATS` beats unconditionally, and no partial entry is ever visible.
    Checked by `tb_lsu_addr_fifo` ("a visible meta head implies its BEATS beats
    are queued", "the meta head is not visible before its entry's last beat").
 2. **An entry is counted from its first beat push, not its meta push.**
@@ -70,16 +72,20 @@ starts on P. `entry_free_q` reflects the freed slot from P+1.
    so the accounting makes no assumption about `BEATS` and re-synchronizes on
    every meta.
    Checked by `tb_lsu_addr_fifo` ("the count rises on an entry's FIRST beat,
-   not its meta"; "lsu_agen + lsu_addr_fifo: entries arrive intact and the
-   queue never overruns").
+   not its meta"). The composed `lsu_agen + lsu_addr_fifo` case presents each
+   successor only after its predecessor's meta push, so the drain-cycle
+   accept this invariant exists for is unchecked.
    The predecessor is counted from A+3, and the successor's gate is read no
    earlier than A+BEATS, so the successor sees the count when `BEATS >= 3`.
    `lsu_agen` guards only `BEATS >= 2`. The `BEATS == 2` case is unchecked.
 3. **Resident beat rows never exceed `ENTRIES * BEATS`.** A counted entry (its
    meta not yet popped) holds at most `BEATS` rows, and an uncounted entry
-   holds none, given the pop-ordering contract. So `fifo_ram` never fills, and
-   neither sub-queue's `full_q` or `size_q` is read.
-   Checked by the composed `lsu_agen + lsu_addr_fifo` case.
+   holds none, given the pop-ordering contract. So `fifo_ram` is never pushed
+   while full (it is full whenever `ENTRIES` entries are wholly resident, as is
+   the meta queue), and neither sub-queue's `full_q` or `size_q` is read.
+   Covered only end to end: the composed `lsu_agen + lsu_addr_fifo` case
+   checks `entry_count_q <= ENTRIES` and that every beat arrives intact;
+   nothing checks the beat queue's occupancy directly.
 
 ## Why this shape
 

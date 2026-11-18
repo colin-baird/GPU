@@ -197,24 +197,22 @@ struct PendingExternalRead {
     uint32_t mshr_index = 0;
 };
 
-struct CacheMissTraceEvent {
+// Fields copied from the MSHR entry.
+struct CacheMshrTraceEvent {
     bool valid = false;
     uint32_t warp_id = 0;
     uint32_t line_addr = 0;
     bool is_store = false;
     uint32_t pc = 0;
     uint32_t raw_instruction = 0;
+};
+
+struct CacheMissTraceEvent : CacheMshrTraceEvent {
     // True when this miss was allocated as a secondary MSHR (same-line merge).
     bool merged_secondary = false;
 };
 
-struct CacheFillTraceEvent {
-    bool valid = false;
-    uint32_t warp_id = 0;
-    uint32_t line_addr = 0;
-    bool is_store = false;
-    uint32_t pc = 0;
-    uint32_t raw_instruction = 0;
+struct CacheFillTraceEvent : CacheMshrTraceEvent {
     // Length of the dependent chain (primary + secondaries) at fill time.
     uint32_t chain_length_at_fill = 0;
     // True when the install was deferred because a different line pins the target
@@ -222,14 +220,7 @@ struct CacheFillTraceEvent {
     bool deferred = false;
 };
 
-struct CacheSecondaryDrainTraceEvent {
-    bool valid = false;
-    uint32_t warp_id = 0;
-    uint32_t line_addr = 0;
-    bool is_store = false;
-    uint32_t pc = 0;
-    uint32_t raw_instruction = 0;
-};
+struct CacheSecondaryDrainTraceEvent : CacheMshrTraceEvent {};
 
 struct CachePinStallTraceEvent {
     bool valid = false;
@@ -300,8 +291,7 @@ public:
                        uint8_t port_beat_cost = 0);
 
     // REGISTERED command setters. The slot is a PulseReg: a command the cache
-    // refuses is dropped, and coalescing re-stages it from its own slot
-    // (CoalescingUnit's senior CoalSlot).
+    // refuses is dropped, and coalescing re-stages it from its own slot.
     void set_next_load_cmd(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
                            const std::array<uint32_t, WARP_SIZE>& results,
                            uint64_t issue_cycle, uint32_t pc, uint32_t raw_instruction,
@@ -329,7 +319,6 @@ public:
     // the fill FSM; the install and the primary's replay follow on the network.
     void handle_responses();
 
-    // Drain write buffer
     void drain_write_buffer();
 
     void evaluate();
@@ -480,10 +469,10 @@ private:
     Reg<PendingCacheFill> pending_fill_;
     // REGISTERED trace event slots, read after commit by
     // TimingModel::record_cycle_trace.
-    Reg<CacheMissTraceEvent> last_miss_event_;
-    Reg<CacheFillTraceEvent> last_fill_event_;
-    Reg<CacheSecondaryDrainTraceEvent> last_drain_event_;
-    Reg<CachePinStallTraceEvent> last_pin_stall_event_;
+    PulseReg<CacheMissTraceEvent> last_miss_event_;
+    PulseReg<CacheFillTraceEvent> last_fill_event_;
+    PulseReg<CacheSecondaryDrainTraceEvent> last_drain_event_;
+    PulseReg<CachePinStallTraceEvent> last_pin_stall_event_;
     // The gather-extract port is guarded by `LoadGatherBufferFile`'s
     // `next_port_claimed_` Wire; the cache sees its outcome as `try_write()`'s return.
 

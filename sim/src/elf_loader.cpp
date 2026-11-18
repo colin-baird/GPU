@@ -5,7 +5,6 @@
 #include <stdexcept>
 #include <vector>
 
-// Minimal ELF32 definitions (portable, no dependency on system <elf.h>)
 namespace {
 
 constexpr uint8_t ELFMAG0 = 0x7F;
@@ -47,9 +46,8 @@ struct Elf32_Phdr {
 };
 #pragma pack(pop)
 
-bool is_elf(const std::vector<uint8_t>& data) {
-    if (data.size() < sizeof(Elf32_Ehdr)) return false;
-    return data[0] == ELFMAG0 && data[1] == ELFMAG1 &&
+bool has_elf_magic(const std::vector<uint8_t>& data) {
+    return data.size() >= 4 && data[0] == ELFMAG0 && data[1] == ELFMAG1 &&
            data[2] == ELFMAG2 && data[3] == ELFMAG3;
 }
 
@@ -65,10 +63,15 @@ std::vector<uint8_t> read_file(const std::string& path) {
     if (!file.is_open()) {
         throw std::runtime_error("Cannot open file: " + path);
     }
-    auto size = file.tellg();
+    const std::streamoff size = file.tellg();
+    if (size < 0) {
+        throw std::runtime_error("Cannot read file: " + path);
+    }
     file.seekg(0);
     std::vector<uint8_t> data(static_cast<size_t>(size));
-    file.read(reinterpret_cast<char*>(data.data()), size);
+    if (!file.read(reinterpret_cast<char*>(data.data()), size)) {
+        throw std::runtime_error("Short read from file: " + path);
+    }
     return data;
 }
 
@@ -80,7 +83,11 @@ ProgramImage load_program_image(const std::string& path) {
     auto data = read_file(path);
     ProgramImage image;
 
-    if (is_elf(data)) {
+    if (has_elf_magic(data)) {
+        if (data.size() < sizeof(Elf32_Ehdr)) {
+            throw std::runtime_error("ELF: truncated file header (" +
+                std::to_string(data.size()) + " bytes)");
+        }
         Elf32_Ehdr ehdr;
         std::memcpy(&ehdr, data.data(), sizeof(ehdr));
 
@@ -97,16 +104,30 @@ ProgramImage load_program_image(const std::string& path) {
 
         image.entry_pc = ehdr.e_entry;
 
+        if (ehdr.e_phnum != 0 && ehdr.e_phentsize < sizeof(Elf32_Phdr)) {
+            throw std::runtime_error("ELF: e_phentsize " +
+                std::to_string(ehdr.e_phentsize) + " is below " +
+                std::to_string(sizeof(Elf32_Phdr)));
+        }
+        const uint64_t table_end = static_cast<uint64_t>(ehdr.e_phoff) +
+            static_cast<uint64_t>(ehdr.e_phnum) * ehdr.e_phentsize;
+        if (ehdr.e_phnum != 0 && table_end > data.size()) {
+            throw std::runtime_error(
+                "ELF: program header table out of bounds (phoff=" +
+                std::to_string(ehdr.e_phoff) + " phnum=" +
+                std::to_string(ehdr.e_phnum) + " file_size=" +
+                std::to_string(data.size()) + ")");
+        }
+
         for (uint16_t i = 0; i < ehdr.e_phnum; ++i) {
             Elf32_Phdr phdr;
-            size_t offset = ehdr.e_phoff + i * ehdr.e_phentsize;
-            if (offset + sizeof(phdr) > data.size()) break;
+            const uint64_t offset = static_cast<uint64_t>(ehdr.e_phoff) +
+                static_cast<uint64_t>(i) * ehdr.e_phentsize;
             std::memcpy(&phdr, data.data() + offset, sizeof(phdr));
 
             if (phdr.p_type != PT_LOAD) continue;
             if (phdr.p_filesz == 0) continue;
 
-            // Validate segment bounds within ELF file
             if (phdr.p_offset > data.size() ||
                 phdr.p_filesz > data.size() - phdr.p_offset) {
                 throw std::runtime_error(
@@ -124,7 +145,6 @@ ProgramImage load_program_image(const std::string& path) {
             image.segments.push_back(std::move(seg));
         }
     } else {
-        // Raw binary: single segment at address 0
         ProgramSegment seg;
         seg.vaddr = 0;
         seg.data = std::move(data);
@@ -193,8 +213,9 @@ uint32_t load_program(FunctionalModel& model, const std::string& path) {
     return image.entry_pc;
 }
 
-LookupTable load_lookup_table_image(const std::string& path) {
-    auto data = read_file(path);
+namespace {
+
+LookupTable lookup_table_from_words(const std::vector<uint8_t>& data) {
     uint32_t num_words = static_cast<uint32_t>(data.size()) / 4;
     // A full SFU image (spec sec 2.3.3) is the table followed by the 16 descriptors at
     // [kTableWords, kImageWords), which LookupTable::write routes to descriptor state.
@@ -214,12 +235,16 @@ LookupTable load_lookup_table_image(const std::string& path) {
     return table;
 }
 
-void load_lookup_table(FunctionalModel& model, const std::string& path) {
-    LookupTable image = load_lookup_table_image(path);
+} // namespace
 
-    // The file's word count, for the model-capacity check; load_lookup_table_image() has
-    // already bounded it by kImageWords.
-    const uint32_t num_words = static_cast<uint32_t>(read_file(path).size()) / 4;
+LookupTable load_lookup_table_image(const std::string& path) {
+    return lookup_table_from_words(read_file(path));
+}
+
+void load_lookup_table(FunctionalModel& model, const std::string& path) {
+    const std::vector<uint8_t> data = read_file(path);
+    LookupTable image = lookup_table_from_words(data);
+    const uint32_t num_words = static_cast<uint32_t>(data.size()) / 4;
     const uint32_t max_entries = model.lookup_table().num_entries();
     // A table region larger than the model's configured table is rejected rather than
     // truncated.

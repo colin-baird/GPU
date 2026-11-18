@@ -46,6 +46,7 @@
 #include "gpu_sim/timing/scoreboard.h"
 #include "gpu_sim/trace_event.h"
 #include "gpu_sim/types.h"
+#include "queued_writeback_source.h"
 
 #include <array>
 #include <cstdint>
@@ -966,6 +967,21 @@ TEST_CASE("SharedMemoryUnit: load result is held until consume_result()",
     REQUIRE(f.unit.busy());
     REQUIRE(f.unit.current_cycles_remaining() == 3);
     REQUIRE(f.stats.shared_mem_loads == 2);
+}
+
+TEST_CASE("SharedMemoryUnit: a divergent SHLD presents its own active mask",
+          "[shared_memory][writeback]") {
+    // The writeback boundary record carries the result's mask (§2.6, §4.7);
+    // a result left at the all-lanes default would misreport a divergent load.
+    constexpr uint32_t kMask = 0x0000F0F5u;
+    ShUnitFixture f;
+    f.push_armed(make_shared_entry(0, /*rd=*/5, /*is_load=*/true,
+                                   stride1_words(), kMask));
+    for (int k = 0; k < 8 && !f.unit.current_has_result(); ++k) f.tick();
+    REQUIRE(f.unit.current_has_result());
+    const WritebackEntry wb = f.unit.consume_result();
+    REQUIRE(wb.dest_reg == 5);
+    REQUIRE(wb.active_mask == kMask);
 }
 
 // ---------------------------------------------------------------------------

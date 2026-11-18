@@ -13,7 +13,7 @@ arrival order; admitting is what the model calls a push onto `filled_`.
   grant already committed (§5.7).
 - `TMEMLD`: admitted as soon as it is startable. It needs no fill and no slot,
   but it needs the read port later for its burst, so admitting it blocks every
-  later fill until the burst's last read.
+  later admit, of any class, until the burst's last read.
 - `TMEMZ`: admitted as soon as it is startable; it blocks nothing.
 
 `inflight_full_q` gates admission because `seq_take` while full is illegal;
@@ -21,13 +21,14 @@ arrival order; admitting is what the model calls a push onto `filled_`.
 
 **Start view (downstream `tensor_seq`).** `str_*` presents the oldest admitted,
 unstarted op from an in-order `rtl/common/fifo_reg` plus a head bypass: an op
-admitted into an empty queue is presented on its admit cycle. Both bypass
-sources are flops. The bypass is what lets a `TMEMZ` be admitted and taken on
-the cycle it reaches the arrival head, the tightest schedule
-`tensor_cmd_fe` allows. `str_take` is illegal while `!str_valid`, and a
-`TMEMLD` take is illegal without the committed grant, because beat 0 of its
-burst is read on the take cycle. `start_gap` comes from `tensor_seq`: high
-while a taken op has not passed its start cycle, with a per-class shape.
+admitted into an empty queue is presented on its admit cycle. The bypass data
+(`seq_cmd_q`, `w_alloc_q`) are flops, but its `str_valid` is `admit_fire`, the
+admission cone. The bypass is what lets a `TMEMZ` be admitted and taken on the
+cycle it reaches the arrival head, the tightest schedule `tensor_cmd_fe` allows.
+`str_take` is illegal while `!str_valid`, and a `TMEMLD` take is illegal without
+the committed grant, because beat 0 of its burst is read on the take cycle.
+`start_gap` comes from `tensor_seq`: high while a taken op has not passed its
+start cycle, with a per-class shape.
 
 **Read-out ports.** `{w,a}_rd_en/_slot/_row` are taken combinationally and
 captured on arrival; `{w,a}_rd_data_q` is the logical tile row
@@ -37,25 +38,24 @@ tiles only and the A port activation tiles only; both use the pair slot.
 
 **Scratchpad.** `smem_rd_en` / `smem_rd_addr` are combinational out of
 registered fill and burst state, and of `str_take` for a burst's beat 0;
-`smem_rd_data_q` is the bank row one cycle
-after its address. Ownership is timing_discipline.md row 21(a): the REGISTERED
-grant `smem_owned_q`, set only while `smem_port_busy_q` is clear, and the
-COMBINATIONAL `smem_acquire`, which wins the same-cycle tie against a `SHLD`
-pop. `smem_req` is the request level and is not gated by the freeze.
+`smem_rd_data_q` is the bank row one cycle after its address. Ownership is
+timing_discipline.md row 21(a): the REGISTERED grant `smem_owned_q`, set only
+while `smem_port_busy_q` is clear, and the COMBINATIONAL `smem_acquire`, which
+wins the same-cycle tie against a `SHLD` pop. `smem_req` is the request level
+and is not gated by the freeze.
 
-**Freeze.** Every register is enabled by its replica of `stall`, and
-`seq_take`, `smem_rd_en` and `smem_acquire` are gated by the control replica,
-so a frozen cycle admits nothing, reads nothing, and neither acquires nor
-releases the grant. A fill read whose data cycle is frozen keeps its capture
-pending (`fill_wr_valid_q` holds) and writes on the first unfrozen cycle, so
-`smem_rd_data_q` must hold across the freeze. It does: the scratchpad is exempt
-from the freeze, but `smem_bank_array` updates `rd_data_q` only when `rd_en` is
-high, and the held grant keeps `SHLD` off the read port.
+**Freeze.** Every register is enabled by its replica of `stall`, and `seq_take`, `smem_rd_en`
+and `smem_acquire` are gated by the control replica, so a frozen cycle admits nothing, reads
+nothing, and neither acquires nor releases the grant. A fill read whose data cycle is frozen
+keeps its capture pending (`fill_wr_valid_q` holds) and writes on the first unfrozen cycle,
+so `smem_rd_data_q` must hold across the freeze. It does: the scratchpad is exempt from the
+freeze, but `smem_bank_array` updates `rd_data_q` only when `rd_en` is high, and the held
+grant keeps `SHLD` off the read port.
 
 ## Schedule
 
-F is a fill's decide cycle; S is the op's start (take) cycle;
-`LEAD_IDX = max(FILL_READS - TENSOR_RD_LEAD, 0)`.
+F is a fill's decide cycle; S is the op's start cycle, which is its take cycle
+for a `TMMA` or `TMEMLD`; `LEAD_IDX = max(FILL_READS - TENSOR_RD_LEAD, 0)`.
 
 | Cycle | Event |
 |---|---|
@@ -101,7 +101,7 @@ Named properties are in `rtl/formal/tensor_stage_sva.sv`.
    `p_fill_read_addr`, `p_fill_consecutive`, `p_no_stray_read`, `p_read_aligned`.
 2. **Fill and burst never share a read cycle.** A `TMEMLD` is admitted only
    when no fill read is owed after this cycle (`fill_free`), and once
-   admitted it blocks every fill until its burst's last read. The only cycle a
+   admitted it blocks every admit until its burst's last read. The only cycle a
    fill read and a burst read could share is that admit cycle, and the burst
    rides the `TMEMLD`'s start, which strict move ordering (§4.6.1) places after
    the completion of the `TMMA` whose fill that read belongs to. The block arms
@@ -145,14 +145,14 @@ Named properties are in `rtl/formal/tensor_stage_sva.sv`.
    T+1, reads from T+2 and is resident at T+2+`FILL_READS`, while the
    `ADMIT_DEPTH`-1 ops ahead of it take distinct start cycles, so it cannot
    start before T+`ADMIT_DEPTH` anyway. Unchecked.
-8. **Freeze.** Checked by `p_frozen_no_pulses`, `p_frozen_holds_state`; the
-   replicas carry one level (`a_stall_uniform`), and their count is fixed by
-   the elaboration guard `g_ts_stall_repl_guard`.
+8. **Freeze.** Checked by `p_frozen_no_pulses`; `p_frozen_holds_state` covers only the grant
+   and the valid outputs, and the testbench cases "a freeze burst is indistinguishable from
+   no freeze" and "a frozen data return keeps its capture pending" the rest. The replicas
+   carry one level (`a_stall_uniform`); `g_ts_stall_repl_guard` fixes their count.
 9. **Read-out latency equals `TENSOR_RD_LEAD`.** The three read-out ranks are
    written out, not generated from the constant. Checked by `p_w_rd_latency`, `p_a_rd_latency`.
-10. **`DIM` = 16.** The crossbar's key split is written for a 4-bit row index.
-    Unchecked in RTL; the simulator's config rejects any other
-    `tensor_array_dim`.
+10. **`DIM` = 16.** The crossbar's key split is written for a 4-bit row index. Unchecked
+    in RTL; the simulator's config rejects any other `tensor_array_dim`.
 
 ## Why this shape
 
@@ -166,8 +166,8 @@ ROM or wide multiply is inferred, so no `rtl/prim/` wrapper is used.
 **Decide/act split.** Deciding a fill (an op at the head, previous fill
 retiring, slot free, no burst owed, grant committed, which slot) is a wide cone
 rooted in `tensor_cmd_fe`'s head flops. Acting on it drives the scratchpad
-address port and the read-out select. A register between them keeps the
-admission cone out of both; admission timing does not move. For the same
+address port and the lookahead `str_ready_next3`. A register between them keeps
+the admission cone out of both; admission timing does not move. For the same
 reason the lookahead clamps at read 0: index -1 would be the decide cycle.
 
 **Three read-out ranks.** Capture registers terminate the cross-module leg
@@ -195,6 +195,6 @@ copy one mux and one set of group compares.
 in the same cycle; one port per tile kind halves each one-hot from
 `SLOTS`·2·`DIM` to `SLOTS`·`DIM`.
 
-**Freeze replicas.** The buffer is the densest clock-enable load in the SM.
-The freeze is split along the buffer's own generate loop, one replica per tile
-store plus one for everything else, so no register reads two replicas.
+**Freeze replicas.** The buffer is the densest clock-enable load in the SM
+(unchecked). The freeze is split along the buffer's own generate loop, one
+replica per tile store plus one for everything else, so no register reads two replicas.

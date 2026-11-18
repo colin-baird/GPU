@@ -31,7 +31,8 @@ How each side is read:
     else `c++`) and run; the probe prints every value, so the compiler, not
     a parser, decides what each constant is. `cfg` in an
     expression is a default-constructed `SimConfig`; the probe links
-    `sim/src/config.cpp` for the environment-seeded defaults and runs with
+    `sim/src/config.cpp` for the environment-seeded defaults (plus the
+    sources its validators call, `PROBE_LINK_SOURCES`) and runs with
     every `GPU_SIM_*` variable removed, so it sees the shipped defaults.
     Values that live in a `.cpp` file (the tensor schedule functions, the
     scratchpad-load reservation offsets, the address-generation beat count
@@ -733,9 +734,6 @@ PAIRS = [
          (F_TIMING_CPP, r"\bsmem_pop_offset\s*=(?!=)"), "issue_pkg::POP_OFF_SHLD",
          snippets=("smem_offsets",)),
     # Issue spacing.
-    Pair("spacing_alu", "kUnitIterationLatency[exec_unit_index(ExecUnit::ALU)]",
-         (F_EXEC, r"\bkUnitIterationLatency\s*=(?!=)"), "issue_pkg::SPACING_ALU",
-         headers=(H_EXEC,)),
     Pair("spacing_multiply", "compute_multiply_drain_groups(cfg.num_multiply_lanes)",
          (F_EXEC, r"\bcompute_multiply_drain_groups\s*\("), "issue_pkg::SPACING_MULTIPLY",
          headers=(H_CONFIG, H_EXEC)),
@@ -971,14 +969,24 @@ class ProbeBuildError(RuntimeError):
     pass
 
 
+# config.cpp's field table holds the validators, which call into these two
+# units; section GC keeps only the functions those validators reach.
+PROBE_LINK_SOURCES = (
+    "sim/src/config.cpp",
+    "sim/src/timing/mem_port_link.cpp",
+    "sim/src/timing/hbm_f2.cpp",
+)
+
+
 def _compile_and_run(pairs, repo, work_dir, cxx, tag):
     src = os.path.join(work_dir, f"probe_{tag}.cpp")
     exe = os.path.join(work_dir, f"probe_{tag}")
     with open(src, "w", encoding="utf-8") as f:
         f.write(_probe_source(pairs, repo))
     cmd = [cxx, "-std=c++17", "-O0", "-w", "-ffunction-sections", "-fdata-sections",
-           "-Wl,--gc-sections", "-I", os.path.join(repo, "sim", "include"),
-           src, os.path.join(repo, "sim", "src", "config.cpp"), "-o", exe]
+           "-Wl,--gc-sections", "-I", os.path.join(repo, "sim", "include"), src]
+    cmd += [os.path.join(repo, rel) for rel in PROBE_LINK_SOURCES]
+    cmd += ["-o", exe]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     if proc.returncode != 0:
         raise ProbeBuildError(proc.stderr)

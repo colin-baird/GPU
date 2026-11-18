@@ -40,12 +40,12 @@ with `instr_buffer` in `rtl/core/decode_cluster.sv`. Sim mirror:
 
 - **Cycle N** (word on the fetch register): the decode key (opcode
   one-hots, funct3 predicates, funct7 class compares, reserved-field zero
-  tests) and the 32 legality-qualified form terms `t_*`, off `fd_instr_q`
-  alone. In the same cycle `instr_buffer` reads the §8 plane for the word's
-  three raw register fields.
-- **N's edge**: the rank `dq` captures the terms, `dq_word_q` (instruction
-  bits 31:7 in their own numbering; the terms consume the opcode), the PC,
-  the warp as binary and one-hot, and `dq_fresh_q <= fd_take`.
+  tests) and the 32 legality-qualified form terms `t_d` (indexed by the
+  `term_e` enum), off `fd_instr_q` alone. In the same cycle `instr_buffer`
+  reads the §8 plane for the word's three raw register fields.
+- **N's edge**: the rank `dq` captures the terms (`t_q`), `dq_word_q`
+  (instruction bits 31:7 in their own numbering; the terms consume the
+  opcode), the PC, the warp as binary and one-hot, and `dq_fresh_q <= fd_take`.
 - **Cycle N+1**: every field as a masked OR over the registered terms,
   `legal` / `dec_invalid`, the §8 update, and the push mux.
 - **N+1's edge**: the entry is in `instr_buffer`; the scheduler sees it from
@@ -59,31 +59,35 @@ The `dq` state table, per cycle:
 | 0 | 1 | 0 | 0 | pushes | fd_take |
 | 0 | 1 | 0 | 1 | refused, moves to `pend` | fd_take |
 | 0 | 1 | 1 | - | dropped | fd_take |
-| 1 | x | - | - | held (`pend` pushes) | dq_live |
+| 1 | x | - | - | held unless doomed (`pend` pushes, holds or drops) | dq_live |
 
 ## Invariants
 
 1. **No loss, no duplication.** `dq` drains (push, move to `pend`, or drop)
    in every cycle `busy_q` is clear, which is exactly the set of cycles it
-   can load; while `busy_q` stands both load and drain are frozen.
+   can load; while `busy_q` stands the rank neither loads, pushes nor moves
+   to `pend`, and only the redirect drop (invariant 2) empties it.
    Producer and consumer read the same flop, so they cannot disagree about
    which word was taken. `pend` loads only on a refusal with
    `!pend_valid_q`. Checked by `rtl/tb/decode_unit/tb_decode_unit.cpp`
-   (backpressure arm).
+   (the backpressure arms and the stalled-stream and stalled-cycle arms).
 2. **Redirect in the cycle it stands.** Under `busy_q` the hold term is
    `dq_live`, not `dq_valid_q`, so a held entry of the named warp is dropped
-   then rather than pushing after the one-cycle vector falls. Checked by
-   `tb_decode_unit.cpp` (redirect arm).
+   then rather than pushing after the one-cycle vector falls. The
+   `tb_decode_unit.cpp` redirect arms drop a pending entry and an un-held
+   rank entry; a held rank entry is covered only by the `check_inflight`
+   mirror, and whether any arm reaches that state is unchecked.
 3. **Zero-encoded exports.** `|dq_oh_q == dq_valid_q`, `|pend_oh_q ==
    busy_q`, and each vector is one-hot while non-zero. Checked by
-   `tb_decode_unit.cpp` (in-flight exports arm).
+   `tb_decode_unit.cpp`'s `check_inflight`, run on every cycle of every arm.
 4. **`push_oh` is one-hot-or-zero.** Its pending arm needs `pend_valid_q`
    set and its rank arm needs it clear, and each staging one-hot is one-hot.
    Unchecked (holds by construction from invariant 3).
 5. **Illegal words assert no term.** Every form term is legality-qualified
    (§4.8.3), so an illegal word reads x0 sources, a zero immediate and
-   cleared class flags; only the set bits of `UNIT_SYSTEM` in `unit` and of
-   `SYS_OP_INVALID` in `op` take `dec_invalid` as a term. Checked by
+   cleared class flags; besides `is_invalid`, only the set bits of
+   `UNIT_SYSTEM` in `unit` and of `SYS_OP_INVALID` in `op` take
+   `dec_invalid` as a term. Checked by
    `rtl/tb/decode_equiv/tb_decode_equiv.cpp` (against `Decoder::decode`)
    and the directed decode-map arms of `tb_decode_unit.cpp`.
 6. **Source zeroing (§7, §8).** `ib_entry_t` has no source count and the
@@ -104,7 +108,7 @@ and nothing deeper: `legal` is a 32-input OR and every field is a masked OR
 on top of the terms. Cycle 2 is four levels from `dq_*` to the buffer's
 entry flop: two for the masked OR, one for the push mux, one for the
 buffer's write select. The split is timing-driven; removing it changes the
-schedule.
+schedule. The lookup-level counts in this note are unchecked.
 
 **The `dec_invalid` fold.** `dec_invalid` is `!legal`, two levels after the
 rank, one level later than a masked field. The four entry bits that take it
@@ -127,8 +131,8 @@ for its own warp, `full_q[w]` under it is that slot's fullness and
 to w. The buffer's write select becomes `push_oh[w] & wr_oh[w][i]` with no
 warp decode. There is no `push_valid` or `push_warp`; the §8 warp compares
 use each slot's own `dq_warp_q` / `pend_warp_q`. The scalar AND-OR forms
-(`dq_doom`, `pend_full`, and so on) remain where the consumer is a single
-flop.
+(`dq_doom`, `pend_full`, and so on) remain only in the slot bookkeeping
+(`dq_valid_d`, `pend_valid_d`, `pend_load`), off the push path.
 
 **Exports are the registers.** The zero for an empty slot is written at the
 D input by the same lookup that chooses load or hold:
@@ -144,12 +148,12 @@ producer that broke the `fd_oh_q` / `fd_warp_q` pairing would under-count
 this rank in its own scan.
 
 **The §8 pre-read moves a cycle early.** A push-time read of the plane would
-put a 256:1 mux, the clear compare and the buffer's write select behind the
-entry's own register fields, which are themselves masked ORs off `dq`. So
-`instr_buffer` reads the plane in the cycle the word stands on the fetch
-register, one 16:1 per register-file half per raw field with the fifth field
-bit deferred to decode, and returns `(pending(c) & ~clr(c))`. Cycle 2 then
-applies the §4.5 field rules to the read rather than the address: `rs1`
+put a `NUM_WARPS * NUM_REGS`:1 mux, the clear compare and the buffer's write
+select behind the entry's own register fields, which are themselves masked
+ORs off `dq`. So `instr_buffer` reads the plane in the cycle the word stands
+on the fetch register, one `NUM_REGS/2`:1 register select per register-file
+half per raw field with the top field bit deferred to decode, and returns
+`(pending(c) & ~clr(c))`. Cycle 2 then applies the §4.5 field rules to the read rather than the address: `rs1`
 reads x0 unless `use_rs1`, and TMMA's rs2 slot takes the rd read (§4.4).
 Register 0 of every pending word is a constant zero and both scoreboard faces
 discard a register-0 name (§7), so a masked read and a register-0 name
@@ -182,5 +186,6 @@ because its form is not known when it loads.
 **A flat map.** Each field is a masked OR over legality-qualified terms,
 with no mux chain and no post-decode override, so legality is answered once,
 in parallel with the fields, and a form added or restricted changes in one
-place. The seven RV32 immediate forms share instruction bits densely enough
+place. The seven immediate forms (the five RV32 forms, the zero-extended
+imm12 and the shamt) share instruction bits densely enough
 that no immediate output bit has more than three distinct sources.

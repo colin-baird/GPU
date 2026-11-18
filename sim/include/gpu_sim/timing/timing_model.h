@@ -42,6 +42,9 @@
 
 namespace gpu_sim {
 
+// An entry of tick()'s sweep arrays (timing_model.cpp).
+enum class TickStage : uint8_t;
+
 // One SM's cycle-accurate timing model (spec sec 4; RTL rtl/core/sm_top.sv). It owns every
 // pipeline stage, the cross-stage FIFOs and Wires between them, and the SM's memory port (or
 // borrows one). tick() seeds, evaluates back-to-front and commits every stage once per cycle
@@ -65,18 +68,14 @@ public:
     // Advance one cycle. Returns true if simulation should continue.
     bool tick();
 
-    // Why run() gave the machine back.
-    //   Finished          — every warp retired and the pipeline drained.
-    //   GbarReady         — num_sms > 1 only: this SM reached a grid barrier and drained
-    //                       (spec sec 4.9.1); the caller releases it and calls run() again.
-    //   CyclesExhausted   — the max_cycles budget, cumulative over every run() call, ran out.
-    enum class RunStatus { Finished, GbarReady, CyclesExhausted };
+    // Finished: every warp retired and the pipeline drained. CyclesExhausted: the max_cycles
+    // budget, cumulative over every run() call, ran out.
+    enum class RunStatus { Finished, CyclesExhausted };
 
-    // Run to completion, to a grid barrier, or to max_cycles. At num_sms <= 1 the SM plays
-    // its own sync node inside tick() (spec sec 4.9.1), so run() never returns GbarReady; a
-    // lone SM inside the soc composition (soc_seam_applies() in mem_port_link.h) runs as a
-    // one-SM MultiSmMachine and cycle_count() afterwards is the machine's count. The multi-SM
-    // machine ticks SMs directly and does not call run() (multi_sm_machine.h).
+    // Run to completion or to max_cycles. A lone SM plays its own sync node inside tick()
+    // (spec sec 4.9.1); one inside the soc composition (soc_seam_applies() in mem_port_link.h)
+    // runs as a one-SM MultiSmMachine and cycle_count() afterwards is the machine's count.
+    // The multi-SM machine ticks SMs directly and does not call run() (multi_sm_machine.h).
     RunStatus run(uint64_t max_cycles = 0);
 
     // True when this SM may cross a grid barrier (spec sec 4.9.1): every resident warp has
@@ -134,6 +133,11 @@ private:
     bool copy_counters_drained() const;
     void discard_writeback_results();
     bool all_warps_done() const;
+    // A sweep entry's step in one phase; an entry with none throws.
+    void seed_stage(TickStage stage);
+    void evaluate_stage(TickStage stage);
+    void commit_stage(TickStage stage, bool frozen_tick);
+    void compensate_panic_flush(bool frozen_tick);
     // Ungated commit of every cross-stage FIFO, run after the stages' own commits. No such
     // FIFO is enrolled in a stage's gated commit, so a frozen stage cannot block a pop.
     void commit_cross_stage_fifos();
@@ -174,6 +178,7 @@ private:
     // outside the soc composition; stepped at each tick's end, its grant consumed at the next top.
     GbarSmFace self_face_;
     std::unique_ptr<GbarSyncNode> self_node_;
+    std::vector<GbarSyncNode::Inputs> self_node_inputs_ = std::vector<GbarSyncNode::Inputs>(1);  // timing-naming-allow: self_node_'s one-entry input vector, rewritten before each step
     void consume_self_gbar_release();
     void step_self_gbar_join();
 

@@ -15,6 +15,15 @@
 
 namespace gpu_sim {
 
+namespace {
+
+// A spacing of S cycles armed at the pick, one cycle after the evaluation it
+// is anchored to (spec sec 4.3), so the countdown reads 0 at the evaluation S
+// cycles later.
+uint32_t arm_spacing(uint32_t spacing) { return spacing > 0 ? spacing - 1 : 0; }
+
+}  // namespace
+
 SchedulerIssueOutcome WarpScheduler::unit_busy_outcome(ExecUnit unit) {
     switch (unit) {
         case ExecUnit::ALU:      return SchedulerIssueOutcome::UNIT_BUSY_ALU;
@@ -56,13 +65,41 @@ void WarpScheduler::count_issue_mix(const DecodedInstruction& d) {
     }
 }
 
-void WarpScheduler::issue_consumed(WarpId warp, const DecodedInstruction& d,
-                                   SchedulerIssueOutcome outcome) {
+bool WarpScheduler::consume_at_issue(WarpId warp, const BufferEntry& entry) {
+    const InstructionType type = entry.decoded.type;
+    switch (type) {
+        case InstructionType::BARRIER:
+        case InstructionType::GBARRIER:
+        case InstructionType::TWAIT:
+        case InstructionType::COPY_WAIT:
+        case InstructionType::TMEMBASE:
+        case InstructionType::INVALID:
+        case InstructionType::EBREAK:
+            break;
+        default:
+            return false;
+    }
+    // An INVALID on a warp the functional model has retired is fetch-ahead
+    // padding past its ECALL and retires without executing (spec sec 4.8.4).
+    if (type != InstructionType::INVALID || func_model_.is_warp_active(warp)) {
+        func_model_.execute(warp, entry.pc);
+    }
+    SchedulerIssueOutcome outcome = SchedulerIssueOutcome::ISSUED;
+    if (type == InstructionType::BARRIER) {
+        barrier_arrived_.next_mut()[warp] = true;  // until the sec 4.9 release
+        stats_.barrier_arrivals++;
+        outcome = SchedulerIssueOutcome::AT_BARRIER;
+    } else if (type == InstructionType::GBARRIER) {
+        gbar_arrived_.next_mut()[warp] = true;  // until the sec 4.9.1 release
+        stats_.gbarrier_arrivals++;
+        outcome = SchedulerIssueOutcome::AT_GBARRIER;
+    }
     warps_[warp].instr_buffer.stage_pop();
     diagnostics_.next_mut()[warp] = outcome;
     stats_.total_instructions_issued++;
     stats_.warp_instructions[warp]++;
-    count_issue_mix(d);
+    count_issue_mix(entry.decoded);
+    return true;
 }
 
 WarpScheduler::WarpScheduler(uint32_t num_warps, WarpState* warps,
@@ -304,12 +341,27 @@ void WarpScheduler::act_rank() {
 }
 
 WarpScheduler::PickEffects WarpScheduler::select_rank() {
-    PickEffects picked;
+    release_barrier();
+    const Pick pick = scan();
+    if (!pick.valid) {
+        count_idle(pick);
+        return PickEffects{};
+    }
+    if (consume_at_issue(pick.warp, pick.entry)) {
+        // Every pick pops one entry, so ELIG judges the winner's next entry.
+        PickEffects picked;
+        picked.valid = true;
+        picked.warp = pick.warp;
+        return picked;
+    }
+    return book_issue(pick);
+}
 
-    // ---- Barrier release (broadcast, spec sec 4.9) -------------------------
-    // Counted from committed state, so a just-released warp cannot be counted
-    // into the wave it left; the clear lands in the staged slot, so this
-    // cycle's scan re-admits the warps. A retired warp drops out of the count.
+void WarpScheduler::release_barrier() {
+    // Broadcast (spec sec 4.9). Counted from committed state, so a just-released
+    // warp cannot be counted into the wave it left; the clear lands in the
+    // staged slot, so this cycle's scan re-admits the warps. A retired warp
+    // drops out of the count.
     uint32_t active_count = 0;
     uint32_t arrived_count = 0;
     for (uint32_t w = 0; w < num_warps_; ++w) {
@@ -328,15 +380,10 @@ WarpScheduler::PickEffects WarpScheduler::select_rank() {
             stats_.barrier_smem_drain_hold_cycles++;
         }
     }
+}
 
-    bool issued = false;
-    bool any_buffer_empty = false;
-    bool any_active = false;
-    uint32_t selected_warp = 0;
-    BufferEntry selected_entry{};
-    bool has_selected_entry = false;
-    bool selected_reserves_shld = false;
-
+WarpScheduler::Pick WarpScheduler::scan() {
+    Pick pick;
     const auto& verdicts = verdict_.current();
 
     // The loose round-robin scan (spec sec 4.3): residency, both barrier
@@ -352,7 +399,7 @@ WarpScheduler::PickEffects WarpScheduler::select_rank() {
             diagnostics_.next_mut()[w] = SchedulerIssueOutcome::INACTIVE;
             continue;
         }
-        any_active = true;
+        pick.any_active = true;
 
         // Parked at the barrier: read staged, so the release above re-admits it
         // this cycle. Ahead of the later gates so a parked warp credits none
@@ -379,7 +426,7 @@ WarpScheduler::PickEffects WarpScheduler::select_rank() {
         if (!v.has_entry || warps_[w].instr_buffer.is_empty()) {
             stats_.warp_stall_buffer_empty[w]++;
             diagnostics_.next_mut()[w] = SchedulerIssueOutcome::BUFFER_EMPTY;
-            any_buffer_empty = true;
+            pick.any_buffer_empty = true;
             continue;
         }
 
@@ -419,255 +466,209 @@ WarpScheduler::PickEffects WarpScheduler::select_rank() {
 
         diagnostics_.next_mut()[w] = SchedulerIssueOutcome::READY_NOT_SELECTED;
 
-        if (!issued) {
-            issued = true;
-            selected_warp = w;
-            selected_entry = entry;
-            has_selected_entry = true;
-            selected_reserves_shld = v.shld_reserve;
+        if (!pick.valid) {
+            pick.valid = true;
+            pick.warp = w;
+            pick.entry = entry;
+            pick.shld_reserve = v.shld_reserve;
         }
     }
+    return pick;
+}
 
-    if (!issued) {
-        stats_.scheduler_idle_cycles++;
-        if (any_buffer_empty)
-            stats_.scheduler_frontend_stall_cycles++;
-        else if (any_active)
-            stats_.scheduler_stall_backend_cycles++;
-        return picked;
-    }
+void WarpScheduler::count_idle(const Pick& pick) {
+    stats_.scheduler_idle_cycles++;
+    if (pick.any_buffer_empty)
+        stats_.scheduler_frontend_stall_cycles++;
+    else if (pick.any_active)
+        stats_.scheduler_stall_backend_cycles++;
+}
 
-    // Every pick pops one entry, so ELIG judges the winner's next entry.
+WarpScheduler::PickEffects WarpScheduler::book_issue(const Pick& pick) {
+    PickEffects picked;
     picked.valid = true;
-    picked.warp = selected_warp;
+    picked.warp = pick.warp;
+    const WarpId warp = pick.warp;
+    const DecodedInstruction& d = pick.entry.decoded;
 
-    // Issue-consumed arms (BARRIER, GBARRIER, TWAIT, CPWAIT, TMEMBASE, INVALID,
-    // EBREAK): the op takes the cycle's issue slot and executes functionally,
-    // but produces no issue-face record, reaches no unit, reserves no writeback
-    // slot and sets no pending bit.
-    if (has_selected_entry &&
-        selected_entry.decoded.type == InstructionType::BARRIER) {
-        // Park the warp until the release (spec sec 4.9).
-        func_model_.execute(selected_warp, selected_entry.pc);
-        barrier_arrived_.next_mut()[selected_warp] = true;
-        issue_consumed(selected_warp, selected_entry.decoded,
-                       SchedulerIssueOutcome::AT_BARRIER);
-        stats_.barrier_arrivals++;
-    } else if (has_selected_entry &&
-               selected_entry.decoded.type == InstructionType::GBARRIER) {
-        // Park the warp until the machine grants the grid release (spec sec 4.9.1).
-        func_model_.execute(selected_warp, selected_entry.pc);
-        gbar_arrived_.next_mut()[selected_warp] = true;
-        issue_consumed(selected_warp, selected_entry.decoded,
-                       SchedulerIssueOutcome::AT_GBARRIER);
-        stats_.gbarrier_arrivals++;
-    } else if (has_selected_entry &&
-               selected_entry.decoded.type == InstructionType::TWAIT) {
-        // The verdict already held it until the counter met the threshold
-        // (spec sec 2.5); selected, it completes.
-        func_model_.execute(selected_warp, selected_entry.pc);
-        issue_consumed(selected_warp, selected_entry.decoded);
-    } else if (has_selected_entry &&
-               selected_entry.decoded.type == InstructionType::COPY_WAIT) {
-        // TWAIT's twin on the outstanding-copy counter (spec sec 2.7.3).
-        func_model_.execute(selected_warp, selected_entry.pc);
-        issue_consumed(selected_warp, selected_entry.decoded);
-    } else if (has_selected_entry &&
-               selected_entry.decoded.type == InstructionType::TMEMBASE) {
-        // execute() latches the new base in program order (spec sec 2.5), the
-        // base every later resolved_tmem_row() of this warp reads.
-        func_model_.execute(selected_warp, selected_entry.pc);
-        issue_consumed(selected_warp, selected_entry.decoded);
-    } else if (has_selected_entry &&
-               selected_entry.decoded.type == InstructionType::INVALID) {
-        // Fault registration point (spec sec 4.8.4 points 1 and 5): execute()
-        // latches cause 0x2, or 0x8 for a fetch past instruction memory. On a
-        // warp the functional model has already retired, the INVALID is
-        // fetch-ahead padding past its ECALL and retires without executing.
-        if (func_model_.is_warp_active(selected_warp)) {
-            func_model_.execute(selected_warp, selected_entry.pc);
-        }
-        issue_consumed(selected_warp, selected_entry.decoded);
-    } else if (has_selected_entry &&
-               selected_entry.decoded.type == InstructionType::EBREAK) {
-        // Fault registration point (spec sec 4.8.4 point 1): execute() latches
-        // the panic with the r31-lane-0 cause; TimingModel observes it next tick.
-        func_model_.execute(selected_warp, selected_entry.pc);
-        issue_consumed(selected_warp, selected_entry.decoded);
-    } else if (has_selected_entry) {
-        IssueOutput out;
-        out.decoded = selected_entry.decoded;
-        out.warp_id = selected_warp;
-        out.pc = selected_entry.pc;
-        out.trace = func_model_.execute(selected_warp, selected_entry.pc);
-        // The functional model's peak is monotonic, so a copy is the peak so far.
-        stats_.divergence_stack_peak = func_model_.divergence_stack_peak();
-        out.prediction = selected_entry.prediction;
+    IssueOutput out;
+    out.decoded = d;
+    out.warp_id = warp;
+    out.pc = pick.entry.pc;
+    out.trace = func_model_.execute(warp, pick.entry.pc);
+    // The functional model's peak is monotonic, so a copy is the peak so far.
+    stats_.divergence_stack_peak = func_model_.divergence_stack_peak();
+    out.prediction = pick.entry.prediction;
 
-        // A CPASYNC that faults at its own execute() (cause 0xB or 0x7) is
-        // neither handed to the engine nor counted (spec sec 2.7.2, 4.6.2):
-        // the counter's only decrement is the engine's completion. Issue is
-        // inhibited once a panic is observed, so is_panicked() here means this
-        // instruction faulted.
-        const bool copy_desc_faulted =
-            selected_entry.decoded.type == InstructionType::COPY_ASYNC &&
-            func_model_.is_panicked();
+    // A CPASYNC that faults at its own execute() (cause 0xB or 0x7) is
+    // neither handed to the engine nor counted (spec sec 2.7.2, 4.6.2):
+    // the counter's only decrement is the engine's completion. Issue is
+    // inhibited once a panic is observed, so is_panicked() here means this
+    // instruction faulted.
+    const bool copy_desc_faulted =
+        d.type == InstructionType::COPY_ASYNC && func_model_.is_panicked();
 
-        // Staged: the buffer's committed state holds for the rest of the cycle,
-        // and TimingModel::tick() commits the pop with decode's push.
-        warps_[selected_warp].instr_buffer.stage_pop();
+    // Staged: the buffer's committed state holds for the rest of the cycle,
+    // and TimingModel::tick() commits the pop with decode's push.
+    warps_[warp].instr_buffer.stage_pop();
 
-        // ---- Issue-side bookkeeping for the selected warp ------------------
-        // Anchored at the evaluation cycle, one before this pick (spec sec
-        // 4.3): a bitmap offset OFF is claimed at slot OFF - 1, and a spacing S
-        // is armed as S - 1 so the countdown reads 0 at the evaluation S cycles
-        // after the one this pick belongs to.
-        const DecodedInstruction& d = selected_entry.decoded;
-        const ExecUnit target = d.target_unit;
-        const bool writes_back = d.has_rd && d.rd != 0;
-        const uint32_t offset = issue_to_writeback_offset(target);
-        const auto arm_spacing = [](uint32_t spacing) -> uint32_t {
-            return spacing > 0 ? spacing - 1 : 0;
-        };
-
-        if (target == ExecUnit::LDST) {
-            // A global op reserves no writeback slot (variable latency). A
-            // reservable SHLD claims the slot at evaluate + smem_wb_offset_ and
-            // stamps its deadline onto the issued op.
-            const bool is_shared_op =
-                d.type == InstructionType::SHARED_LOAD ||
-                d.type == InstructionType::SHARED_STORE;
-            const size_t shld_slot =
-                smem_wb_offset_ > 0 ? bitmap_slot(smem_wb_offset_ - 1) : 0;
-            if (selected_reserves_shld) {
-                assert(!writeback_bitmap_.next()[shld_slot] &&
-                       "the verdict's free SHLD slot cannot be claimed between the "
-                       "evaluation and its pick");
-                writeback_bitmap_.next_mut()[shld_slot] = ExecUnit::LDST;
-                // The reserved slot's logical cycle: evaluation cycle + offset.
-                out.smem_wb_deadline =
-                    logical_cycle_.next() + smem_wb_offset_ - 1;
-                smem_pred_valid_.set_next(true);
-                smem_pred_free_.set_next(out.smem_wb_deadline);
-                stats_.smem_wb_reserved++;
-            } else if (is_shared_op) {
-                smem_pred_valid_.set_next(false);
-            }
-            // Each op counts on its own path's total only (spec sec 4.3).
-            if (is_shared_op) {
-                smem_issued_total_.set_next(smem_issued_total_.next() + 1);
-                picked.path_shared = true;
-            } else {
-                ldst_issued_total_.set_next(ldst_issued_total_.next() + 1);
-                picked.path_global = true;
-            }
-            // The LSU-outstanding counter counts global ops only: a shared op
-            // never reaches the coalescer, so nothing would decrement it.
-            if (scoreboard_ != nullptr && !is_shared_op) {
-                scoreboard_->increment_outstanding_lsu(selected_warp);
-                picked.lsu_inc = true;
-            }
-            if (ldst_iteration_latency_ > 0) {
-                unit_busy_.next_mut()[exec_unit_index(ExecUnit::LDST)] =
-                    arm_spacing(ldst_iteration_latency_);
-            }
-        } else if (target == ExecUnit::DIVIDE) {
-            // The travel window, then the worst-case writeback slot (spec sec
-            // 4.3); an early drain does not release the slot.
-            unit_busy_.next_mut()[exec_unit_index(ExecUnit::DIVIDE)] =
-                arm_spacing(kDivideTravelWindow);
-            if (writes_back) {
-                writeback_bitmap_.next_mut()[bitmap_slot(offset - 1)] = target;
-            }
-        } else if (target == ExecUnit::TENSOR) {
-            // Off-arbiter (spec sec 4.6.1): backpressure is the FIFO gate only.
-            tensor_issued_total_.set_next(tensor_issued_total_.next() + 1);
-            picked.path_tensor = true;
-        } else if (target == ExecUnit::COPY) {
-            // Off-arbiter (spec sec 4.6.2). A faulted descriptor is never
-            // pushed, so counting it would hold a FIFO slot for the whole run.
-            if (!copy_desc_faulted) {
-                copy_issued_total_.set_next(copy_issued_total_.next() + 1);
-                picked.path_copy = true;
-            }
-        } else if (target != ExecUnit::NONE) {
-            // ExecUnit::NONE (INVALID) has no table entry and is retired above.
-            if (target == ExecUnit::MULTIPLY) {
-                unit_busy_.next_mut()[exec_unit_index(ExecUnit::MULTIPLY)] =
-                    arm_spacing(multiply_iteration_latency_);
-            } else if (target == ExecUnit::SFU) {
-                unit_busy_.next_mut()[exec_unit_index(ExecUnit::SFU)] =
-                    arm_spacing(sfu_iteration_latency_);
-            } else if (kUnitIterationLatency[exec_unit_index(target)] > 0) {
-                unit_busy_.next_mut()[exec_unit_index(target)] =
-                    arm_spacing(kUnitIterationLatency[exec_unit_index(target)]);
-            }
-            if (writes_back) {
-                writeback_bitmap_.next_mut()[bitmap_slot(offset - 1)] = target;
-            }
-        }
-
-        if (!copy_desc_faulted) {
-            act_.set_next(out);
-        }
-
-        // A fully inactive global load sets no pending bit (spec sec 8): it
-        // never reaches the arbiter's commit face, the only clear. Every other
-        // unit presents there whatever the mask, so its set stays paired. The
-        // LSU-outstanding count is kept: the op holds a coalescer entry.
-        // Classified by decoded type: the trace's is_shared_* flags read false
-        // at a zero mask.
-        const bool inactive_global_load =
-            target == ExecUnit::LDST &&
-            d.type != InstructionType::SHARED_LOAD &&
-            d.type != InstructionType::SHARED_STORE &&
-            out.trace.active_mask == 0;
-        if (scoreboard_ != nullptr && writes_back && !inactive_global_load) {
-            scoreboard_->set_pending(selected_warp, d.rd);
-            picked.set_rd = d.rd;
-        }
-        // Outstanding-tensor counter (spec sec 8): +1 per TMEM-writing op;
-        // TensorUnit::commit() decrements it when the write commits.
-        if (scoreboard_ != nullptr &&
-            (d.type == InstructionType::TMMA ||
-             d.type == InstructionType::TMEM_LOAD ||
-             d.type == InstructionType::TMEM_ZERO)) {
-            scoreboard_->increment_outstanding_tensor(selected_warp);
-            picked.tensor_inc = true;
-        }
-        // Beside the counter it shadows: the checker's pending rows and the
-        // counter must gain an op on the same event (tmem_hazard_tracker.h).
-        observe_tmem_hazard(selected_warp, d, selected_entry.pc);
-        // Outstanding-copy counter (spec sec 2.7, 8): +1 per CPASYNC;
-        // CopyEngine::commit() decrements it when the last scratchpad write commits.
-        if (scoreboard_ != nullptr && d.type == InstructionType::COPY_ASYNC &&
-            !copy_desc_faulted) {
-            scoreboard_->increment_outstanding_copy(selected_warp);
-            picked.copy_inc = true;
-        }
-
-        diagnostics_.next_mut()[selected_warp] = SchedulerIssueOutcome::ISSUED;
-        stats_.total_instructions_issued++;
-        stats_.warp_instructions[selected_warp]++;
-        count_issue_mix(d);
-        // Counted at issue: SETRPC carries DivergenceOutcome::NONE and never
-        // reaches the ALU's divergence resolve (spec sec 2.6).
-        if (d.type == InstructionType::SETRPC) {
-            stats_.setrpc_issued++;
-        }
-
-        if (branch_tracker_ != nullptr &&
-            (d.type == InstructionType::BRANCH ||
-             d.type == InstructionType::JAL ||
-             d.type == InstructionType::JALR ||
-             d.type == InstructionType::JOIN)) {
-            // Visible at the next SELECT. JOIN may redirect, so it shadows like
-            // a branch (spec sec 2.6, 4.2); SETRPC never redirects and does not.
-            branch_tracker_->note_branch_issued(selected_warp);
-        }
+    const ExecUnit target = d.target_unit;
+    const bool writes_back = d.has_rd && d.rd != 0;
+    if (target == ExecUnit::LDST) {
+        book_ldst(pick, out, picked);
+    } else if (target == ExecUnit::DIVIDE) {
+        book_divide(d);
+    } else if (target == ExecUnit::TENSOR) {
+        book_tensor(picked);
+    } else if (target == ExecUnit::COPY) {
+        book_copy(copy_desc_faulted, picked);
+    } else if (target != ExecUnit::NONE) {
+        book_fixed(d);
     }
 
+    if (!copy_desc_faulted) {
+        act_.set_next(out);
+    }
+
+    // A fully inactive global load sets no pending bit (spec sec 8): it
+    // never reaches the arbiter's commit face, the only clear. Every other
+    // unit presents there whatever the mask, so its set stays paired. The
+    // LSU-outstanding count is kept: the op holds a coalescer entry.
+    // Classified by decoded type: the trace's is_shared_* flags read false
+    // at a zero mask.
+    const bool inactive_global_load =
+        target == ExecUnit::LDST &&
+        d.type != InstructionType::SHARED_LOAD &&
+        d.type != InstructionType::SHARED_STORE &&
+        out.trace.active_mask == 0;
+    if (scoreboard_ != nullptr && writes_back && !inactive_global_load) {
+        scoreboard_->set_pending(warp, d.rd);
+        picked.set_rd = d.rd;
+    }
+    // Outstanding-tensor counter (spec sec 8): +1 per TMEM-writing op;
+    // TensorUnit::commit() decrements it when the write commits.
+    if (scoreboard_ != nullptr &&
+        (d.type == InstructionType::TMMA ||
+         d.type == InstructionType::TMEM_LOAD ||
+         d.type == InstructionType::TMEM_ZERO)) {
+        scoreboard_->increment_outstanding_tensor(warp);
+        picked.tensor_inc = true;
+    }
+    // Beside the counter it shadows: the checker's pending rows and the
+    // counter must gain an op on the same event (tmem_hazard_tracker.h).
+    observe_tmem_hazard(warp, d, pick.entry.pc);
+    // Outstanding-copy counter (spec sec 2.7, 8): +1 per CPASYNC;
+    // CopyEngine::commit() decrements it when the last scratchpad write commits.
+    if (scoreboard_ != nullptr && d.type == InstructionType::COPY_ASYNC &&
+        !copy_desc_faulted) {
+        scoreboard_->increment_outstanding_copy(warp);
+        picked.copy_inc = true;
+    }
+
+    diagnostics_.next_mut()[warp] = SchedulerIssueOutcome::ISSUED;
+    stats_.total_instructions_issued++;
+    stats_.warp_instructions[warp]++;
+    count_issue_mix(d);
+    // Counted at issue: SETRPC carries DivergenceOutcome::NONE and never
+    // reaches the ALU's divergence resolve (spec sec 2.6).
+    if (d.type == InstructionType::SETRPC) {
+        stats_.setrpc_issued++;
+    }
+
+    if (branch_tracker_ != nullptr &&
+        (d.type == InstructionType::BRANCH ||
+         d.type == InstructionType::JAL ||
+         d.type == InstructionType::JALR ||
+         d.type == InstructionType::JOIN)) {
+        // Visible at the next SELECT. JOIN may redirect, so it shadows like
+        // a branch (spec sec 2.6, 4.2); SETRPC never redirects and does not.
+        branch_tracker_->note_branch_issued(warp);
+    }
     return picked;
+}
+
+void WarpScheduler::book_ldst(const Pick& pick, IssueOutput& out,
+                              PickEffects& picked) {
+    // A global op reserves no writeback slot (variable latency). A
+    // reservable SHLD claims the slot at evaluate + smem_wb_offset_ and
+    // stamps its deadline onto the issued op.
+    const DecodedInstruction& d = pick.entry.decoded;
+    const bool is_shared_op = d.type == InstructionType::SHARED_LOAD ||
+                              d.type == InstructionType::SHARED_STORE;
+    const size_t shld_slot =
+        smem_wb_offset_ > 0 ? bitmap_slot(smem_wb_offset_ - 1) : 0;
+    if (pick.shld_reserve) {
+        assert(!writeback_bitmap_.next()[shld_slot] &&
+               "the verdict's free SHLD slot cannot be claimed between the "
+               "evaluation and its pick");
+        writeback_bitmap_.next_mut()[shld_slot] = ExecUnit::LDST;
+        // The reserved slot's logical cycle: evaluation cycle + offset.
+        out.smem_wb_deadline = logical_cycle_.next() + smem_wb_offset_ - 1;
+        smem_pred_valid_.set_next(true);
+        smem_pred_free_.set_next(out.smem_wb_deadline);
+        stats_.smem_wb_reserved++;
+    } else if (is_shared_op) {
+        smem_pred_valid_.set_next(false);
+    }
+    // Each op counts on its own path's total only (spec sec 4.3).
+    if (is_shared_op) {
+        smem_issued_total_.set_next(smem_issued_total_.next() + 1);
+        picked.path_shared = true;
+    } else {
+        ldst_issued_total_.set_next(ldst_issued_total_.next() + 1);
+        picked.path_global = true;
+    }
+    // The LSU-outstanding counter counts global ops only: a shared op
+    // never reaches the coalescer, so nothing would decrement it.
+    if (scoreboard_ != nullptr && !is_shared_op) {
+        scoreboard_->increment_outstanding_lsu(pick.warp);
+        picked.lsu_inc = true;
+    }
+    if (ldst_iteration_latency_ > 0) {
+        unit_busy_.next_mut()[exec_unit_index(ExecUnit::LDST)] =
+            arm_spacing(ldst_iteration_latency_);
+    }
+}
+
+void WarpScheduler::book_divide(const DecodedInstruction& d) {
+    // The travel window, then the worst-case writeback slot (spec sec
+    // 4.3); an early drain does not release the slot.
+    unit_busy_.next_mut()[exec_unit_index(ExecUnit::DIVIDE)] =
+        arm_spacing(kDivideTravelWindow);
+    if (d.has_rd && d.rd != 0) {
+        writeback_bitmap_.next_mut()[bitmap_slot(
+            issue_to_writeback_offset(ExecUnit::DIVIDE) - 1)] = ExecUnit::DIVIDE;
+    }
+}
+
+void WarpScheduler::book_tensor(PickEffects& picked) {
+    // Off-arbiter (spec sec 4.6.1): backpressure is the FIFO gate only.
+    tensor_issued_total_.set_next(tensor_issued_total_.next() + 1);
+    picked.path_tensor = true;
+}
+
+void WarpScheduler::book_copy(bool desc_faulted, PickEffects& picked) {
+    // Off-arbiter (spec sec 4.6.2). A faulted descriptor is never
+    // pushed, so counting it would hold a FIFO slot for the whole run.
+    if (!desc_faulted) {
+        copy_issued_total_.set_next(copy_issued_total_.next() + 1);
+        picked.path_copy = true;
+    }
+}
+
+void WarpScheduler::book_fixed(const DecodedInstruction& d) {
+    const ExecUnit target = d.target_unit;
+    if (target == ExecUnit::MULTIPLY) {
+        unit_busy_.next_mut()[exec_unit_index(ExecUnit::MULTIPLY)] =
+            arm_spacing(multiply_iteration_latency_);
+    } else if (target == ExecUnit::SFU) {
+        unit_busy_.next_mut()[exec_unit_index(ExecUnit::SFU)] =
+            arm_spacing(sfu_iteration_latency_);
+    }
+    if (d.has_rd && d.rd != 0) {
+        writeback_bitmap_.next_mut()[bitmap_slot(
+            issue_to_writeback_offset(target) - 1)] = target;
+    }
 }
 
 void WarpScheduler::count_verdict_stall(WarpId warp, const IssueVerdict& v) {
@@ -721,241 +722,237 @@ void WarpScheduler::count_verdict_stall(WarpId warp, const IssueVerdict& v) {
 void WarpScheduler::elig_rank(const PickEffects& picked) {
     auto& verdicts = verdict_.next_mut();
     for (uint32_t w = 0; w < MAX_WARPS; ++w) {
-        IssueVerdict v;
-        if (w >= num_warps_) {
-            verdicts[w] = v;
-            continue;
+        verdicts[w] = judge_candidate(w, picked);
+    }
+}
+
+WarpScheduler::IssueVerdict WarpScheduler::judge_candidate(
+    WarpId w, const PickEffects& picked) const {
+    IssueVerdict v;
+    if (w >= num_warps_) return v;
+
+    // The candidate is the head entry, or for the warp this cycle's pick
+    // pops, the entry behind it (spec sec 4.2's two-deep face).
+    const bool own = picked.valid && picked.warp == w;
+    const auto& buf = warps_[w].instr_buffer;
+    const size_t idx = own ? 1 : 0;
+    if (buf.size() <= idx) return v;  // BUFFER_EMPTY: nothing to judge
+    const BufferEntry& entry = buf.entry(idx);
+    const DecodedInstruction& decoded = entry.decoded;
+    v.has_entry = true;
+    v.pc = entry.pc;
+
+    if (!is_scoreboard_clear(w, decoded, own ? picked.set_rd : 0)) {
+        v.outcome = SchedulerIssueOutcome::SCOREBOARD;
+        return v;
+    }
+
+    // TWAIT gate (spec sec 2.5, 4.3): held while the warp's outstanding-
+    // tensor count exceeds the unsigned 12-bit threshold in imm (0 = full
+    // drain). This cycle's pick of the same warp's TMEM writer is folded in.
+    if (decoded.type == InstructionType::TWAIT) {
+        const uint32_t threshold = static_cast<uint32_t>(decoded.imm);
+        const uint32_t outstanding =
+            scoreboard_ != nullptr
+                ? scoreboard_->current_outstanding_tensor(w) +
+                      (own && picked.tensor_inc ? 1u : 0u)
+                : 0;
+        if (outstanding > threshold) {
+            v.outcome = SchedulerIssueOutcome::AT_TWAIT;
+            return v;
         }
+    }
 
-        // The candidate is the head entry, or for the warp this cycle's pick
-        // pops, the entry behind it (spec sec 4.2's two-deep face).
-        const bool own = picked.valid && picked.warp == w;
-        const auto& buf = warps_[w].instr_buffer;
-        const size_t idx = own ? 1 : 0;
-        if (buf.size() <= idx) {
-            verdicts[w] = v;  // BUFFER_EMPTY: nothing to judge
-            continue;
+    // CPWAIT gate (spec sec 2.7.3, 4.3): the TWAIT gate on the warp's
+    // outstanding-copy count.
+    if (decoded.type == InstructionType::COPY_WAIT) {
+        const uint32_t threshold = static_cast<uint32_t>(decoded.imm);
+        const uint32_t outstanding =
+            scoreboard_ != nullptr
+                ? scoreboard_->current_outstanding_copy(w) +
+                      (own && picked.copy_inc ? 1u : 0u)
+                : 0;
+        if (outstanding > threshold) {
+            v.outcome = SchedulerIssueOutcome::AT_CPWAIT;
+            return v;
         }
-        const BufferEntry& entry = buf.entry(idx);
-        const DecodedInstruction& decoded = entry.decoded;
-        v.has_entry = true;
-        v.pc = entry.pc;
+    }
 
-        if (!is_scoreboard_clear(w, decoded, own ? picked.set_rd : 0)) {
-            v.outcome = SchedulerIssueOutcome::SCOREBOARD;
-            verdicts[w] = v;
-            continue;
-        }
-
-        // TWAIT gate (spec sec 2.5, 4.3): held while the warp's outstanding-
-        // tensor count exceeds the unsigned 12-bit threshold in imm (0 = full
-        // drain). This cycle's pick of the same warp's TMEM writer is folded in.
-        if (decoded.type == InstructionType::TWAIT) {
-            const uint32_t threshold = static_cast<uint32_t>(decoded.imm);
-            const uint32_t outstanding =
-                scoreboard_ != nullptr
-                    ? scoreboard_->current_outstanding_tensor(w) +
-                          (own && picked.tensor_inc ? 1u : 0u)
-                    : 0;
-            if (outstanding > threshold) {
-                v.outcome = SchedulerIssueOutcome::AT_TWAIT;
-                verdicts[w] = v;
-                continue;
-            }
-        }
-
-        // CPWAIT gate (spec sec 2.7.3, 4.3): the TWAIT gate on the warp's
-        // outstanding-copy count.
-        if (decoded.type == InstructionType::COPY_WAIT) {
-            const uint32_t threshold = static_cast<uint32_t>(decoded.imm);
-            const uint32_t outstanding =
-                scoreboard_ != nullptr
-                    ? scoreboard_->current_outstanding_copy(w) +
-                          (own && picked.copy_inc ? 1u : 0u)
-                    : 0;
-            if (outstanding > threshold) {
-                v.outcome = SchedulerIssueOutcome::AT_CPWAIT;
-                verdicts[w] = v;
-                continue;
-            }
-        }
-
-        // Combined issue gate ------------------------------------------------
-        const ExecUnit target = decoded.target_unit;
-        const bool writes_back = decoded.has_rd && decoded.rd != 0;
-        v.unit = target;
-        // The candidate's arbiter-consume cycle from this evaluation (spec sec
-        // 4.7); 0 for units that never reserve.
-        const uint32_t offset = issue_to_writeback_offset(target);
-
-        if (target == ExecUnit::LDST) {
-            // (1) Addr-gen spacing, shared by global and shared ops: the walk's
-            // select rank holds one op and accept() overwrites it (spec sec 4.3).
-            if (unit_busy_.next()[exec_unit_index(ExecUnit::LDST)] > 0) {
-                v.outcome = SchedulerIssueOutcome::UNIT_BUSY_LDST;
-                v.bin = StallBin::UNIT_COUNTDOWN;
-                verdicts[w] = v;
-                continue;
-            }
-            // (1b) Per-warp LSU-outstanding gate (spec sec 4.3, 5.2.1): the
-            // gather file gives a warp gather_entries buffers. Held here, the op
-            // blocks only its own warp, not the coalescer FIFO behind it. The
-            // counter's clears are registered completion events, so a warp is
-            // re-eligible the cycle after its op completes.
-            const bool issue_is_global =
-                decoded.type != InstructionType::SHARED_LOAD &&
-                decoded.type != InstructionType::SHARED_STORE;
-            if (issue_is_global && gather_entries_ > 0 &&
-                scoreboard_ != nullptr &&
-                scoreboard_->current_outstanding_lsu(w) +
-                        (own && picked.lsu_inc ? 1u : 0u) >=
-                    gather_entries_) {
-                v.outcome = SchedulerIssueOutcome::LSU_OUTSTANDING;
-                v.bin = StallBin::LSU_OUTSTANDING;
-                verdicts[w] = v;
-                continue;
-            }
-            // (2) Per-path occupancy against the path's FIFO capacity plus the
-            // occupancy margin (spec sec 4.3). Global: FIFO depth + issued not
-            // yet pushed + entries open but not yet pushed (the first-beat
-            // straddle). Shared: issued minus the unit's completions, which
-            // spans the FIFO and the op in service. Issued totals are staged
-            // (they carry this cycle's pick); producer totals are last cycle's.
-            const bool issue_is_shared = !issue_is_global;
-            uint32_t population = 0;
-            uint32_t fifo_depth = 0;
-            uint32_t margin = 0;
-            if (issue_is_shared) {
-                const uint64_t completions = prod_prev_.current().smem_completions;
-                population = static_cast<uint32_t>(
-                    smem_issued_total_.next() - completions);
-                fifo_depth = ldst_ ? ldst_->current_shared_fifo_capacity() : 0;
-                margin = occupancy_margin(own, picked.path_shared);
-            } else {
-                const uint32_t fifo_size = ldst_ ? ldst_->current_fifo_size() : 0;
-                const uint32_t fifo_pushes = prod_prev_.current().ldst_pushes;
-                const uint32_t opening =
-                    ldst_ ? ldst_->current_fifo_entries_opening() : 0;
-                population = fifo_size + opening +
-                             (ldst_issued_total_.next() - fifo_pushes);
-                fifo_depth = ldst_ ? ldst_->current_fifo_capacity() : 0;
-                margin = occupancy_margin(own, picked.path_global);
-            }
-            if (fifo_depth != 0 && population + margin > fifo_depth) {
-                v.outcome = SchedulerIssueOutcome::UNIT_BUSY_LDST;
-                v.bin = StallBin::LDST_FIFO_FULL;
-                verdicts[w] = v;
-                continue;
-            }
-            // (3) SHLD reserved-writeback gate (spec sec 4.3, 4.7). A reservable
-            // load whose slot is claimed is deferred a cycle rather than issued
-            // unreserved onto a claimed slot, which would stall writeback. An
-            // unreservable load issues unreserved and retires through the
-            // preempting drain.
-            const bool reservable = smem_reservable(decoded, writes_back);
-            if (reservable &&
-                writeback_bitmap_.next()[bitmap_slot(smem_wb_offset_)]) {
-                v.outcome = SchedulerIssueOutcome::UNIT_BUSY_LDST;
-                v.bin = StallBin::SHLD_DEFERRAL;
-                verdicts[w] = v;
-                continue;
-            }
-            v.shld_reserve = reservable;
-        } else if (target == ExecUnit::DIVIDE) {
-            // DIVIDE structural hazard (spec sec 4.3): the busy wire OR the
-            // travel window. Busy is a committed read, so a fall is honored by
-            // the next cycle's evaluation.
-            const bool divide_busy =
-                divide_unit_ != nullptr && divide_unit_->current_busy();
-            const bool in_travel_window =
-                unit_busy_.next()[exec_unit_index(ExecUnit::DIVIDE)] > 0;
-            if (divide_busy || in_travel_window) {
-                v.outcome = SchedulerIssueOutcome::UNIT_BUSY_DIVIDE;
-                v.bin = StallBin::UNIT_COUNTDOWN;
-                verdicts[w] = v;
-                continue;
-            }
-            // Refuse a divide whose worst-case writeback slot is already claimed.
-            if (writes_back && writeback_bitmap_.next()[bitmap_slot(offset)]) {
-                v.outcome = SchedulerIssueOutcome::UNIT_BUSY_DIVIDE;
-                v.bin = StallBin::WRITEBACK_CONTENTION;
-                verdicts[w] = v;
-                continue;
-            }
-        } else if (target == ExecUnit::TENSOR) {
-            // Tensor-FIFO occupancy (spec sec 4.3), margin included.
-            const uint64_t fifo_pushes = prod_prev_.current().tensor_pushes;
-            const uint32_t fifo_size =
-                tensor_unit_ != nullptr ? tensor_unit_->current_fifo_size() : 0;
-            const uint32_t fifo_depth =
-                tensor_unit_ != nullptr ? tensor_unit_->current_fifo_capacity() : 0;
-            const uint64_t in_flight = tensor_issued_total_.next() - fifo_pushes;
-            const uint32_t margin = occupancy_margin(own, picked.path_tensor);
-            if (fifo_depth != 0 &&
-                fifo_size + static_cast<uint32_t>(in_flight) + margin > fifo_depth) {
-                v.outcome = SchedulerIssueOutcome::UNIT_BUSY_TENSOR;
-                v.bin = StallBin::TENSOR_FIFO_FULL;
-                verdicts[w] = v;
-                continue;
-            }
-            // Shared-store RAW gate (spec sec 4.3, 5.7): TMMA/TMEMLD wait for an
-            // empty shared path (a store not yet at the unit) and a quiescent
-            // store path (a counted store whose bank write is still landing).
-            // The pin is read a cycle before the verdict is used; a store that
-            // makes it busy in between has already issued and is refused here.
-            const bool reads_scratchpad =
-                decoded.type == InstructionType::TMMA ||
-                decoded.type == InstructionType::TMEM_LOAD;
-            if (reads_scratchpad && smem_unit_ != nullptr) {
-                const bool path_empty =
-                    smem_issued_total_.next() ==
-                    prod_prev_.current().smem_completions;
-                if (!path_empty || !smem_unit_->current_store_path_quiescent()) {
-                    v.outcome = SchedulerIssueOutcome::SMEM_STORE_DRAIN;
-                    v.bin = StallBin::SMEM_STORE_DRAIN;
-                    verdicts[w] = v;
-                    continue;
-                }
-            }
-        } else if (target == ExecUnit::COPY) {
-            // Copy-FIFO occupancy (spec sec 4.3, WAIT_COPY_FIFO_FULL), margin included.
-            const uint64_t fifo_pushes = prod_prev_.current().copy_pushes;
-            const uint32_t fifo_size =
-                copy_engine_ != nullptr ? copy_engine_->current_fifo_size() : 0;
-            const uint32_t fifo_depth =
-                copy_engine_ != nullptr ? copy_engine_->current_fifo_capacity() : 0;
-            const uint64_t in_flight = copy_issued_total_.next() - fifo_pushes;
-            const uint32_t margin = occupancy_margin(own, picked.path_copy);
-            if (fifo_depth != 0 &&
-                fifo_size + static_cast<uint32_t>(in_flight) + margin > fifo_depth) {
-                v.outcome = SchedulerIssueOutcome::UNIT_BUSY_COPY;
-                v.bin = StallBin::COPY_FIFO_FULL;
-                verdicts[w] = v;
-                continue;
-            }
-        } else if (target != ExecUnit::NONE) {
-            // ExecUnit::NONE (INVALID) has no table entry; it falls through to
-            // selection, which retires it scheduler-side.
-            if (unit_busy_.next()[exec_unit_index(target)] > 0) {
-                v.outcome = unit_busy_outcome(target);
-                v.bin = StallBin::UNIT_COUNTDOWN;
-                verdicts[w] = v;
-                continue;
-            }
-            // Writeback-port hazard; this cycle's pick is already in the staged
-            // bitmap.
-            if (writes_back && writeback_bitmap_.next()[bitmap_slot(offset)]) {
-                v.outcome = unit_busy_outcome(target);
-                v.bin = StallBin::WRITEBACK_CONTENTION;
-                verdicts[w] = v;
-                continue;
-            }
-        }
-
+    // Combined issue gate.
+    const ExecUnit target = decoded.target_unit;
+    v.unit = target;
+    bool pass = true;
+    if (target == ExecUnit::LDST) {
+        pass = judge_ldst(w, decoded, own, picked, v);
+    } else if (target == ExecUnit::DIVIDE) {
+        pass = judge_divide(decoded, v);
+    } else if (target == ExecUnit::TENSOR) {
+        pass = judge_tensor(decoded, own, picked, v);
+    } else if (target == ExecUnit::COPY) {
+        pass = judge_copy(own, picked, v);
+    } else if (target != ExecUnit::NONE) {
+        // ExecUnit::NONE (INVALID) falls through to selection, which
+        // retires it scheduler-side.
+        pass = judge_fixed(decoded, v);
+    }
+    if (pass) {
         v.eligible = true;
         v.outcome = SchedulerIssueOutcome::READY_NOT_SELECTED;
-        verdicts[w] = v;
     }
+    return v;
+}
+
+bool WarpScheduler::refuse(IssueVerdict& v, SchedulerIssueOutcome outcome,
+                           StallBin bin) {
+    v.outcome = outcome;
+    v.bin = bin;
+    return false;
+}
+
+bool WarpScheduler::judge_ldst(WarpId w, const DecodedInstruction& d, bool own,
+                               const PickEffects& picked,
+                               IssueVerdict& v) const {
+    // (1) Addr-gen spacing, shared by global and shared ops: the walk's
+    // select rank holds one op and accept() overwrites it (spec sec 4.3).
+    if (unit_busy_.next()[exec_unit_index(ExecUnit::LDST)] > 0) {
+        return refuse(v, SchedulerIssueOutcome::UNIT_BUSY_LDST,
+                      StallBin::UNIT_COUNTDOWN);
+    }
+    // (1b) Per-warp LSU-outstanding gate (spec sec 4.3, 5.2.1): the
+    // gather file gives a warp gather_entries buffers. Held here, the op
+    // blocks only its own warp, not the coalescer FIFO behind it. The
+    // counter's clears are registered completion events, so a warp is
+    // re-eligible the cycle after its op completes.
+    const bool issue_is_global = d.type != InstructionType::SHARED_LOAD &&
+                                 d.type != InstructionType::SHARED_STORE;
+    if (issue_is_global && gather_entries_ > 0 && scoreboard_ != nullptr &&
+        scoreboard_->current_outstanding_lsu(w) +
+                (own && picked.lsu_inc ? 1u : 0u) >=
+            gather_entries_) {
+        return refuse(v, SchedulerIssueOutcome::LSU_OUTSTANDING,
+                      StallBin::LSU_OUTSTANDING);
+    }
+    // (2) Per-path occupancy (spec sec 4.3). Global: FIFO depth + entries
+    // open but not yet pushed (the first-beat straddle) + issued not yet
+    // pushed. Shared: issued minus the unit's completions, which spans the
+    // FIFO and the op in service. Issued totals are staged (they carry
+    // this cycle's pick); producer totals are last cycle's.
+    bool full = false;
+    if (!issue_is_global) {
+        const uint64_t completions = prod_prev_.current().smem_completions;
+        full = fifo_over(0,
+                         static_cast<uint32_t>(smem_issued_total_.next() -
+                                               completions),
+                         occupancy_margin(own, picked.path_shared),
+                         ldst_ ? ldst_->current_shared_fifo_capacity() : 0);
+    } else {
+        const uint32_t fifo_size = ldst_ ? ldst_->current_fifo_size() : 0;
+        const uint32_t opening =
+            ldst_ ? ldst_->current_fifo_entries_opening() : 0;
+        full = fifo_over(fifo_size + opening,
+                         ldst_issued_total_.next() -
+                             prod_prev_.current().ldst_pushes,
+                         occupancy_margin(own, picked.path_global),
+                         ldst_ ? ldst_->current_fifo_capacity() : 0);
+    }
+    if (full) {
+        return refuse(v, SchedulerIssueOutcome::UNIT_BUSY_LDST,
+                      StallBin::LDST_FIFO_FULL);
+    }
+    // (3) SHLD reserved-writeback gate (spec sec 4.3, 4.7). A reservable
+    // load whose slot is claimed is deferred a cycle rather than issued
+    // unreserved onto a claimed slot, which would stall writeback. An
+    // unreservable load issues unreserved and retires through the
+    // preempting drain.
+    const bool reservable = smem_reservable(d, d.has_rd && d.rd != 0);
+    if (reservable && writeback_bitmap_.next()[bitmap_slot(smem_wb_offset_)]) {
+        return refuse(v, SchedulerIssueOutcome::UNIT_BUSY_LDST,
+                      StallBin::SHLD_DEFERRAL);
+    }
+    v.shld_reserve = reservable;
+    return true;
+}
+
+bool WarpScheduler::judge_divide(const DecodedInstruction& d,
+                                 IssueVerdict& v) const {
+    // The busy wire OR the travel window (spec sec 4.3). Busy is a committed
+    // read, so a fall is honored by the next cycle's evaluation.
+    const bool divide_busy =
+        divide_unit_ != nullptr && divide_unit_->current_busy();
+    const bool in_travel_window =
+        unit_busy_.next()[exec_unit_index(ExecUnit::DIVIDE)] > 0;
+    if (divide_busy || in_travel_window) {
+        return refuse(v, SchedulerIssueOutcome::UNIT_BUSY_DIVIDE,
+                      StallBin::UNIT_COUNTDOWN);
+    }
+    // Refuse a divide whose worst-case writeback slot is already claimed.
+    if (d.has_rd && d.rd != 0 &&
+        writeback_bitmap_.next()[bitmap_slot(
+            issue_to_writeback_offset(ExecUnit::DIVIDE))]) {
+        return refuse(v, SchedulerIssueOutcome::UNIT_BUSY_DIVIDE,
+                      StallBin::WRITEBACK_CONTENTION);
+    }
+    return true;
+}
+
+bool WarpScheduler::judge_tensor(const DecodedInstruction& d, bool own,
+                                 const PickEffects& picked,
+                                 IssueVerdict& v) const {
+    if (tensor_unit_ != nullptr &&
+        fifo_over(tensor_unit_->current_fifo_size(),
+                  static_cast<uint32_t>(tensor_issued_total_.next() -
+                                        prod_prev_.current().tensor_pushes),
+                  occupancy_margin(own, picked.path_tensor),
+                  tensor_unit_->current_fifo_capacity())) {
+        return refuse(v, SchedulerIssueOutcome::UNIT_BUSY_TENSOR,
+                      StallBin::TENSOR_FIFO_FULL);
+    }
+    // Shared-store RAW gate (spec sec 4.3, 5.7): TMMA/TMEMLD wait for an
+    // empty shared path (a store not yet at the unit) and a quiescent
+    // store path (a counted store whose bank write is still landing).
+    // The pin is read a cycle before the verdict is used; a store that
+    // makes it busy in between has already issued and is refused here.
+    const bool reads_scratchpad = d.type == InstructionType::TMMA ||
+                                  d.type == InstructionType::TMEM_LOAD;
+    if (reads_scratchpad && smem_unit_ != nullptr) {
+        const bool path_empty = smem_issued_total_.next() ==
+                                prod_prev_.current().smem_completions;
+        if (!path_empty || !smem_unit_->current_store_path_quiescent()) {
+            return refuse(v, SchedulerIssueOutcome::SMEM_STORE_DRAIN,
+                          StallBin::SMEM_STORE_DRAIN);
+        }
+    }
+    return true;
+}
+
+bool WarpScheduler::judge_copy(bool own, const PickEffects& picked,
+                               IssueVerdict& v) const {
+    if (copy_engine_ != nullptr &&
+        fifo_over(copy_engine_->current_fifo_size(),
+                  static_cast<uint32_t>(copy_issued_total_.next() -
+                                        prod_prev_.current().copy_pushes),
+                  occupancy_margin(own, picked.path_copy),
+                  copy_engine_->current_fifo_capacity())) {
+        return refuse(v, SchedulerIssueOutcome::UNIT_BUSY_COPY,
+                      StallBin::COPY_FIFO_FULL);
+    }
+    return true;
+}
+
+bool WarpScheduler::judge_fixed(const DecodedInstruction& d,
+                                IssueVerdict& v) const {
+    const ExecUnit target = d.target_unit;
+    if (unit_busy_.next()[exec_unit_index(target)] > 0) {
+        return refuse(v, unit_busy_outcome(target), StallBin::UNIT_COUNTDOWN);
+    }
+    // Writeback-port hazard at the candidate's sec 4.7 offset; this cycle's
+    // pick is already in the staged bitmap.
+    if (d.has_rd && d.rd != 0 &&
+        writeback_bitmap_.next()[bitmap_slot(issue_to_writeback_offset(target))]) {
+        return refuse(v, unit_busy_outcome(target),
+                      StallBin::WRITEBACK_CONTENTION);
+    }
+    return true;
 }
 
 void WarpScheduler::commit() {

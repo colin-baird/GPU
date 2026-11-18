@@ -22,52 +22,20 @@
 
 namespace gpu_sim {
 
-// Environment seeds. Each *_env_default() is called from its SimConfig field's default
-// initializer, so every SimConfig built anywhere in the tree -- including the ones the
-// self-contained multi-launch benches construct themselves -- picks an override up with no
-// per-bench wiring. An unset, unparsable or out-of-range value yields the default.
-
-// GPU_SIM_SMEM_FIXED_MAPPING seeds shared_mem_fixed_mapping: true (spec sec 5.7) unless
-// "0", which selects the bank-conflict-degree charge for A/B comparison.
-bool smem_fixed_mapping_env_default();
-
-// GPU_SIM_SHARED_MEM_BANKS seeds shared_mem_banks: 16 (spec sec 5.7), or another power of
-// two in [1, WARP_SIZE].
-uint32_t smem_banks_env_default();
-
-// GPU_SIM_WRITE_BUFFER_DEPTH seeds write_buffer_depth: 4 (spec sec 5.3.2), or another value
-// in [1, 256]. dramsim3_request_fifo_depth's default is derived from the field, so a swept
-// depth stays consistent with validate().
-uint32_t write_buffer_depth_env_default();
-
-// GPU_SIM_L1_BANKED_LINE_PORT seeds l1_banked_line_port: true (the banked quarter-bank
-// lane<->line port, spec sec 5.3.1) unless "0", which selects the unconditional whole-line
-// port, the regression anchor and A/B baseline.
-bool l1_banked_line_port_env_default();
-
-// GPU_SIM_L1_BANK_MAP seeds l1_bank_map: "quarter" (the architectural mapping) unless
-// "interleaved".
-std::string l1_bank_map_env_default();
-
-// GPU_SIM_L1_BANK_PACKING seeds l1_bank_packing: "phased" (the architectural fixed-phase
-// walk) unless "dynamic".
-std::string l1_bank_packing_env_default();
-
-// GPU_SIM_NUM_LDST_UNITS seeds num_ldst_units: 8 (spec sec 5.1, a 4-cycle AGEN cadence), or
-// another value in [1, 32]. A warp memory op occupies AGEN for
-// ceil(WARP_SIZE / num_ldst_units) cycles.
-uint32_t num_ldst_units_env_default();
-
-// The idealized global load/store path. GPU_SIM_IDEAL_LDST_LATENCY seeds
-// ideal_ldst_latency_cycles, the agen-entry-to-writeback latency in [0, 4096]; 0 leaves the
-// real memory system in place. GPU_SIM_IDEAL_LDST_INTERVAL seeds ideal_ldst_interval_cycles,
-// the black box's acceptance interval: 6, or another value in [1, 4096].
-uint32_t ideal_ldst_latency_env_default();
-uint32_t ideal_ldst_interval_env_default();
-
-// GPU_SIM_THREADS seeds sim_threads: 4, or another value in [1, 32]. The field states who
-// pins it and why.
-uint32_t sim_threads_env_default();
+// Environment seeds, called from the default initializers of the fields they name, so every
+// SimConfig built anywhere picks an override up with no per-bench wiring. A field's row in
+// kFields (sim/src/config.cpp) holds its variable, default and accepted values; an unset,
+// unparsable or out-of-range value yields the default.
+bool smem_fixed_mapping_env_default();       // GPU_SIM_SMEM_FIXED_MAPPING
+uint32_t smem_banks_env_default();           // GPU_SIM_SHARED_MEM_BANKS
+uint32_t write_buffer_depth_env_default();   // GPU_SIM_WRITE_BUFFER_DEPTH
+bool l1_banked_line_port_env_default();      // GPU_SIM_L1_BANKED_LINE_PORT
+std::string l1_bank_map_env_default();       // GPU_SIM_L1_BANK_MAP
+std::string l1_bank_packing_env_default();   // GPU_SIM_L1_BANK_PACKING
+uint32_t num_ldst_units_env_default();       // GPU_SIM_NUM_LDST_UNITS
+uint32_t ideal_ldst_latency_env_default();   // GPU_SIM_IDEAL_LDST_LATENCY
+uint32_t ideal_ldst_interval_env_default();  // GPU_SIM_IDEAL_LDST_INTERVAL
+uint32_t sim_threads_env_default();          // GPU_SIM_THREADS
 
 struct SimConfig {
     // Default DRAM burst size in bytes (BL8 x 32-bit). Named so the
@@ -168,7 +136,7 @@ struct SimConfig {
     // loop whose 32 lanes each exit in a different iteration.
     uint32_t divergence_stack_depth = 32;
 
-    // Load/Store
+    // Load/Store. A warp memory op occupies AGEN for ceil(WARP_SIZE / num_ldst_units) cycles.
     uint32_t num_ldst_units = num_ldst_units_env_default();
     uint32_t addr_gen_fifo_depth = 4;
     // Load gather buffers per resident warp (spec sec 5.2.1). The file holds

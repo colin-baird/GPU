@@ -51,7 +51,88 @@ std::string write_temp_file(const std::vector<uint8_t>& bytes) {
     return path;
 }
 
+void put16(std::vector<uint8_t>& bytes, size_t at, uint16_t v) {
+    bytes[at] = static_cast<uint8_t>(v);
+    bytes[at + 1] = static_cast<uint8_t>(v >> 8);
+}
+
+void put32(std::vector<uint8_t>& bytes, size_t at, uint32_t v) {
+    for (int b = 0; b < 4; ++b) bytes[at + b] = static_cast<uint8_t>(v >> (8 * b));
+}
+
+// ELF header field offsets (ELF32).
+constexpr size_t kEntry = 24, kPhoff = 28, kPhentsize = 42, kPhnum = 44;
+constexpr size_t kEhdrSize = 52, kPhdrSize = 32;
+
+// A well-formed ELF32 RISC-V file: entry 0x40, one PT_LOAD segment of two
+// words (nop, ebreak) at vaddr 0x40, the program header table right after the
+// ELF header and the segment bytes after the table.
+std::vector<uint8_t> make_elf() {
+    std::vector<uint8_t> bytes(kEhdrSize + kPhdrSize + 8, 0);
+    bytes[0] = 0x7F; bytes[1] = 'E'; bytes[2] = 'L'; bytes[3] = 'F';
+    bytes[4] = 1;   // ELFCLASS32
+    bytes[5] = 1;   // ELFDATA2LSB
+    bytes[6] = 1;   // EV_CURRENT
+    put16(bytes, 16, 2);    // ET_EXEC
+    put16(bytes, 18, 243);  // EM_RISCV
+    put32(bytes, 20, 1);
+    put32(bytes, kEntry, 0x40);
+    put32(bytes, kPhoff, kEhdrSize);
+    put16(bytes, 40, kEhdrSize);
+    put16(bytes, kPhentsize, kPhdrSize);
+    put16(bytes, kPhnum, 1);
+    const size_t ph = kEhdrSize;
+    const uint32_t seg_off = kEhdrSize + kPhdrSize;
+    put32(bytes, ph + 0, 1);         // PT_LOAD
+    put32(bytes, ph + 4, seg_off);   // p_offset
+    put32(bytes, ph + 8, 0x40);      // p_vaddr
+    put32(bytes, ph + 12, 0x40);     // p_paddr
+    put32(bytes, ph + 16, 8);        // p_filesz
+    put32(bytes, ph + 20, 8);        // p_memsz
+    put32(bytes, seg_off, 0x00000013u);
+    put32(bytes, seg_off + 4, 0x00100073u);
+    return bytes;
+}
+
 } // namespace
+
+TEST_CASE("ElfLoader: a well-formed ELF yields its entry and PT_LOAD segment",
+          "[elf_loader]") {
+    const std::string path = write_temp_file(make_elf());
+    const ProgramImage image = load_program_image(path);
+    std::remove(path.c_str());
+    CHECK(image.entry_pc == 0x40u);
+    REQUIRE(image.segments.size() == 1);
+    CHECK(image.segments[0].vaddr == 0x40u);
+    CHECK(image.segments[0].data.size() == 8);
+}
+
+TEST_CASE("ElfLoader: a malformed ELF is rejected, never loaded with segments missing",
+          "[elf_loader]") {
+    std::vector<uint8_t> bytes = make_elf();
+    SECTION("file header cut short") {
+        // Shorter than an ELF header but carrying the magic: not a raw binary.
+        bytes.resize(20);
+    }
+    SECTION("program header table cut short") {
+        bytes.resize(kEhdrSize + kPhdrSize / 2);
+    }
+    SECTION("program header table past the end of the file") {
+        put32(bytes, kPhoff, 0xFFFFFFF0u);
+    }
+    SECTION("second program header past the end of the file") {
+        put16(bytes, kPhnum, 2);
+    }
+    SECTION("e_phentsize smaller than a program header") {
+        put16(bytes, kPhentsize, 16);
+    }
+    SECTION("e_phentsize zero") {
+        put16(bytes, kPhentsize, 0);
+    }
+    const std::string path = write_temp_file(bytes);
+    CHECK_THROWS_AS(load_program_image(path), std::runtime_error);
+    std::remove(path.c_str());
+}
 
 TEST_CASE("ElfLoader: fitting segments load into the correct memories",
           "[elf_loader]") {

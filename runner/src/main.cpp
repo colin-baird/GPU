@@ -59,10 +59,9 @@ int main(int argc, char* argv[]) {
         if (arg == "--help") {
             print_usage(argv[0]);
             return runner_exit::CLEAN;
-        } else if (arg.substr(0, 10) == "--backend=") {
-            backend_name = arg.substr(10);
-        } else if (arg.substr(0, 9) == "--config=") {
-            config_path = arg.substr(9);
+        } else if (flag_value(arg, "--backend=", backend_name) ||
+                   flag_value(arg, "--config=", config_path)) {
+            continue;
         } else if (arg.substr(0, 2) != "--" && program_path.empty()) {
             program_path = arg;
         }

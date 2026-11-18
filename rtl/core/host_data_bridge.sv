@@ -147,7 +147,7 @@ module host_data_bridge #(
     localparam int unsigned AXI_BEAT_BYTES = AXI_DATA_W / 8;
     localparam int unsigned AXI_BEAT_SHIFT = $clog2(AXI_BEAT_BYTES);
 
-    // The AXI3 burst cap, and the byte span one capped sub-burst covers.
+    // The AXI3 burst cap and its byte span.
     localparam int unsigned SUB_MAX   = 16;
     localparam int unsigned SUB_W     = $clog2(SUB_MAX + 1);
     localparam int unsigned SUB_SHIFT = AXI_BEAT_SHIFT + 4;   // 512 bytes
@@ -164,7 +164,7 @@ module host_data_bridge #(
     localparam int unsigned W_REC_W = AXI_BE_W + AXI_DATA_W;
     localparam int unsigned R_REC_W = 2 + AXI_DATA_W;
 
-    // The window tag: the address bits above HBM_ADDR_W that select this window.
+    // The window tag: the address bits above HBM_ADDR_W.
     localparam int unsigned TAG_W     = ADDR_W - HBM_ADDR_W;
     localparam int unsigned WIN_TAG_I = 1 << (WIN_BIT - HBM_ADDR_W);
     localparam logic [TAG_W-1:0] WIN_TAG = WIN_TAG_I[TAG_W-1:0];
@@ -203,43 +203,34 @@ module host_data_bridge #(
     endgenerate
 
     // Slow domain: command legality (invariant 1).
-    logic [DMA_W-1:0]  aw_dma_beats;
-    logic [SPAN_W-1:0] aw_span;
-    logic [SPAN_W-1:0] aw_last_byte;
+    function automatic logic cmd_illegal(input logic [ADDR_W-1:0] addr,
+                                         input logic [LEN_W-1:0]  len,
+                                         input logic [DMA_W-1:0]  dma_beats,
+                                         input logic [2:0]        size,
+                                         input logic [1:0]        burst);
+        logic [SPAN_W-1:0] span;
+        logic [SPAN_W-1:0] last_byte;
+        span = '0;
+        span[BEAT_SHIFT +: DMA_W] = dma_beats;
+        last_byte = {1'b0, addr[HBM_ADDR_W-1:0]} + span - SPAN_ONE;
+        cmd_illegal = (size != AXSIZE_C) ||
+                      !((burst == BURST_INCR) ||
+                        ((burst == BURST_FIXED) && (len == '0))) ||
+                      (addr[BEAT_SHIFT-1:0] != '0) ||
+                      (addr[ADDR_W-1:HBM_ADDR_W] != WIN_TAG) ||
+                      last_byte[SPAN_W-1];
+    endfunction
+
+    logic [DMA_W-1:0] aw_dma_beats;
+    logic [DMA_W-1:0] ar_dma_beats;
+    logic             aw_bad;
+    logic             ar_bad;
     assign aw_dma_beats = {1'b0, s_awlen} + DMA_ONE;
-    always_comb begin
-        aw_span = '0;
-        aw_span[BEAT_SHIFT +: DMA_W] = aw_dma_beats;
-    end
-    assign aw_last_byte = {1'b0, s_awaddr[HBM_ADDR_W-1:0]} + aw_span - SPAN_ONE;
-
-    logic aw_bad;
-    assign aw_bad = !host_allow ||
-                    (s_awsize != AXSIZE_C) ||
-                    !((s_awburst == BURST_INCR) ||
-                      ((s_awburst == BURST_FIXED) && (s_awlen == 8'd0))) ||
-                    (s_awaddr[BEAT_SHIFT-1:0] != '0) ||
-                    (s_awaddr[ADDR_W-1:HBM_ADDR_W] != WIN_TAG) ||
-                    aw_last_byte[SPAN_W-1];
-
-    logic [DMA_W-1:0]  ar_dma_beats;
-    logic [SPAN_W-1:0] ar_span;
-    logic [SPAN_W-1:0] ar_last_byte;
     assign ar_dma_beats = {1'b0, s_arlen} + DMA_ONE;
-    always_comb begin
-        ar_span = '0;
-        ar_span[BEAT_SHIFT +: DMA_W] = ar_dma_beats;
-    end
-    assign ar_last_byte = {1'b0, s_araddr[HBM_ADDR_W-1:0]} + ar_span - SPAN_ONE;
-
-    logic ar_bad;
+    assign aw_bad = !host_allow ||
+                    cmd_illegal(s_awaddr, s_awlen, aw_dma_beats, s_awsize, s_awburst);
     assign ar_bad = !host_allow ||
-                    (s_arsize != AXSIZE_C) ||
-                    !((s_arburst == BURST_INCR) ||
-                      ((s_arburst == BURST_FIXED) && (s_arlen == 8'd0))) ||
-                    (s_araddr[BEAT_SHIFT-1:0] != '0) ||
-                    (s_araddr[ADDR_W-1:HBM_ADDR_W] != WIN_TAG) ||
-                    ar_last_byte[SPAN_W-1];
+                    cmd_illegal(s_araddr, s_arlen, ar_dma_beats, s_arsize, s_arburst);
 
     // Slow domain: the write path.
     typedef enum logic [1:0] {
@@ -428,24 +419,20 @@ module host_data_bridge #(
                     end
                     if (r_beat_take) begin
                         rlo_have_q <= 1'b0;
-                        if (rleft_q == '0) begin
-                            rstate_q <= HR_IDLE;
-                        end else begin
-                            rleft_q <= rleft_q - {{(LEN_W-1){1'b0}}, 1'b1};
-                        end
                     end
                 end
-                HR_ERR: begin
-                    if (r_beat_take) begin
-                        if (rleft_q == '0) begin
-                            rstate_q <= HR_IDLE;
-                        end else begin
-                            rleft_q <= rleft_q - {{(LEN_W-1){1'b0}}, 1'b1};
-                        end
-                    end
-                end
+                HR_ERR: ;
                 default: rstate_q <= HR_IDLE;
             endcase
+
+            // s_rvalid stands only in HR_BEATS and HR_ERR.
+            if (r_beat_take) begin
+                if (rleft_q == '0) begin
+                    rstate_q <= HR_IDLE;
+                end else begin
+                    rleft_q <= rleft_q - {{(LEN_W-1){1'b0}}, 1'b1};
+                end
+            end
         end
     end
 

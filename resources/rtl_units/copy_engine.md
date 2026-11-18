@@ -9,23 +9,23 @@
   itself. Gates every staged action at the top of the unit: FIFO push, response
   pop, line-read staging, grant, line-buffer read and presentation (and so the
   completion event the presentation carries). Fill-beat capture is exempt.
-- **Descriptor in** (`acc_*`, REGISTERED forward from `copy_dispatch`). The
-  functional model's resolved descriptor, snapshotted at issue (§2.7.1).
+- **Descriptor in** (`acc_*`, REGISTERED forward from `copy_dispatch`, no added
+  cycle), assembled there from the dispatch operands and the per-warp shape file:
+  §2.7.1's dispatch-point snapshot, observationally the sim's issue-point one.
 - **Occupancy out** (`fifo_full_q` / `fifo_size_q` / `fifo_pushes_q`).
   `fifo_pushes_q` is a wrapping committed push count; the scheduler's §4.3 gate
-  computes in-flight copies modulo its width.
-- **Transport client** (§5.3.4). The unit owns its id range
-  `[NUM_MSHRS, NUM_MSHRS + COPY_MAX_INFLIGHT)`: it emits request ids into it and
-  screens responses and beats against it, so the request id it exports is the
-  full transport id and the cluster mux needs no knowledge of the id space.
+  reads only its changes (each one a take), so the wrap is harmless.
+- **Transport client** (§5.3.4). The unit owns its id range `[NUM_MSHRS,
+  NUM_MSHRS + COPY_MAX_INFLIGHT)`: it emits request ids into it and screens
+  responses and beats by `id >= NUM_MSHRS` (no higher id is issued), so the id it
+  exports is the full transport id and the cluster mux needs no id-space knowledge.
   - `mem_rd_req_*_q`: a one-cycle presentation per line read; acceptance is unconditional.
   - `mem_rd_slot_staged` (COMBINATIONAL backward): the cache's same-cycle
     staging decision for the shared read slot. The engine stages only while it
     is low, so the cache always wins and an idle engine perturbs nothing. This
     is the information the sim's `next_read_request_staged()` peek carries.
-  - `mem_resp_valid_q` / `mem_resp_id_q` (show-ahead) and `mem_resp_pop`
-    (COMBINATIONAL): the cache leaves copy-range heads un-popped and this unit
-    pops exactly those.
+  - `mem_resp_valid_q` / `mem_resp_id_q` (show-ahead) and `mem_resp_pop` (COMBINATIONAL):
+    the cache leaves copy-range heads un-popped and this unit pops exactly those.
   - `fill_beat_*_q`: one presentation per beat, guaranteed accept, no backward
     wire. The unit captures beats in its id range.
 - **Scratchpad write edge** (§5.7, `smem_unit` at `ENG_WRITE_CLIENT = 1`).
@@ -34,11 +34,10 @@
   `eng_cl_value` are zero (identity); the formatter places each word in the slot
   equal to its destination bank. `eng_cl_en` is driven only under the committed
   grant; `smem_unit` does not re-gate it.
-- **Grant** (`eng_owned_q` REGISTERED, `eng_acquire` COMBINATIONAL backward).
-  This unit, as requester, owns the grant register; the acquire wire closes the
-  same-cycle tie in the engine's favour. Acquire waits for
-  `!eng_wr_port_busy_q`, so a draining `SHST` is never truncated, and, under
-  `SINGLE_PORT`, for `!strm_owned_q`.
+- **Grant** (`eng_owned_q` REGISTERED, `eng_acquire` COMBINATIONAL backward). This
+  unit, as requester, owns the grant register; the acquire wire closes the same-cycle
+  tie in the engine's favour. Acquire waits for `!eng_wr_port_busy_q`, so a draining
+  `SHST` is never truncated, and, under `SINGLE_PORT`, for `!strm_owned_q`.
 - **Completion out** (`comp_valid_q` / `comp_warp_q`). One pulse per descriptor,
   at most one per cycle, in FIFO arrival order (§4.6.2's RTL obligation). The
   delivery register is not gated by `stall`: its consumer, the scoreboard,
@@ -65,9 +64,9 @@ A row's write cadence (§4.6.2 Write cadence), with P the pop that completes it:
 
 | Cycle | Event |
 |---|---|
-| P | last beat captured; metadata popped |
+| P | metadata popped; the last beat is captured on this cycle at the latest |
 | P+1 | `row_ready_q` stands; `fmt_load`; first entry read; `eng_acquire` |
-| P+2 | second priming read; `hold_q` takes the first entry; `eng_owned_q` |
+| P+2 | second priming read, if the row has a second entry; `hold_q` takes the first entry; `eng_owned_q` |
 | P+3 | first group presented |
 
 Groups then present one per port-owned cycle. After a row's last group at Q,
@@ -101,24 +100,25 @@ done when it is handed over.
 4. **The line-buffer read is frozen with `hold_q`.** `ram_ren` carries `!stall`,
    and `prim_ram_sdp` at `OUTPUT_REG = 0` updates `rdata_q` only on an accepted
    read, so the datum holds across a freeze for the capture after it. At
-   `OUTPUT_REG = 1` the second rank advances un-gated and the lookahead would
-   hold the wrong half-line. Checked by `g_line_buffer_output_reg_guard`.
+   `OUTPUT_REG = 1` the second rank advances un-gated and the lookahead would hold
+   the wrong half-line. `g_line_buffer_output_reg_guard` checks `OUTPUT_REG = 0`;
+   "a frozen cycle is not a cycle" exercises the `ram_ren` gating.
 5. **Completions are in arrival order.** They come only off the FIFO head.
    Checked by "completions retire in FIFO arrival order across warps".
 6. **An out-of-scratchpad record is dropped and all-zero.** The row field is
    `BANK_ROW_W` bits and would alias into a live row (§5.7 clamp-tolerant
    drop); all-zero keeps the two `--x-assign` modes equal. Checked by "an
    out-of-range destination word is dropped".
-7. **The id space fits the transport id field.** Checked by
-   `g_id_space_guard`; it also makes `MEM_ID_W > SLOT_W`.
-8. **`iw_first_q` / `iw_more_q` equal `iw_row_q == 0` / `iw_row_q < hd_r`.**
-   `hd_r` is constant while `iw_row_q != 0` (the head pops only at
-   `desc_done`, which zeroes the count) and `iw_row_q <= hd_r`. `iw_more_q` is
-   written at each row start as "the new count is not `hd_r`". At
-   `iw_row_q == 0` the predicate is `hd_r != 0`, true by `R >= 1`, so
-   `iw_first_q` shorts it; an illegal `R == 0` is undefined. Unchecked.
+7. **The id space fits the transport id field.** Checked by `g_id_space_guard`;
+   with `g_slot_guard` it also makes `MEM_ID_W > SLOT_W`.
+8. **`iw_first_q` is `iw_row_q == 0`; `iw_more_q` is `iw_row_q < hd_r` while
+   `iw_row_q != 0`** (a retire zeroes the count, not `iw_more_q`). `hd_r` is fixed
+   while `iw_row_q != 0` (the head pops only at `desc_done`, which zeroes the
+   count) and `iw_row_q <= hd_r`; each row start writes `iw_more_q` as "the new
+   count is not `hd_r`". At `iw_row_q == 0` the predicate is `hd_r != 0`, true by
+   `R >= 1`, so `iw_first_q` shorts it; an illegal `R == 0` is undefined. Unchecked.
 9. **The descriptor snapshot is never stale at `fmt_load`.** `fr_load` needs
-   `iw_row_q == 0`, which holds only after `desc_done`, which also clears
+   `iw_row_q == 0`, which holds only after reset or `desc_done`, which also clears
    `fmt_active_q`. At `desc_done` the window holds only the retiring row, so
    `row_ready_q` is false the cycle after and stays false until a row of the
    next descriptor has been issued and has landed. Unchecked.
@@ -176,11 +176,11 @@ walker (`fr_*`) on the load cycle and the formatter's registers after. Hence
 flops: `row_ready_q` is evaluated on the window's next state; each source arm
 carries its own out-of-scratchpad verdicts (`fr_hi_*_q`, `fmt_hi_*_q`); the
 descriptor's mode and row length are snapshotted into `fr_tile_q` /
-`fr_words_q` at `fr_load`, so no staging path reads the command FIFO's head.
-Counter thresholds the readiness recurrence needs are carried as flags beside
-their counters (`iw_first_q`, `iw_more_q`, `iw_un_z*_q`, `rw_z*_q`,
-`rw_cnt_ge*_q`), updated on the same event. `line_issue` is the last select in
-each next-state expression because it arrives late.
+`fr_words_q` at `fr_load`, so no formatter path reads the command FIFO's head
+(line-read staging does). Counter thresholds the readiness recurrence needs are
+carried as flags beside their counters (`iw_first_q`, `iw_more_q`, `iw_un_z*_q`,
+`rw_z*_q`, `rw_cnt_ge*_q`), updated on the same event. `line_issue` is the last
+select in each next-state expression because it arrives late.
 
 **Narrow destination arithmetic.** A destination word address matters only
 through bank (4 bits), row (9) and an out-of-range verdict. The base is split

@@ -7,8 +7,8 @@ source header's invariants. Quoted test cases are in `rtl/tb/warp_scheduler/tb_w
 
 **Head face, from `instr_buffer`.** Two entries per warp. The buffer owes:
 
-- After `hd_pop` for a warp at cycle N, its `hd1` of N is its `hd0` of N+1. One instruction is
-  presented as `hd0` with `hd1` invalid.
+- After `hd_pop` for a warp at cycle N, its `hd1` of N is its `hd0` of N+1, absent a same-cycle
+  redirect flush of that warp. One instruction is presented as `hd0` with `hd1` invalid.
 - Unused source fields read x0. The RAW test reads both source pending bits unconditionally, as
   `opcol` drives both GPRF read ports (§4.4). Bit 0 of every pending word is constant zero and
   both scoreboard faces discard register 0, so an x0 field never blocks; any other value would
@@ -29,15 +29,15 @@ inhibit through QUIESCE and PANICKED and ties `fl_flush` low. This module closes
 itself: a flush cycle decides and acts on nothing, so a flush without the inhibit cannot pop a
 buffer entry whose record the same edge clears.
 
-**`fl_flush`** clears the scheduling state: shadow, both arrival planes and any held grid grant,
-issue face and sidebands, fault face, diagnostics, bitmap, countdowns, pointer, logical clock,
-SHLD predictor, verdict pair and pop history. It leaves `active_q` and `ecall_ret_q` (residency;
-§4.8.1 step 6 is the controller's), `tmem_base_q` (reset and launch, §6.6), the captured face
-(read only under a record the flush clears) and the four in-flight counts: no producer total
-(`lsu_addr_fifo`'s `meta_pushes_q`, `tensor_cmd_fe`'s `pushes_q`, `copy_engine`'s
-`fifo_pushes_q`, `smem_unit`'s `completions_q`) has a flush port, so clearing one side would
-corrupt the difference; restart after a panic is `rst_n`. §4.8.1 step 3's counter compensation is
-not applied here.
+**`fl_flush`** clears the scheduling state: shadow, redirect void, both arrival planes and any held
+grid grant, record validity and `wsel_q`, issue face and sidebands, fault face, diagnostics, bitmap,
+countdowns, pointer, logical clock, SHLD predictor, verdict pair and pop history. It leaves
+`active_q` and `ecall_ret_q` (residency; §4.8.1 step 6 is the controller's), `tmem_base_q` (reset
+and launch, §6.6), the captured face (read only under a record the flush clears), the release
+equalities, `set_prev_*`, `gbar_all_arrived_q` and the four in-flight counts: no producer total
+(`lsu_addr_fifo`'s `meta_pushes_q`, `tensor_cmd_fe`'s `pushes_q`, `copy_engine`'s `fifo_pushes_q`,
+`smem_unit`'s `completions_q`) has a flush port, so clearing one side would corrupt the difference;
+restart after a panic is `rst_n`. §4.8.1 step 3's counter compensation is not applied here.
 
 **Freeze, `wb_stall_q`** (§4.3, §4.9, `timing_discipline.md` row 16). On a frozen cycle no rank
 evaluates, decides or acts: the bitmap does not shift, no countdown decrements, the logical clock
@@ -82,7 +82,7 @@ For a candidate whose ELIG cycle is N:
   `SHLD_WB_STAMP = WB_OFF_SHLD - 1` is added at ACT, when the clock reads ELIG + 2, so the deadline
   names cycle ELIG + `WB_OFF_SHLD` by the clock's value at its end ("a shared load on an empty
   path reserves its slot and stamps a deadline").
-- Diagnostics: a decision on cycle N is reported at edge N+2.
+- Diagnostics: the outcome SELECT decides at N+1 lands in `diag_q` at N+2's edge.
 - `active_q` falls three cycles after an ECALL's issue (ACT issue face, `opcol`'s deact face, this
   plane). `ecall_ret_q` is set at the ECALL's ACT edge; the earliest successor acts a cycle later
   and reads it, and nothing before the ECALL can.
@@ -90,9 +90,8 @@ For a candidate whose ELIG cycle is N:
 **Equivalence.** In steady state the machine is cycle-identical to a single-cycle issue stage
 with two extra output registers for every gate this stage owns, except the occupancy margin
 (invariant 6). A gate a producer frees is honoured one cycle late, always conservatively: a
-`pending` clear (every §8 dependency stall gets a cycle longer, the one with real throughput
-cost), outstanding-counter decrements (TWAIT/CPWAIT), occupancy takes, the `dv_busy_q` fall, and
-an empty buffer's `hd*_valid_q` rise.
+`pending` clear (every §8 dependency stall lengthens: the real throughput cost), TWAIT/CPWAIT
+counter decrements, occupancy takes, the `dv_busy_q` fall and an empty buffer's `hd*_valid_q` rise.
 
 ## Invariants
 
@@ -100,7 +99,8 @@ an empty buffer's `hd*_valid_q` rise.
    "a freeze holds barrier arrival, park and release", "counter decrements land on frozen cycles
    and release their gates", "the ECALL carve-out survives a writeback-stall freeze".
 2. **Each record acts once:** `act = run && wr_valid_q && !fl_flush`, and the record holds
-   through a freeze. Checked: "the three ranks are pipelined", "exactly one warp issues per cycle".
+   through a freeze. Checked: "a frozen cycle stops issue and holds the face", "the flush clears
+   the shadow and the barrier state" (no set face on a frozen or flush cycle).
 3. **The winner is the live head.** A warp selected at N+1 passed its live verdict, and its live
    entry then is `hd0_entry_q` (the buffer advanced at N's edge if popped), so SELECT captures
    `hd0_entry_q` whole; `pop_prev_q` picks which verdict of the pair is live. A one-deep face
@@ -113,12 +113,12 @@ an empty buffer's `hd*_valid_q` rise.
    redirect-applied clear arrives WITH the flush".
 5. **Depth-2 bypass.** At ELIG cycle E, record A (ELIG E-2) is in ACT and record B (ELIG E-1) in
    SELECT. ELIG reads A from registers (warp-local terms as `wr_sel_oh_q[w] && lvr_*_q[w]`); B is
-   applied in SELECT a cycle later, the terms on the decision recurrence precomputed at E for
-   every outcome of B's pick (`pk_d`, `pc_d`, `ps_d`, `pm_d`). Scoreboard: A's `rd` against
-   rs1/rs2/rd; B conflicts only within its own warp, as hd0 against the candidate hd1 of one face,
-   so it is precomputed intra-face (`sw_*`). Counters: A's increment at the final OR; B
-   intra-face. Countdowns: A's arming; B through `pc_q`. Bitmap: A at OFF+2 and B at OFF+1 through
-   the constant masks (at the shipped offsets only a MULTIPLY against a SHLD candidate collides).
+   applied in SELECT a cycle later, precomputed at E for every outcome of B's pick (`pk_d` on the
+   decision recurrence; `pc_d`, `ps_d`, `pm_d` off it). Scoreboard: A's `rd` against rs1/rs2/rd;
+   B conflicts only within its own warp, as hd0 against the candidate hd1 of one face, so it is
+   precomputed intra-face (`sw_*`). Counters: A's increment at the final OR; B intra-face.
+   Countdowns: A's arming; B through `pk_q`. Bitmap: A at OFF+2 and B at OFF+1 through the
+   constant masks (at the shipped offsets only a MULTIPLY against a SHLD candidate collides).
    SHLD predictor: A overrides it; any shared op of B blocks the reservation. TMEM base parity:
    A's TMEMBASE off the captured face, B's as hd0's immediate. Shadow set, arrivals, pop and
    pointer are SELECT writes read by SELECT. Checked by the bypass-depth and in-flight-record
@@ -128,10 +128,9 @@ an empty buffer's `hd*_valid_q` rise.
 6. **Occupancy margin and the in-transit bound.** B's increment cannot be read at ELIG, so hd0's
    verdict demands room for the candidate plus one unseen concurrent take: within one op of a cap
    an issue may be refused, or another warp selected, where the exact gate would admit. hd1's
-   verdict, used only when B popped this warp, folds in hd0's class and is exact. An op is
-   admitted only when `published + in_transit <= cap - 2 - a_inc` at its ELIG cycle, and at most
-   three records act before its commit (A, the concurrent decision, the op), so
-   `in_transit <= cap` on every path; `ift_hi` reports full past the width. Bound unchecked.
+   verdict, used only when B popped this warp, folds in hd0's class and is exact. At ELIG hd0 needs
+   `published + in_transit <= cap - 2 - a_inc`, hd1 `<= cap - 1 - a_inc - (hd0 on its path)`;
+   A, B and the op act by its commit: `in_transit <= cap` (`ift_hi` reads full past it). Unchecked.
 7. **`wsel_q` is one-hot:** warp columns equal `pop_prev_q`, the no-decision bit `!wr_valid_q`,
    and the warp columns equal `wr_sel_oh_q` except between a reset or flush and the next pick. So
    `|(wsel_q & el_w)` is `k ? ev_ok_q[1] && !pk_q[1][w] : ev_ok_q[0] && !(wr_valid_q ?
@@ -164,20 +163,20 @@ an empty buffer's `hd*_valid_q` rise.
     released warp issues from E+1 behind it. Cost: at most one cycle. Checked: "arrivals park
     their warps and the last one releases all", "the release waits for the scratchpad store path
     to drain", "a retired warp drops out of the release count".
-12. **Grid barrier.** The only clear is the sync node's grant, held across a freeze in
-    `gbar_rel_pend_q`. Ready comes from committed state (the node is a register away; §4.9.1
-    leaves the release latency unspecified) and is forced low the cycle after a take, so
+12. **Grid barrier.** Besides `fl_flush`, the only clear is the sync node's grant, held across a
+    freeze in `gbar_rel_pend_q`. Ready comes from committed state (the node is a register away;
+    §4.9.1 leaves the release latency unspecified) and is forced low the cycle after a take, so
     back-to-back GBARRIERs with one resident warp still give the node a one-cycle low through its
-    ungated flops. Not flush-cleared, so for a cycle after a flush it can read the pre-flush
-    plane. Checked: `tests/rtl_e2e` `multi_sm_gbar` and `multi_sm6_gbar`.
+    ungated flops. Ready is not flush-cleared, so for a cycle after a flush it can read the
+    pre-flush plane. Checked: `tests/rtl_e2e` `multi_sm_gbar` and `multi_sm6_gbar`.
 13. **ECALL carve-out** (§4.8.3 and its RTL note). Checked: "padding behind a terminating ECALL
     issues and raises no fault", "an EBREAK behind a terminating ECALL still panics".
 
 ## Why this shape
 
 - **Three ranks.** The select recurrence holds only the pick: each warp's eligibility is one
-  AND-OR of `wsel_q` against a fold of three flop bits per column, conjoined with the live terms
-  and fed to `prio_lowest_oh`. Wide arithmetic is a rank earlier, record collection a rank later.
+  AND-OR of `wsel_q` against two flop bits per column (`ev_ok_q`, `pk_q`), conjoined with the
+  live terms, into `prio_lowest_oh`. Wide arithmetic is a rank earlier, record collection later.
 - **Pending bits ride with the entry**, removing three 32:1 muxes per face entry (forty-eight in
   the unit) from the scan's widest cone without changing behaviour.
 - **State instead of per-cycle arithmetic:** in-transit running counters (only deltas of the
@@ -197,4 +196,5 @@ an empty buffer's `hd*_valid_q` rise.
 - **Parallel evaluation matches the sim's loop**, which mutates only diagnostics and books after
   the loop, so every warp in a scan reads identical state. Gate order (`WarpScheduler::evaluate()`):
   inactive, barrier, grid barrier, head-empty, branch shadow, scoreboard, TWAIT, CPWAIT, per-unit
-  structural, TMEMRD row parity, §5.7 shared-store RAW (SMEM_STORE_DRAIN, last on both machines).
+  structural, TMEMRD row parity, §5.7 shared-store RAW (SMEM_STORE_DRAIN), which the sim tests
+  inside the tensor structural gate; no op meets both it and the parity gate.

@@ -590,6 +590,326 @@ bool TimingModel::all_warps_done() const {
     return true;
 }
 
+enum class TickStage : uint8_t {
+    Scoreboard,
+    BranchTracker,
+    Fetch,
+    Decode,
+    Scheduler,
+    Opcoll,
+    Alu,
+    Mul,
+    Tensor,
+    CopyEngine,
+    Div,
+    Sfu,
+    Ldst,
+    SharedMem,
+    GatherFile,
+    GlobalLdst,  // the coalescer, or IdealLdstPath in its sweep position
+    Cache,
+    MemPortFabric,
+    MemPortDram,
+    WriteBufferDrain,
+    MemPort,
+    WbArbiter,
+    Panic,
+    Warps,
+    EcallRetire,
+    DiscardWritebackResults,
+    PanicFlushCompensation,
+    CrossStageFifos,
+};
+
+namespace {
+
+using S = TickStage;
+
+// tick()'s normal sweep (resources/timing_discipline.md): every stage seeds before anything
+// evaluates, evaluation runs back to front so each COMBINATIONAL-backward producer precedes
+// its consumer, and freeze-domain stages gate their own commit on the stall sample taken in
+// evaluate() (spec sec 4.7). A frozen stage skips its commit; the next seed re-runs.
+constexpr S kNormalSeed[] = {
+    S::Scoreboard,
+    S::BranchTracker,
+    S::Scheduler,
+    S::Opcoll,
+    S::Alu,
+    S::Mul,
+    S::Tensor,
+    S::CopyEngine,
+    S::Div,
+    S::Sfu,
+    S::Ldst,
+    S::SharedMem,
+    S::Decode,      // its pending slot is fetch's READY/STALL read; fetch needs no seed
+    S::GatherFile,  // never frozen, so cache -> gather -> arbiter stays REGISTERED
+    S::Warps,       // fetch writes pc_ and ECALL retirement active_; the rest carry forward
+    S::GlobalLdst,
+    S::Panic,       // so a trigger stages onto next_ == current_
+};
+
+constexpr S kNormalEvaluate[] = {
+    S::WbArbiter,         // drives next_busy() and opens the ISSUE/WRITEBACK window; no seed
+    S::GatherFile,        // applies last cycle's claim before the cache's FILL writes
+    S::Cache,             // drives next_cmd_ready, which the coalescer reads
+    S::MemPortFabric,     // fabric before DRAM: one fabric cycle of CDC traversal
+    S::MemPortDram,
+    S::WriteBufferDrain,
+    S::GlobalLdst,        // the coalescer, or the ideal path in its place
+    S::CopyEngine,        // sees the cache's read-slot claim (spec sec 5.3.4)
+    S::Tensor,            // next_smem_write_acquire and next_smem_acquire precede their
+    S::SharedMem,         // reader here (spec sec 5.7)
+    S::Alu,               // the units pull opcoll's committed output; the ALU drives the redirect
+    S::Mul,
+    S::Div,
+    S::Sfu,
+    S::Ldst,
+    S::Opcoll,            // pulls the scheduler's committed output
+    S::EcallRetire,
+    S::Fetch,             // samples the redirect; sees committed buffer occupancy
+    S::Decode,
+    S::Scheduler,         // samples the writeback stall first (spec sec 4.7)
+};
+
+constexpr S kNormalCommit[] = {
+    S::Fetch,
+    S::Decode,
+    S::Scheduler,
+    S::Opcoll,
+    S::Alu,
+    S::Mul,
+    S::Tensor,
+    S::CopyEngine,
+    S::Div,
+    S::Sfu,
+    S::Ldst,
+    S::SharedMem,
+    S::GlobalLdst,
+    S::Cache,
+    S::MemPort,
+    S::WbArbiter,
+    S::GatherFile,              // after the arbiter observes current_has_result()
+    S::Panic,                   // a triggering tick latches; the next runs the panic sweep
+    S::Warps,
+    S::PanicFlushCompensation,  // before the scoreboard commit, so it latches this tick
+    S::Scoreboard,
+    S::BranchTracker,           // after every writer: issue, ALU resolve, redirect apply
+    S::CrossStageFifos,
+};
+
+// The panic drain sweep (spec sec 4.8): no front end, collector or arbiter. Its order and
+// seed set differ from the normal sweep's. The cache and the port need no seed: their
+// PulseReg slots clear at commit.
+constexpr S kPanicSeed[] = {
+    S::GatherFile,
+    S::GlobalLdst,
+    S::Warps,       // the controller deactivates every warp; seed carries the rest forward
+    S::Panic,
+    S::Scoreboard,  // tensor completions stage the decrements the drain check reads
+};
+
+constexpr S kPanicEvaluate[] = {
+    S::GatherFile,
+    S::Cache,
+    S::Panic,
+    S::Alu,
+    S::Mul,
+    S::CopyEngine,  // the copy engine, then the tensor unit, before the scratchpad unit's
+    S::Tensor,      // acquire-wire reads (spec sec 5.7)
+    S::Div,
+    S::Sfu,
+    S::Ldst,
+    S::SharedMem,
+    S::GlobalLdst,
+    S::MemPortFabric,
+    S::MemPortDram,
+    S::WriteBufferDrain,
+    S::DiscardWritebackResults,
+};
+
+constexpr S kPanicCommit[] = {
+    S::Alu,
+    S::Mul,
+    S::Tensor,
+    S::CopyEngine,
+    S::Div,
+    S::Sfu,
+    S::Ldst,
+    S::SharedMem,
+    S::GlobalLdst,
+    S::Cache,
+    S::MemPort,
+    S::GatherFile,
+    S::Scoreboard,       // after the tensor commit: the next drain check reads its decrements
+    S::Panic,            // before record_cycle_trace(), so the snapshot sees the latched state
+    S::Warps,
+    S::CrossStageFifos,  // ldst and the coalescer still push and pop; the drain polls them
+};
+
+} // namespace
+
+void TimingModel::seed_stage(TickStage stage) {
+    switch (stage) {
+        case TickStage::Scoreboard:    scoreboard_.seed_next(); return;
+        case TickStage::BranchTracker: branch_tracker_.seed_next(); return;
+        case TickStage::Decode:        decode_->seed_next(); return;
+        case TickStage::Scheduler:     scheduler_->seed_next(); return;
+        case TickStage::Opcoll:        opcoll_->seed_next(); return;
+        case TickStage::Alu:           alu_->seed_next(); return;
+        case TickStage::Mul:           mul_->seed_next(); return;
+        case TickStage::Tensor:        tensor_->seed_next(); return;
+        case TickStage::CopyEngine:    copy_engine_->seed_next(); return;
+        case TickStage::Div:           div_->seed_next(); return;
+        case TickStage::Sfu:           sfu_->seed_next(); return;
+        case TickStage::Ldst:          ldst_->seed_next(); return;
+        case TickStage::SharedMem:     shared_mem_unit_->seed_next(); return;
+        case TickStage::GatherFile:    gather_file_->seed_next(); return;
+        case TickStage::GlobalLdst:
+            coalescing_->seed_next();
+            if (ideal_ldst_) ideal_ldst_->seed_next();
+            return;
+        case TickStage::Panic:         panic_->seed_next(); return;
+        case TickStage::Warps:
+            for (auto& warp : warps_) {
+                warp.seed_next();
+            }
+            return;
+        default:
+            break;
+    }
+    throw std::logic_error("TimingModel::seed_stage: stage has no seed step");
+}
+
+void TimingModel::evaluate_stage(TickStage stage) {
+    switch (stage) {
+        case TickStage::Fetch:            fetch_->evaluate(); return;
+        case TickStage::Decode:           decode_->evaluate(); return;
+        case TickStage::Scheduler:        scheduler_->evaluate(); return;
+        case TickStage::Opcoll:           opcoll_->evaluate(); return;
+        case TickStage::Alu:              alu_->evaluate(); return;
+        case TickStage::Mul:              mul_->evaluate(); return;
+        case TickStage::Tensor:           tensor_->evaluate(); return;
+        case TickStage::CopyEngine:       copy_engine_->evaluate(); return;
+        case TickStage::Div:              div_->evaluate(); return;
+        case TickStage::Sfu:              sfu_->evaluate(); return;
+        case TickStage::Ldst:             ldst_->evaluate(); return;
+        case TickStage::SharedMem:        shared_mem_unit_->evaluate(); return;
+        case TickStage::GatherFile:       gather_file_->evaluate(); return;
+        case TickStage::GlobalLdst:
+            if (ideal_ldst_) ideal_ldst_->evaluate(); else coalescing_->evaluate();
+            return;
+        case TickStage::Cache:            cache_->evaluate(); return;
+        case TickStage::MemPortFabric:    mem_if_->evaluate_fabric(); return;
+        case TickStage::MemPortDram:      mem_if_->evaluate_dram(); return;
+        case TickStage::WriteBufferDrain: cache_->drain_write_buffer(); return;
+        case TickStage::WbArbiter:        wb_arbiter_->evaluate(); return;
+        case TickStage::Panic:            panic_->evaluate(); return;
+        case TickStage::EcallRetire:
+            // SYSTEM has no unit. active_ is staged for the scheduler's residency view and
+            // deactivation_request_ carries the event to fetch, which applies it a cycle later,
+            // so a word the retiring warp wins meanwhile is doomed (spec §4.2). Opcoll holds
+            // its output on a frozen cycle, so the re-drive is idempotent.
+            if (const auto& dispatched = opcoll_->current_output()) {
+                if (dispatched->decoded.target_unit == ExecUnit::SYSTEM &&
+                    dispatched->trace.is_ecall) {
+                    warps_[dispatched->warp_id].active_.set_next(false);
+                    auto bits = deactivation_request_.value();
+                    bits[dispatched->warp_id] = true;
+                    deactivation_request_.drive(bits);
+                }
+            }
+            return;
+        case TickStage::DiscardWritebackResults: discard_writeback_results(); return;
+        default:
+            break;
+    }
+    throw std::logic_error("TimingModel::evaluate_stage: stage has no evaluate step");
+}
+
+void TimingModel::commit_stage(TickStage stage, bool frozen_tick) {
+    switch (stage) {
+        case TickStage::Scoreboard:    scoreboard_.commit(); return;
+        case TickStage::BranchTracker: branch_tracker_.commit(); return;
+        case TickStage::Fetch:         fetch_->commit(); return;
+        case TickStage::Decode:        decode_->commit(); return;
+        case TickStage::Scheduler:     scheduler_->commit(); return;
+        case TickStage::Opcoll:        opcoll_->commit(); return;
+        case TickStage::Alu:           alu_->commit(); return;
+        case TickStage::Mul:           mul_->commit(); return;
+        case TickStage::Tensor:        tensor_->commit(); return;
+        case TickStage::CopyEngine:    copy_engine_->commit(); return;
+        case TickStage::Div:           div_->commit(); return;
+        case TickStage::Sfu:           sfu_->commit(); return;
+        case TickStage::Ldst:          ldst_->commit(); return;
+        case TickStage::SharedMem:     shared_mem_unit_->commit(); return;
+        case TickStage::GatherFile:    gather_file_->commit(); return;
+        case TickStage::GlobalLdst:
+            if (ideal_ldst_) ideal_ldst_->commit(); else coalescing_->commit();
+            return;
+        case TickStage::Cache:         cache_->commit(); return;
+        case TickStage::MemPort:       mem_if_->commit(); return;
+        case TickStage::WbArbiter:     wb_arbiter_->commit(); return;
+        case TickStage::Panic:         panic_->commit(); return;
+        case TickStage::Warps: {
+            // The instruction buffer applies decode's push and the scheduler's pop
+            // (pop-then-push), or on a flush request clears and drops both; pc_ / active_ flip.
+            const auto& flush_bits = instr_buffer_flush_request_.value();
+            for (uint32_t w = 0; w < config_.num_warps; ++w) {
+                warps_[w].instr_buffer.commit(flush_bits[w]);
+                warps_[w].commit();
+            }
+            return;
+        }
+        case TickStage::PanicFlushCompensation:
+            if (pending_panic_flush_.value()) {
+                compensate_panic_flush(frozen_tick);
+            }
+            return;
+        case TickStage::CrossStageFifos: commit_cross_stage_fifos(); return;
+        default:
+            break;
+    }
+    throw std::logic_error("TimingModel::commit_stage: stage has no commit step");
+}
+
+// A tensor or copy op counts at issue; one still between its pick and its unit is dropped by
+// this tick's flush cascade. Post-commit each slot holds only an op its unit has not
+// accepted, so no completion double-decrements.
+void TimingModel::compensate_panic_flush(bool frozen_tick) {
+    // Three slots: the scheduler's act rank, its issue face and opcoll's output. On an
+    // unfrozen tick the face and opcoll's output are one record (opcoll pulled it this
+    // tick), so the face counts separately only on a frozen tick.
+    const bool face_is_distinct = frozen_tick;
+    if (const auto& picked = scheduler_->current_act_output();
+        picked && picked->decoded.target_unit == ExecUnit::TENSOR) {
+        scoreboard_.decrement_outstanding_tensor(picked->warp_id);
+    }
+    if (const auto& issued = scheduler_->current_output();
+        face_is_distinct && issued &&
+        issued->decoded.target_unit == ExecUnit::TENSOR) {
+        scoreboard_.decrement_outstanding_tensor(issued->warp_id);
+    }
+    if (const auto& dispatched = opcoll_->current_output();
+        dispatched && dispatched->decoded.target_unit == ExecUnit::TENSOR) {
+        scoreboard_.decrement_outstanding_tensor(dispatched->warp_id);
+    }
+    // The same compensation for CPASYNC's outstanding-copy counter (spec sec 4.6.2).
+    if (const auto& picked = scheduler_->current_act_output();
+        picked && picked->decoded.target_unit == ExecUnit::COPY) {
+        scoreboard_.decrement_outstanding_copy(picked->warp_id);
+    }
+    if (const auto& issued = scheduler_->current_output();
+        face_is_distinct && issued &&
+        issued->decoded.target_unit == ExecUnit::COPY) {
+        scoreboard_.decrement_outstanding_copy(issued->warp_id);
+    }
+    if (const auto& dispatched = opcoll_->current_output();
+        dispatched && dispatched->decoded.target_unit == ExecUnit::COPY) {
+        scoreboard_.decrement_outstanding_copy(dispatched->warp_id);
+    }
+}
+
 bool TimingModel::tick() {
     cycle_++;
     stats_.total_cycles = cycle_;
@@ -624,126 +944,20 @@ bool TimingModel::tick() {
     }
 
     if (panic_->is_active()) {
-        // The cache and the port need no seed: their PulseReg slots clear at commit.
-        gather_file_->seed_next();
-        coalescing_->seed_next();
-        if (ideal_ldst_) ideal_ldst_->seed_next();
-        // panic_->evaluate() deactivates every warp; seed carries the rest forward.
-        for (auto& warp : warps_) {
-            warp.seed_next();
-        }
-        panic_->seed_next();
-        // Tensor completions continue during the drain and stage counter decrements, which the
-        // drain check reads committed; without this seed/commit pair a drain with a tensor op
-        // outstanding would wait out MAX_DRAIN_CYCLES.
-        scoreboard_.seed_next();
-        // Apply any deferred claim before the cache deposits FILL / secondary writes.
-        gather_file_->evaluate();
-        cache_->evaluate();
-        panic_->evaluate();
-
-        alu_->evaluate();
-        mul_->evaluate();
-        // The copy engine, then TensorUnit, evaluate before SharedMemoryUnit: they drive the
-        // same-cycle acquire wires (next_smem_write_acquire, next_smem_acquire; spec sec 5.7)
-        // its pop gates read.
-        copy_engine_->evaluate();
-        tensor_->evaluate();
-        div_->evaluate();
-        sfu_->evaluate();
-        ldst_->evaluate();
-        shared_mem_unit_->evaluate();
-        // The idealized path stands in CoalescingUnit's exact sweep
-        // position when it is present; the real coalescer never evaluates.
-        if (ideal_ldst_) ideal_ldst_->evaluate(); else coalescing_->evaluate();
-        // The port's fabric-clock half, then its DRAM-clock half (a no-op for a single-clock
-        // backend), then the write-buffer drain: the normal branch's memory order.
-        mem_if_->evaluate_fabric();
-        mem_if_->evaluate_dram();
-        cache_->drain_write_buffer();
-
-        discard_writeback_results();
-
-        alu_->commit();
-        mul_->commit();
-        tensor_->commit();
-        copy_engine_->commit();
-        div_->commit();
-        sfu_->commit();
-        ldst_->commit();
-        shared_mem_unit_->commit();
-        if (ideal_ldst_) ideal_ldst_->commit(); else coalescing_->commit();
-        cache_->commit();
-        mem_if_->commit();
-        gather_file_->commit();
-        // After tensor_->commit(), so the next tick's drain check reads this cycle's decrements.
-        // Nothing is stall-frozen here: the arbiter was flushed at panic entry and does not run.
-        scoreboard_.commit();
-        // Ungated, and before record_cycle_trace() so the snapshot sees the latched panic state.
-        panic_->commit();
-        // Per-warp commit in the normal branch's shape; fetch does not run here, so no flush
-        // request is driven and pc_ holds. active_ flips when the controller deactivates.
-        const auto& flush_bits_panic = instr_buffer_flush_request_.value();
-        for (uint32_t w = 0; w < config_.num_warps; ++w) {
-            warps_[w].instr_buffer.commit(flush_bits_panic[w]);
-            warps_[w].commit();
-        }
-        // ldst and the coalescer still stage pushes and pops here; the drain polls the FIFOs
-        // empty.
-        commit_cross_stage_fifos();
-
-        // The panic branch runs the whole memory ordering unit, so its cycles are captured too.
+        for (TickStage stage : kPanicSeed) seed_stage(stage);
+        for (TickStage stage : kPanicEvaluate) evaluate_stage(stage);
+        for (TickStage stage : kPanicCommit) commit_stage(stage, false);
         if (memory_boundary_trace_) memory_boundary_trace_->commit_cycle();
-
         record_cycle_trace(false);
         step_self_gbar_join();
-
-        if (panic_->is_done()) {
-            return false;
-        }
-        return true;
+        return !panic_->is_done();
     }
 
-    // The freeze level of THIS tick (the arbiter's registered stall, spec sec
-    // 4.7), sampled before any commit flips it: the panic-flush compensation
-    // below needs to know whether the issue face was pulled this tick.
+    // The freeze level of this tick (the arbiter's registered stall, spec sec 4.7), sampled
+    // before any commit flips it, for the panic-flush compensation.
     const bool frozen_tick = wb_arbiter_->current_writeback_stalled();
 
-    scoreboard_.seed_next();
-    branch_tracker_.seed_next();
-
-    // Issue/execute stages seed before any evaluate(). A frozen stage returns early from
-    // evaluate() and skips its commit, so the next tick's seed re-runs idempotently.
-    scheduler_->seed_next();
-    opcoll_->seed_next();
-    alu_->seed_next();
-    mul_->seed_next();
-    tensor_->seed_next();
-    copy_engine_->seed_next();
-    div_->seed_next();
-    sfu_->seed_next();
-    ldst_->seed_next();
-    shared_mem_unit_->seed_next();
-
-    // Decode's pending slot is committed state to fetch's READY/STALL read; fetch exposes only
-    // its committed output register and needs no seed.
-    decode_->seed_next();
-
-    // The gather file seeds and commits every cycle (it is not frozen): the cache's writes
-    // accumulate onto committed state and consume_result() is a pure read, so the
-    // cache -> gather -> arbiter edge is REGISTERED whatever the arbiter's sweep position.
-    gather_file_->seed_next();
-    // Fetch writes pc_ for the warp it picks and ECALL retirement writes active_ for the
-    // retiring warp; every other warp carries forward.
-    for (auto& warp : warps_) {
-        warp.seed_next();
-    }
-    // WritebackArbiter needs no seed: its evaluate() writes entry_ unconditionally.
-    coalescing_->seed_next();
-    if (ideal_ldst_) ideal_ldst_->seed_next();
-
-    // Seeded on this branch too, so a trigger stages onto next_ == current_.
-    panic_->seed_next();
+    for (TickStage stage : kNormalSeed) seed_stage(stage);
 
     // Functional-panic observation (spec §4.8.4). Every fault registers in
     // FunctionalModel::execute() at issue without retiring the warp, and is observed here a
@@ -760,171 +974,18 @@ bool TimingModel::tick() {
         panic_triggered_this_tick = true;
     }
 
-    // Evaluate back to front (resources/timing_discipline.md): every combinational-backward
-    // producer runs before its consumer; REGISTERED edges read current_*. The units run before
-    // the front end so the ALU's redirect is driven before fetch samples it; fetch runs before
-    // the scheduler so its fullness check sees committed buffer occupancy, not the same-cycle
-    // pop. Freeze-domain stages self-gate commit() on the stall sample they took in evaluate()
-    // (spec sec 4.7); no commit() reads another stage's state, so commit order is free.
-
-    // The arbiter runs first: it drives the combinational next_busy() the panic controller's
-    // drained query reads, and opens the ISSUE/WRITEBACK capture window the collector's commit
-    // stages into. Its reads are committed state and its stall is REGISTERED, so its position
-    // matters to nothing else.
-    wb_arbiter_->evaluate();
-
-    // Apply last cycle's latched claim before the cache's same-cycle FILL / secondary writes.
-    gather_file_->evaluate();
-
-    // Memory ordering unit, contiguous in this branch: cache.evaluate (drives the combinational
-    // next_cmd_ready the coalescer reads), the port's fabric then DRAM half, the write-buffer
-    // drain. Fabric before DRAM plus the end-of-tick FIFO commit gives one fabric cycle of CDC
-    // traversal. The cache's next_stalled / next_stall_reason feed only trace classification.
-    cache_->evaluate();
-    mem_if_->evaluate_fabric();
-    mem_if_->evaluate_dram();
-    cache_->drain_write_buffer();
-
-    // The coalescer reads next_cmd_ready and committed LDST FIFO occupancy; its HIT writes
-    // stall a cycle when a FILL the cache deposited above won the gather port. The ideal path,
-    // when configured, takes this position instead.
-    if (ideal_ldst_) ideal_ldst_->evaluate(); else coalescing_->evaluate();
-
-    // The copy engine runs after the memory ordering unit, so it sees the cache's claim on the
-    // shared read-request slot (spec sec 5.3.4), and before TensorUnit and SharedMemoryUnit, so
-    // its write-port acquire wire (next_smem_write_acquire, spec sec 5.7) precedes its reader.
-    copy_engine_->evaluate();
-
-    // TensorUnit precedes SharedMemoryUnit: it drives the same-cycle SMEM acquire wire
-    // (next_smem_acquire, spec §5.7) the unit's idle-pop gate reads.
-    tensor_->evaluate();
-
-    // SharedMemoryUnit consumes the shared-memory FIFO, in parallel with the coalescer -> cache
-    // -> gather chain. It is outside the freeze domain (spec §4.7, §5.7); its only hold is
-    // losing the writeback port, after which it re-presents its result.
-    shared_mem_unit_->evaluate();
-
-    // Each unit pulls opcoll's committed output and self-selects by target_unit.
-    alu_->evaluate();
-    mul_->evaluate();
-    div_->evaluate();
-    sfu_->evaluate();
-    ldst_->evaluate();
-
-    // Opcoll pulls the scheduler's committed output (REGISTERED).
-    opcoll_->evaluate();
-
-    // ECALL retirement (SYSTEM has no unit), off opcoll's committed output: active_ is staged
-    // for the scheduler's residency view, and deactivation_request_ carries the event to fetch,
-    // which applies it a cycle later, so a word the retiring warp wins meanwhile is doomed
-    // (spec §4.2). Opcoll holds its output on a frozen cycle, so the re-drive is idempotent.
-    if (const auto& dispatched = opcoll_->current_output()) {
-        if (dispatched->decoded.target_unit == ExecUnit::SYSTEM &&
-            dispatched->trace.is_ecall) {
-            warps_[dispatched->warp_id].active_.set_next(false);
-            auto bits = deactivation_request_.value();
-            bits[dispatched->warp_id] = true;
-            deactivation_request_.drive(bits);
-        }
-    }
-
-    // Front end last, in fetch -> decode -> scheduler order.
-    fetch_->evaluate();
-    decode_->evaluate();
-
-    // EBREAK does not short-circuit the tick: the scheduler issue-consumes it (spec §4.8),
-    // execute() latches the panic, and the next tick's top-of-tick observation triggers it.
-
-    // Scheduler samples current_writeback_stalled() at the top of evaluate()
-    // (early-return on a frozen cycle) and produces next_output_.
-    scheduler_->evaluate();
-
-    fetch_->commit();
-    decode_->commit();
-    scheduler_->commit();
-    opcoll_->commit();
-    alu_->commit();
-    mul_->commit();
-    tensor_->commit();
-    copy_engine_->commit();
-    div_->commit();
-    sfu_->commit();
-    ldst_->commit();
-    shared_mem_unit_->commit();
-    if (ideal_ldst_) ideal_ldst_->commit(); else coalescing_->commit();
-    cache_->commit();
-    mem_if_->commit();
-    wb_arbiter_->commit();
-    // The gather buffer's write-port scratch must be cleared after the
-    // arbiter observes current_has_result() for this cycle.
-    gather_file_->commit();
-    // Ungated; a tick that triggered latches the panic, so the next tick runs the panic branch.
-    panic_->commit();
-    // Per-warp commit: the instruction buffer applies decode's push and the scheduler's pop
-    // (pop-then-push), or on a flush request clears and drops both; pc_ / active_ flip.
-    const auto& flush_bits = instr_buffer_flush_request_.value();
-    for (uint32_t w = 0; w < config_.num_warps; ++w) {
-        warps_[w].instr_buffer.commit(flush_bits[w]);
-        warps_[w].commit();
-    }
-    // Panic-flush counter compensation. A tensor or copy op counts at issue, and one still
-    // between its pick and its unit is dropped by this tick's flush cascade, so its counter is
-    // decremented here, before the scoreboard commit so it latches this tick (the panic
-    // branch's seed would discard a later write). Post-commit each slot holds only an op its
-    // unit has not accepted, so no completion double-decrements.
-    if (pending_panic_flush_.value()) {
-        // Three slots: the scheduler's act rank, its issue face and opcoll's output. On an
-        // unfrozen tick the face and opcoll's output are one record (opcoll pulled it this
-        // tick), so the face counts separately only on a frozen tick.
-        const bool face_is_distinct = frozen_tick;
-        if (const auto& picked = scheduler_->current_act_output();
-            picked && picked->decoded.target_unit == ExecUnit::TENSOR) {
-            scoreboard_.decrement_outstanding_tensor(picked->warp_id);
-        }
-        if (const auto& issued = scheduler_->current_output();
-            face_is_distinct && issued &&
-            issued->decoded.target_unit == ExecUnit::TENSOR) {
-            scoreboard_.decrement_outstanding_tensor(issued->warp_id);
-        }
-        if (const auto& dispatched = opcoll_->current_output();
-            dispatched && dispatched->decoded.target_unit == ExecUnit::TENSOR) {
-            scoreboard_.decrement_outstanding_tensor(dispatched->warp_id);
-        }
-        // The same compensation for CPASYNC's outstanding-copy counter (spec sec 4.6.2).
-        if (const auto& picked = scheduler_->current_act_output();
-            picked && picked->decoded.target_unit == ExecUnit::COPY) {
-            scoreboard_.decrement_outstanding_copy(picked->warp_id);
-        }
-        if (const auto& issued = scheduler_->current_output();
-            face_is_distinct && issued &&
-            issued->decoded.target_unit == ExecUnit::COPY) {
-            scoreboard_.decrement_outstanding_copy(issued->warp_id);
-        }
-        if (const auto& dispatched = opcoll_->current_output();
-            dispatched && dispatched->decoded.target_unit == ExecUnit::COPY) {
-            scoreboard_.decrement_outstanding_copy(dispatched->warp_id);
-        }
-    }
-    scoreboard_.commit();
-    // After every writer (scheduler issue, ALU correct resolve, fetch redirect apply).
-    branch_tracker_.commit();
-    // No cross-stage FIFO or endpoint is in the freeze domain (spec §4.7): a frozen cycle
-    // pushes and pops like any other.
-    commit_cross_stage_fifos();
+    for (TickStage stage : kNormalEvaluate) evaluate_stage(stage);
+    for (TickStage stage : kNormalCommit) commit_stage(stage, frozen_tick);
 
     // Panic-flush cascade, armed at this tick's top. Each flush() matches its stage's reset().
+    // The SharedMemoryUnit and the AGU FIFOs are not flushed: their work drains during the
+    // panic ticks that follow (execution_units_drained()).
     if (pending_panic_flush_.value()) {
         scheduler_->flush();
         opcoll_->flush();
         gather_file_->flush();
         wb_arbiter_->flush();
-        // The SharedMemoryUnit is not flushed: its in-flight access completes
-        // naturally during the drain, like the tensor and copy engines' work
-        // (and unlike the flushed gather file), and it holds nothing against
-        // the scheduler's clock.
         branch_tracker_.reset();
-        // The AGU FIFOs are not cleared: the panic drain polls them empty
-        // (execution_units_drained()), so their entries drain in the panic ticks that follow.
         pending_panic_flush_.reset();
     }
 
@@ -1022,11 +1083,11 @@ void TimingModel::step_self_gbar_join() {
     // over last cycle's captured face, then the face over this cycle's
     // committed planes. The single port's seam idle is its own idle, which
     // the drain conjunction already reads.
-    std::vector<GbarSyncNode::Inputs> in(1);
-    in[0].ready = self_face_.current_ready();
-    in[0].drained = self_face_.current_drained();
-    in[0].inactive = all_warps_done();
-    self_node_->step(in);
+    GbarSyncNode::Inputs& in = self_node_inputs_[0];
+    in.ready = self_face_.current_ready();
+    in.drained = self_face_.current_drained();
+    in.inactive = all_warps_done();
+    self_node_->step(self_node_inputs_);
     GbarSmFace::Inputs fi;
     fi.all_arrived = scheduler_->current_gbar_all_arrived();
     fi.drained = gbarrier_drained();
@@ -1037,12 +1098,6 @@ void TimingModel::step_self_gbar_join() {
 TimingModel::RunStatus TimingModel::run(uint64_t max_cycles) {
     if (config_.num_sms <= 1 && soc_seam_applies(config_)) return run_in_soc(max_cycles);
     while (tick()) {
-        // Grid-barrier hand-back (spec sec 4.9.1) when run() drives one SM of a multi-SM run;
-        // the trace stays open for the next run(). A panicked SM is halting, not synchronizing,
-        // and never hands back.
-        if (config_.num_sms > 1 && !func_model_.is_panicked() && current_gbarrier_ready()) {
-            return RunStatus::GbarReady;
-        }
         if (max_cycles > 0 && cycle_ >= max_cycles) return finish_run(true, max_cycles);
     }
     return finish_run(false, max_cycles);

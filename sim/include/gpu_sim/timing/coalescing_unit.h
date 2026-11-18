@@ -100,6 +100,16 @@ struct CoalSlot {
     uint8_t port_beat_cost = 0;
 };
 
+using CoalSlotArray = std::array<CoalSlot, kCoalSlots>;
+
+// Start-of-cycle slot facts for evaluate()'s passes.
+struct CoalCycleView {
+    std::array<CoalSlotState, kCoalSlots> state_at_start{};
+    std::array<uint32_t, kCoalSlots> warp_at_start{};
+    std::array<bool, kCoalSlots> freeing{};
+    uint32_t sen = 0;
+};
+
 // The coalescing unit (§5.2; rtl/core/lsu_coalescer.sv): two entry slots and
 // one seat, leader-election line requests one at a time on the L1 client face,
 // and §5.2's entry-retire event for entries that produce no gather writeback.
@@ -124,7 +134,6 @@ public:
     void evaluate();
     void commit();
     void reset();
-    // Idle means neither slot holds an entry.
     bool is_idle() const {
         for (const auto& s : slots_.current()) {
             if (s.state != CoalSlotState::EMPTY) return false;
@@ -141,7 +150,6 @@ public:
     uint32_t residual_mask() const {
         return slots_.current()[senior_sel_.current()].residual;
     }
-    // The senior slot's entry, or nullptr when the senior slot is empty.
     const AddrGenFIFOEntry* current_entry() const {
         const CoalSlot& s = slots_.current()[senior_sel_.current()];
         return s.state == CoalSlotState::EMPTY ? nullptr : &s.entry;
@@ -173,6 +181,13 @@ private:
     // The banked lane<->line would-cost counters, charged once per accepted
     // line request under both mappings and both packings.
     void record_accepted_request(const CoalSlot& slot);
+    void take_outcome(CoalSlotArray& slots, CoalCycleView& view);
+    void take_acceptance(CoalSlotArray& slots, const CoalCycleView& view);
+    bool step_unload(CoalSlotArray& slots, CoalCycleView& view);
+    void step_start_gate(CoalSlotArray& slots, const CoalCycleView& view,
+                         bool unload_path_busy);
+    uint32_t step_seat(const CoalSlotArray& slots, const CoalCycleView& view) const;
+    void step_presentation(CoalSlotArray& slots, uint32_t next_sen);
 
     LdStUnit& ldst_;                     // back-pointer
     L1Cache& cache_;                     // back-pointer
@@ -187,7 +202,7 @@ private:
     // Unload beats per entry: the addr-gen FIFO's beat count (§5.1).
     uint32_t unload_beats_;              // config
 
-    Reg<std::array<CoalSlot, kCoalSlots>> slots_;
+    Reg<CoalSlotArray> slots_;
     // The seat: the slot owning the client face. Names an occupied slot
     // whenever either is occupied, and the older one when both are.
     Reg<uint32_t> senior_sel_;

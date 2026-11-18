@@ -542,6 +542,28 @@ TEST_CASE("LoadGatherBuffer: a load claimed under a partial mask retires at "
     REQUIRE_FALSE(file.buffer(0).busy); // buffer released normally
 }
 
+// The writeback record carries the load's active mask (spec §2.6, §4.7): the
+// writeback boundary trace reports it and the issue-stream diff compares it, so
+// an entry left at the all-lanes default misreports every divergent load.
+TEST_CASE("LoadGatherBuffer: the writeback entry carries the claim's active mask",
+          "[gather_buffer][divergence]") {
+    Stats stats;
+    LoadGatherBufferFile file(NUM_WARPS, stats);
+
+    const uint32_t mask = 0x0000F0F0u;
+    apply_claim(file, /*warp_id=*/2, /*dest_reg=*/6, /*active_mask=*/mask);
+    REQUIRE(file.try_write(2, /*entry=*/0, mask, make_values(40),
+                           LoadGatherBufferFile::GatherWriteSource::FILL));
+    file.commit();
+    settle_request(file);
+    REQUIRE(file.current_has_result());
+
+    const WritebackEntry wb = file.consume_result();
+    REQUIRE(wb.valid);
+    REQUIRE(wb.warp_id == 2);
+    REQUIRE(wb.active_mask == mask);
+}
+
 TEST_CASE("LoadGatherBuffer: a full-mask (uniform) load still requires all "
           "32 slots to complete (contrast)", "[gather_buffer][divergence]") {
     Stats stats;

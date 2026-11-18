@@ -10,11 +10,12 @@ The load gather buffer file (`rtl/core/lsu_gather_file.sv`). Spec: §5.2.1,
 row = {warp, entry} per load with at least one live lane, carrying the
 destination and the active mask, which is latched as the expected mask and
 never re-sampled. A fully inactive load is completed by the coalescer at the
-unload with no claim (§5.2's residual seed), so a claim's mask is never empty;
-a zero mask would complete at claim and present a zero-mask writeback, which
-nothing downstream defines. `gb_busy_q` is a flop, so a claim is visible the
-cycle after it is taken; the sim publishes its busy level the same way. The
-coalescer's gate is "the warp's ENTRIES-bit slice is full", and the entry it
+unload with no claim (§5.2's residual seed), so a claim's mask is never empty.
+Completion is captured only under a fill, and a zero-mask claim receives none,
+so its row would stay busy with nothing presented (the sim would instead
+complete it at claim with a zero-mask writeback); the obligation is
+unguarded. `gb_busy_q` is a flop, so a claim is visible the cycle after it is
+taken; the sim publishes its busy level the same way. The coalescer's gate is "the warp's ENTRIES-bit slice is full", and the entry it
 claims is the lowest clear bit of that slice.
 
 **Fill in, two faces.** The L1 hands over each extraction as the §5.3 phased
@@ -28,7 +29,8 @@ port), so one RAM write port suffices and no arbiter is needed.
   writes nothing (`prim_ram_sdp_be` defines `wen` with `wben == '0` as a no-op),
   so the walk stays uniform.
 - `wb_*_q`, the control face: one pulse on the run's last beat, carrying the
-  operation's whole lane mask and the same tag. It is the only event the
+  extraction's whole lane mask (a subset of the claimed mask) and the same
+  tag. It is the only event the
   completion logic reacts to.
 
 Neither face has a backward wire: a write is never refused, and the L1's beat
@@ -84,13 +86,14 @@ destination registers, so no two writebacks race for one target.
    and the drop; only a fill sets one, and a fill targets a busy, incomplete
    buffer by contract. No assertion checks it; the testbench's randomized
    sweep exercises it.
-2. **`missing_q[r] == expected_q[r] & ~slot_valid[r]`.** §5.2.1 states
-   completion as `filled_count == popcount(expected_mask)`. A slot bit is set
+2. **`missing_q[r] == expected_q[r] & ~slot_valid[r]` while `gb_busy_q[r]`.**
+   A release or drop zeroes `missing_q[r]`, so a free row holds zero.
+   §5.2.1 states completion as `filled_count == popcount(expected_mask)`. A slot bit is set
    only inside the expected mask (a fill's mask is a subset of the claimed
    mask), so `slot_valid | wb_mask == expected` is exactly
    `missing & ~wb_mask == '0`, the per-row `row_completes` test. The
-   containment is a producer obligation; the testbench's reference model
-   refuses stimulus that breaks it.
+   containment is a producer obligation; the testbench's stimulus legality
+   check (against its reference model) refuses stimulus that breaks it.
 3. **No beat writes a row while it is read.** `prim_ram_sdp_be` leaves a
    same-address read-during-write undefined. A row is read only while its
    buffer is complete, and a complete buffer takes no further fill, so no
@@ -130,9 +133,11 @@ least two: a one-entry file has no entry field and would be a different unit.
 per row, written at most once per beat and read once per load, so they live
 in one `prim_ram_sdp_be` with per-byte enables, which make a partial write
 possible without a read-modify-write. The control state (`gb_busy_q`,
-`dest_q`, `expected_q`, `missing_q`, the dispositions) is narrow and read
-every cycle, so it stays in flops. The request face's data is the RAM's own
-output register, which keeps a LANES x WORD_W copy out of the unit.
+`dest_q`, `expected_q`, `missing_q`, the dispositions) is narrow and, but for
+`expected_q`, read by per-row logic every cycle, so it stays in flops.
+`expected_q`'s only reader is the presentation latch; why it is not in a RAM
+is unchecked. The request face's data is the RAM's own output register,
+which keeps a LANES x WORD_W copy out of the unit.
 
 **Completion decided at the fill, by decoded enables.** Every row computes
 `missing_q[r] & ~wb_mask_q == 0` unconditionally and the fill's decoded

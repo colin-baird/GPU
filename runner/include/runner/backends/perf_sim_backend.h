@@ -18,7 +18,6 @@ class PerfSimBackend : public Backend {
 public:
     int run(const ProgramImage& image, SimConfig& config,
             int argc, char* argv[]) override;
-    std::string name() const override { return "perf_sim"; }
 
 private:
     // Why the functional-only stepper handed the SM back. With no drain on this path,
@@ -34,8 +33,6 @@ private:
         uint64_t cycle = 0;
         bool started = false;
     };
-
-    void load_image(FunctionalModel& model, const ProgramImage& image);
 
     // Advance one SM's functional-only execution until it finishes, parks the
     // whole SM at a grid barrier, exhausts its budget, or panics.

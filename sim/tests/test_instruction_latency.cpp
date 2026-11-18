@@ -28,6 +28,7 @@
 #include "gpu_sim/timing/timing_model.h"
 #include "gpu_sim/timing/sfu_unit.h"
 #include "gpu_sim/timing/writeback_arbiter.h"
+#include "queued_writeback_source.h"
 #include "rv32_encode.h"
 
 #include <functional>

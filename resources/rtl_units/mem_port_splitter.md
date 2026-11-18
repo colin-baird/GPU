@@ -11,8 +11,8 @@ Sim mirror: `MemPortSplitter` (`sim/src/timing/mem_port_splitter.cpp`).
   In `soc_top` the master is `mem_port_link_far`'s presentation register.
   `up_waitrequest` is a flop equal to "the input skid holds a beat":
   - a command or beat presented while it is low is taken that cycle, admitted
-    straight into its channel's skid or parked in the input skid, and the stop
-    rises for the next cycle;
+    straight into its channel's skid or parked in the input skid; only a
+    parked beat raises the stop, for the next cycle;
   - the **beat at hand** is the input-skid entry while one is held, else the
     live face; the admission rule (room in the target channel's skid, the
     write-admission gate) is evaluated on it, at most one beat per cycle;
@@ -24,8 +24,9 @@ Sim mirror: `MemPortSplitter` (`sim/src/timing/mem_port_splitter.cpp`).
   register; no backpressure (Avalon-MM has none on responses).
 - **Channel planes** (`ch_*`): one 1-deep skid per channel; command outputs
   are functions of skid state that advances only on acceptance, so they hold
-  across a stalled cycle. Outside a write the data lane parks at zero and the
-  enables at all ones.
+  across a stalled cycle. While the skid holds a read, or nothing since reset,
+  the data lane is zero and the enables all ones; an empty skid after a write
+  keeps presenting that write's data and enables, with `ch_write` low.
 - **`ch_wr_complete`**: one pulse per completed write burst per channel;
   pulses may coincide across channels. On the HBM path `avl_axi3_bridge`
   drives it from BRESP (§5.6.2 A-I4).
@@ -77,13 +78,15 @@ Sim mirror: `MemPortSplitter` (`sim/src/timing/mem_port_splitter.cpp`).
    `p_up_waitrequest_exact`, `p_stop_follows_acceptance`.
 6. **Write counter bound.** `wr_out_q` stays within [0,
    `MAX_OUTSTANDING_WR`]: the gate bounds it above, the `ch_wr_complete`
-   legality below. Checked: SVA `p_wr_counter_bounded`,
+   legality below. Checked, on the SVA's own admission-derived count (it
+   reads no internal state): SVA `p_wr_counter_bounded`,
    `p_wr_counter_no_underflow`, `p_wr_gate_holds_at_bound`,
    `p_wr_gate_never_mid_burst`, `p_read_never_gated`.
 7. **Queue sizing.** `TICKET_DEPTH` and `RESP_FIFO_LINES` are at least
    `MAX_READ_IDS` (guards `g_ticket_guard`, `g_bf_depth_guard`). Checked:
    directed "forty-four beats buffered on one channel behind an older ticket
-   are all presented in order".
+   are all presented in order", which buffers (`MAX_READ_IDS` - 1) x
+   `LINE_BEATS` beats.
 
 By-construction legalities, assumed rather than guarded (SVA `a_*`
 assumptions): the master holds `up_address` constant across a write burst
@@ -132,20 +135,22 @@ returns exactly `LINE_BEATS` beats per accepted read, in order.
   representable.
 - **Sizing to the ceiling removes response backpressure.** At most
   `MAX_READ_IDS` reads are outstanding (§5.3.4), so that many tickets is
-  exact. The worst case for one beat FIFO is every outstanding read landing
-  on that channel while an older ticket waits elsewhere: `MAX_READ_IDS` lines
-  with nothing popped. Sized so, the presenter never waits on anything but
-  the head channel's next beat, and no cross-channel wait exists in the
-  response path. A smaller `RESP_FIFO_LINES` would need response
-  backpressure, which this module does not have.
+  exact. The worst case for one beat FIFO is every other outstanding read
+  landing on that channel while the oldest ticket waits elsewhere:
+  `MAX_READ_IDS` - 1 lines with nothing popped, inside the `MAX_READ_IDS`
+  lines `RESP_FIFO_LINES` is guarded to. Sized so, the presenter never waits
+  on anything but the head channel's next beat, and no cross-channel wait
+  exists in the response path. A beat FIFO smaller than that worst case
+  would need response backpressure, which this module does not have.
 - **`idle` needs no beat-FIFO term.** A ticket is popped only at its read's
   last presented beat, so an empty ticket FIFO implies every returned beat
   has been presented.
 - **Folding `idle` into the drain leaves no gap.** `mem_bus_wrapper` stays
-  busy, and its transport idle low, until its command or final write beat is
-  accepted, and that acceptance is the edge at which the input skid, a
-  channel skid or the ticket FIFO captures it. A beat is in the input skid or
-  a channel skid from the edge it was taken; the write counter is non-zero
-  from the burst's first admitted beat; a skid empties on the same edge that
-  hands its beat on. Across the link, `soc_top` keeps the fold coherent by
-  depth (§6.8, the control-plane link note).
+  busy, and the SM's transport idle (`lsu_mem_if`'s `transport_idle`) low,
+  until its command or final write beat is accepted, and that acceptance is
+  the edge at which the input skid, a channel skid or the ticket FIFO captures
+  it. A beat is in the input skid or a channel skid from the edge it was
+  taken; the write counter is non-zero from the burst's first admitted beat; a
+  skid empties on the same edge that hands its beat on. Across the link,
+  `soc_top` keeps the fold coherent by depth (§6.8, the control-plane link
+  note).

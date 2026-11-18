@@ -227,22 +227,42 @@ module alu_unit (
         end
     end
 
+    // The op sideband, carried unchanged to EX3.
+    typedef struct packed {
+        logic [WARP_W-1:0] warp;
+        logic [DEST_W-1:0] rd;
+        logic              wb;
+        logic [LANES-1:0]  mask;
+        logic              is_branch;
+        logic              is_jump;
+        logic              is_jalr;
+        logic              is_tmemrd;
+        logic              is_join;
+        logic              is_csr;
+        logic [2:0]        csr_id;
+        logic              pred_taken;
+        logic              imm_ne_4;
+    } ctl_t;
+
+    ctl_t ctl_d;
+    assign ctl_d.warp       = dp_bundle_q.warp;
+    assign ctl_d.rd         = dp_bundle_q.rd;
+    assign ctl_d.wb         = dp_bundle_q.has_rd && (dp_bundle_q.rd != '0);
+    assign ctl_d.mask       = dp_bundle_q.active_mask;
+    assign ctl_d.is_branch  = is_branch;
+    assign ctl_d.is_jump    = is_jump;
+    assign ctl_d.is_jalr    = is_jalr;
+    assign ctl_d.is_tmemrd  = is_tmemrd;
+    assign ctl_d.is_join    = is_join;
+    assign ctl_d.is_csr     = is_csr;
+    assign ctl_d.csr_id     = csr_id;
+    assign ctl_d.pred_taken = pred_taken;
+    assign ctl_d.imm_ne_4   = imm_ne_4;
+
     logic                                    e0_valid_q;
-    logic [WARP_W-1:0]                       e0_warp_q;
-    logic [DEST_W-1:0]                       e0_rd_q;
-    logic                                    e0_wb_q;
-    logic [LANES-1:0]                        e0_mask_q;
+    ctl_t                                    e0_ctl_q;
     logic [OPERAND_W-1:0]                    e0_rs1_q;
     logic [OPERAND_W-1:0]                    e0_opb_q;
-    logic                                    e0_branch_q;
-    logic                                    e0_jump_q;
-    logic                                    e0_jalr_q;
-    logic                                    e0_tmemrd_q;
-    logic                                    e0_join_q;
-    logic                                    e0_csr_q;
-    logic [2:0]                              e0_csrid_q;
-    logic                                    e0_pred_q;
-    logic                                    e0_immne4_q;
     (* dont_merge, dont_touch = "yes" *) logic [LANE_REPL-1:0][31:0] e0_imm_x_q;
     (* dont_merge, dont_touch = "yes" *) logic [LANE_REPL-1:0][31:0] e0_pci_x_q;
     (* dont_merge, dont_touch = "yes" *) logic [LANE_REPL-1:0][31:0] e0_pc4_x_q;
@@ -266,25 +286,12 @@ module alu_unit (
         end
     end
 
-    // no-reset: the e0 payload is only consumed when e0_valid_q (reset) is
-    // set.
+    // no-reset: the e0 payload is read only under e0_valid_q (reset).
     always_ff @(posedge clk) begin
         if (exec && !wb_stall_q) begin
-            e0_warp_q   <= dp_bundle_q.warp;
-            e0_rd_q     <= dp_bundle_q.rd;
-            e0_wb_q     <= dp_bundle_q.has_rd && (dp_bundle_q.rd != '0);
-            e0_mask_q   <= dp_bundle_q.active_mask;
+            e0_ctl_q    <= ctl_d;
             e0_rs1_q    <= opa;
             e0_opb_q    <= opb;
-            e0_branch_q <= is_branch;
-            e0_jump_q   <= is_jump;
-            e0_jalr_q   <= is_jalr;
-            e0_tmemrd_q <= is_tmemrd;
-            e0_join_q   <= is_join;
-            e0_csr_q    <= is_csr;
-            e0_csrid_q  <= csr_id;
-            e0_pred_q   <= pred_taken;
-            e0_immne4_q <= imm_ne_4;
             e0_jbp_q    <= jbp;
             for (int unsigned b = 0; b < LANE_REPL; b++) begin
                 e0_imm_x_q[b]  <= dp_bundle_q.imm;
@@ -432,10 +439,7 @@ module alu_unit (
 
     // ---- the EX1 rank (gated by the freeze) ---------------------------------
     logic                 e1_valid_q;
-    logic [WARP_W-1:0]    e1_warp_q;
-    logic [DEST_W-1:0]    e1_rd_q;
-    logic                 e1_wb_q;
-    logic [LANES-1:0]     e1_mask_q;
+    ctl_t                 e1_ctl_q;
     logic [OPERAND_W-1:0] e1_addsub_q;
     logic [OPERAND_W-1:0] e1_logic_q;
     logic [OPERAND_W-1:0] e1_shift_q;
@@ -446,15 +450,6 @@ module alu_unit (
     logic [31:0]          e1_pci_q;
     logic [31:0]          e1_pc4_q;
     logic [31:0]          e1_jalr_t_q;
-    logic                 e1_branch_q;
-    logic                 e1_jump_q;
-    logic                 e1_jalr_q;
-    logic                 e1_tmemrd_q;
-    logic                 e1_join_q;
-    logic                 e1_csr_q;
-    logic [2:0]           e1_csrid_q;
-    logic                 e1_pred_q;
-    logic                 e1_immne4_q;
     // The select controls re-registered per band for EX2, replicated as in EX0.
     (* dont_merge, dont_touch = "yes" *) logic [LANE_REPL-1:0][SEL_W-1:0] e1_sel_x_q;
     (* dont_merge, dont_touch = "yes" *) logic [LANE_REPL-1:0]            e1_sltu_x_q;
@@ -468,14 +463,10 @@ module alu_unit (
         end
     end
 
-    // no-reset: the e1 payload is only consumed when e1_valid_q (reset) is
-    // set.
+    // no-reset: the e1 payload is read only under e1_valid_q (reset).
     always_ff @(posedge clk) begin
         if (e0_valid_q && !wb_stall_q) begin
-            e1_warp_q   <= e0_warp_q;
-            e1_rd_q     <= e0_rd_q;
-            e1_wb_q     <= e0_wb_q;
-            e1_mask_q   <= e0_mask_q;
+            e1_ctl_q    <= e0_ctl_q;
             e1_addsub_q <= addsub_v;
             e1_logic_q  <= logic_v;
             e1_shift_q  <= shift_v;
@@ -486,15 +477,6 @@ module alu_unit (
             e1_pci_q    <= e0_pci_x_q[0];
             e1_pc4_q    <= e0_pc4_x_q[0];
             e1_jalr_t_q <= jalr_t;
-            e1_branch_q <= e0_branch_q;
-            e1_jump_q   <= e0_jump_q;
-            e1_jalr_q   <= e0_jalr_q;
-            e1_tmemrd_q <= e0_tmemrd_q;
-            e1_join_q   <= e0_join_q;
-            e1_csr_q    <= e0_csr_q;
-            e1_csrid_q  <= e0_csrid_q;
-            e1_pred_q   <= e0_pred_q;
-            e1_immne4_q <= e0_immne4_q;
             e1_sel_x_q  <= sel_d;
             e1_sltu_x_q <= sltu_d;
             e1_cond_x_q <= e0_cond_x_q;
@@ -552,9 +534,9 @@ module alu_unit (
     logic [LANES-1:0] tk_d;
     logic             diverged_d;
     logic             taken_uniform_d;
-    assign tk_d            = taken_v & e1_mask_q;
-    assign diverged_d      = (tk_d != '0) && (tk_d != e1_mask_q);
-    assign taken_uniform_d = (tk_d == e1_mask_q);
+    assign tk_d            = taken_v & e1_ctl_q.mask;
+    assign diverged_d      = (tk_d != '0) && (tk_d != e1_ctl_q.mask);
+    assign taken_uniform_d = (tk_d == e1_ctl_q.mask);
 
     // JALR's PC equalities against both predicted targets; EX3 picks one by the
     // prediction bit.
@@ -565,10 +547,7 @@ module alu_unit (
 
     // ---- the EX2 rank (gated by the freeze) ---------------------------------
     logic                 e2_valid_q;
-    logic [WARP_W-1:0]    e2_warp_q;
-    logic [DEST_W-1:0]    e2_rd_q;
-    logic                 e2_wb_q;
-    logic [LANES-1:0]     e2_mask_q;
+    ctl_t                 e2_ctl_q;
     logic [OPERAND_W-1:0] e2_res_q;
     logic [LANES-1:0]     e2_tk_q;
     logic                 e2_diverged_q;
@@ -578,15 +557,6 @@ module alu_unit (
     logic [31:0]          e2_pci_q;
     logic [31:0]          e2_pc4_q;
     logic [31:0]          e2_jalr_t_q;
-    logic                 e2_branch_q;
-    logic                 e2_jump_q;
-    logic                 e2_jalr_q;
-    logic                 e2_tmemrd_q;
-    logic                 e2_join_q;
-    logic                 e2_csr_q;
-    logic [2:0]           e2_csrid_q;
-    logic                 e2_pred_q;
-    logic                 e2_immne4_q;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -596,14 +566,10 @@ module alu_unit (
         end
     end
 
-    // no-reset: the e2 payload is only consumed when e2_valid_q (reset) is
-    // set.
+    // no-reset: the e2 payload is read only under e2_valid_q (reset).
     always_ff @(posedge clk) begin
         if (e1_valid_q && !wb_stall_q) begin
-            e2_warp_q          <= e1_warp_q;
-            e2_rd_q            <= e1_rd_q;
-            e2_wb_q            <= e1_wb_q;
-            e2_mask_q          <= e1_mask_q;
+            e2_ctl_q           <= e1_ctl_q;
             e2_res_q           <= res_v;
             e2_tk_q            <= tk_d;
             e2_diverged_q      <= diverged_d;
@@ -613,15 +579,6 @@ module alu_unit (
             e2_pci_q           <= e1_pci_q;
             e2_pc4_q           <= e1_pc4_q;
             e2_jalr_t_q        <= e1_jalr_t_q;
-            e2_branch_q        <= e1_branch_q;
-            e2_jump_q          <= e1_jump_q;
-            e2_jalr_q          <= e1_jalr_q;
-            e2_tmemrd_q        <= e1_tmemrd_q;
-            e2_join_q          <= e1_join_q;
-            e2_csr_q           <= e1_csr_q;
-            e2_csrid_q         <= e1_csrid_q;
-            e2_pred_q          <= e1_pred_q;
-            e2_immne4_q        <= e1_immne4_q;
         end
     end
 
@@ -631,20 +588,20 @@ module alu_unit (
 
     logic flush_bj;    // branch/jump flush, decided this resolve cycle
     always_comb begin
-        if (e2_branch_q) begin
+        if (e2_ctl_q.is_branch) begin
             // Divergent: ALWAYS flush to the fall-through (§2.6 pinned
             // policy — the mask narrowed, so the full-mask speculative path
             // is invalid). Uniform: predicted {pci,pc4} vs actual {pci,pc4}
             // differ iff direction differs AND the two PCs differ.
             flush_bj = e2_diverged_q
-                       || ((e2_pred_q != e2_taken_uniform_q) && e2_immne4_q);
-        end else if (e2_jump_q) begin
+                       || ((e2_ctl_q.pred_taken != e2_taken_uniform_q) && e2_ctl_q.imm_ne_4);
+        end else if (e2_ctl_q.is_jump) begin
             // JAL (actual = pci): flush iff predicted pc4 differs from pci.
             // JALR (actual = jalr_t): flush iff it differs from the
             // predicted side.
-            flush_bj = e2_jalr_q ? (e2_pred_q ? e2_jalr_ne_pci_q
-                                              : e2_jalr_ne_pc4_q)
-                                 : (!e2_pred_q && e2_immne4_q);
+            flush_bj = e2_ctl_q.is_jalr ? (e2_ctl_q.pred_taken ? e2_jalr_ne_pci_q
+                                                               : e2_jalr_ne_pc4_q)
+                                        : (!e2_ctl_q.pred_taken && e2_ctl_q.imm_ne_4);
         end else begin
             flush_bj = 1'b0;
         end
@@ -653,10 +610,10 @@ module alu_unit (
     // Redirect target (consumed only under a flush): the actual next-PC.
     logic [31:0] actual_next;
     always_comb begin
-        if (e2_branch_q) begin
+        if (e2_ctl_q.is_branch) begin
             actual_next = e2_taken_uniform_q ? e2_pci_q : e2_pc4_q;
         end else begin
-            actual_next = e2_jalr_q ? e2_jalr_t_q : e2_pci_q;   // JAL: pc+imm
+            actual_next = e2_ctl_q.is_jalr ? e2_jalr_t_q : e2_pci_q;   // JAL: pc+imm
         end
     end
 
@@ -664,9 +621,9 @@ module alu_unit (
     logic jn_switch;
     logic jn_merge;
     logic jn_nop;
-    assign jn_switch = e2_join_q && jn_valid && (jn_outcome == dispatch_pkg::JN_SWITCH);
-    assign jn_merge  = e2_join_q && jn_valid && (jn_outcome == dispatch_pkg::JN_MERGE);
-    assign jn_nop    = e2_join_q && jn_valid && (jn_outcome == dispatch_pkg::JN_NOP);
+    assign jn_switch = e2_ctl_q.is_join && jn_valid && (jn_outcome == dispatch_pkg::JN_SWITCH);
+    assign jn_merge  = e2_ctl_q.is_join && jn_valid && (jn_outcome == dispatch_pkg::JN_MERGE);
+    assign jn_nop    = e2_ctl_q.is_join && jn_valid && (jn_outcome == dispatch_pkg::JN_NOP);
 
     // Once-per-op side-effect gate (invariant 3).
     logic side_fire;
@@ -707,13 +664,13 @@ module alu_unit (
     // non-zero.
     always_ff @(posedge clk) begin
         if (arm) begin
-            drain_warp_q <= e2_warp_q;
+            drain_warp_q <= e2_ctl_q.warp;
         end
     end
 
     // ---- side-effect outputs (all COMBINATIONAL, the EX3 cycle) -------------
     assign rdr_valid  = side_fire && (flush_bj || jn_switch);
-    assign rdr_warp   = e2_warp_q;
+    assign rdr_warp   = e2_ctl_q.warp;
     assign rdr_target = jn_switch ? jn_next_pc : actual_next;
 
     // Shadow clear: a correctly-predicted branch/jump, a JOIN_NOP, a
@@ -721,14 +678,14 @@ module alu_unit (
     // at a drain's final pop, which may name a DIFFERENT warp the same
     // cycle (hence the per-warp vector).
     logic resolve_ok;
-    assign resolve_ok = ((e2_branch_q || e2_jump_q) && !flush_bj)
+    assign resolve_ok = ((e2_ctl_q.is_branch || e2_ctl_q.is_jump) && !flush_bj)
                      || jn_nop
                      || (jn_merge && ((jn_drain_n < JN_TWO) || drain_busy));
 
     always_comb begin
         bs_clear = '0;
         if (side_fire && resolve_ok) begin
-            bs_clear[e2_warp_q] = 1'b1;
+            bs_clear[e2_ctl_q.warp] = 1'b1;
         end
         if (drain_pop) begin
             bs_clear[drain_warp_q] = 1'b1;
@@ -738,17 +695,17 @@ module alu_unit (
     // Divergence push (§2.6): the parked taken-side group. other_pc is the
     // branch target pc+imm (the taken side parks; the fall-through runs
     // first); the armed rpc is the stack unit's own.
-    assign dv_push              = side_fire && e2_branch_q && e2_diverged_q;
-    assign dv_push_warp         = e2_warp_q;
+    assign dv_push              = side_fire && e2_ctl_q.is_branch && e2_diverged_q;
+    assign dv_push_warp         = e2_ctl_q.warp;
     assign dv_push_other_pc     = e2_pci_q;
     assign dv_push_other_mask   = e2_tk_q;
-    assign dv_push_restore_mask = e2_mask_q;
+    assign dv_push_restore_mask = e2_ctl_q.mask;
 
     // ---- the §6.4 identity-CSR read value -----------------------------------
     // A constant vector per id, built here off narrow registered controls: lane i's
     // lane_id is i, num_warps and the SM ids are kernel constants, warp_id is this
     // op's warp tag. Bits above each id's width are zero.
-    localparam int LANE_IDX_W = 5;           // $clog2(LANES)
+    localparam int LANE_IDX_W = $clog2(LANES);
     localparam int NWARPS_W   = WARP_W + 1;  // 1..NUM_WARPS needs one extra bit
 
     logic [OPERAND_W-1:0] csr_v;
@@ -760,7 +717,7 @@ module alu_unit (
             // address outside the §6.4 identity set is an illegal
             // instruction (§4.8.3) and never reaches dispatch — so they fold
             // onto the warp_id arm.
-            case (e2_csrid_q)
+            case (e2_ctl_q.csr_id)
                 dispatch_pkg::ALU_CSR_LANE_ID:
                     csr_v[i*WORD_W +: LANE_IDX_W] = i[LANE_IDX_W-1:0];
                 dispatch_pkg::ALU_CSR_NUM_WARPS:
@@ -770,7 +727,7 @@ module alu_unit (
                 dispatch_pkg::ALU_CSR_NUM_SMS:
                     csr_v[i*WORD_W +: 8]          = num_sms;
                 default:
-                    csr_v[i*WORD_W +: WARP_W]     = e2_warp_q;
+                    csr_v[i*WORD_W +: WARP_W]     = e2_ctl_q.warp;
             endcase
         end
     end
@@ -788,21 +745,21 @@ module alu_unit (
         if (!rst_n) begin
             fx_valid_q <= 1'b0;
         end else if (!wb_stall_q) begin
-            fx_valid_q <= e2_valid_q && e2_wb_q;
+            fx_valid_q <= e2_valid_q && e2_ctl_q.wb;
         end
     end
 
     // no-reset: fx_{warp,dest,mask,data}_q are only consumed when
     // fx_valid_q (reset) is set.
     always_ff @(posedge clk) begin
-        if (e2_valid_q && e2_wb_q && !wb_stall_q) begin
-            fx_warp_q <= e2_warp_q;
-            fx_dest_q <= e2_rd_q;
-            fx_mask_q <= e2_mask_q;
+        if (e2_valid_q && e2_ctl_q.wb && !wb_stall_q) begin
+            fx_warp_q <= e2_ctl_q.warp;
+            fx_dest_q <= e2_ctl_q.rd;
+            fx_mask_q <= e2_ctl_q.mask;
             // Mutually exclusive classes: the §4.6 TMEMRD row, the §6.4 CSR vector,
             // or the EX2 result.
-            fx_data_q <= e2_tmemrd_q ? tm_row
-                                     : (e2_csr_q ? csr_v : e2_res_q);
+            fx_data_q <= e2_ctl_q.is_tmemrd ? tm_row
+                                            : (e2_ctl_q.is_csr ? csr_v : e2_res_q);
         end
     end
 

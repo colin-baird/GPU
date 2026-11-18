@@ -57,9 +57,9 @@ producers exchange no signal, so the alignment rests on their schedules.
 | `tensor_seq` activation run | `a_row_valid_q` during S + 1 + i |
 | `tensor_array` (`out_row_valid_q` is `a_row_valid_q` delayed L) | `out_row_data_q` during S + 1 + i + L |
 | `tensor_seq` descriptor | P = commit + 1 = S - (`TENSOR_RD_LEAD` - 1) |
-| `tensor_drain` accumulate drive | P + `TENSOR_RD_LEAD` + i + L = S + 1 + i + L |
+| `tensor_drain` accumulate drive | P + 3 + i + L (three port registers) = S + 4 - `TENSOR_RD_LEAD` + i + L |
 
-The identity holds at `TENSOR_RD_LEAD` = 3 only. The sequencer's side follows
+The two meet at S + 1 + i + L, at `TENSOR_RD_LEAD` = 3 only. The sequencer's side follows
 the constant, but `tensor_drain`'s port chain is three registers and its lead
 delay does not track it (`tensor_drain.sv` invariant 7; `tensor_drain.md`
 invariant 9).
@@ -107,9 +107,13 @@ held beats in ascending order with the live beat on top.
    because the scratchpad is exempt from the freeze but `smem_bank_array`
    updates it only on a read enable: `tensor_stage` gates `smem_rd_en` with
    its control replica, and the held grant keeps `SHLD` off the read port.
+   Checked by the stall-storm scenarios of `lockstep_tensor_cluster.cpp` and
+   the capture's stall stream re-injected in `replay_tensor_cluster.cpp`.
 5. `TC_STALL_REPL` = DIM + 5 + `TS_STALL_REPL`, every replica carries the same
-   bit, and no contract depends on the count. Checked by the elaboration guard
-   `g_tc_stall_repl_guard`.
+   bit, and no contract depends on the count. The count is checked by the
+   elaboration guard `g_tc_stall_repl_guard`; that the replicas are equal is
+   the driver's obligation and is unchecked in RTL (the testbenches drive
+   every replica with one level).
 6. `INFLIGHT_DEPTH` never limits admission. Unchecked; the sizing argument is
    below.
 
@@ -133,15 +137,18 @@ model's (one-cycle-trailing) start cursor; `tensor_stage` qualifies its TMEMLD
 request term with its complement, restoring the model's start-cursor keying.
 
 **`INFLIGHT_DEPTH` sizing.** `tensor_cmd_fe` holds every taken,
-not-yet-completed op. That population is the ops `tensor_stage` has admitted
-and not started (at most `ADMIT_DEPTH`) plus the ops started and not
+not-yet-completed op. That population is the ops in `tensor_stage`'s admit
+queue (at most `ADMIT_DEPTH`), the `TMEMZ`s `tensor_seq` has taken during
+their commit lead but not yet started, and the ops started and not
 completed. A TMMA is in flight for [S, S + `TENSOR_TMMA_LAT`) and starts land
 every DIM cycles, so that window holds `TENSOR_TMMA_LAT / DIM + 1` starts;
 moves complete within B + 1 cycles of their start and do not add to the peak.
 `inflight_full_q` gates admission in `tensor_stage`, so a depth that bound
 would delay a fill the timing model runs early and shift cycle counts with no
-interface violation to flag it; the depth therefore carries a margin of 4
-over the bound.
+interface violation to flag it; the depth is therefore `ADMIT_DEPTH` +
+`TENSOR_TMMA_LAT / DIM + 1` + 4, a margin that also has to cover the
+`TMEMZ`s in their lead (at most one take per cycle across a lead of at most
+`TENSOR_RD_LEAD` cycles; unchecked).
 
 **The freeze arrives as replicas.** The cluster holds the largest
 concentration of frozen registers in the SM; one driver per consumer keeps

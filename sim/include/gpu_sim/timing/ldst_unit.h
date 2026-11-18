@@ -146,21 +146,23 @@ public:
 
     // Global entries the RTL FIFO has opened at their first beat push (§5.1)
     // but not yet counted at their meta push. The window runs from A+3 (beat
-    // 0 selected at A, added at A+1, on the push face at A+2) to A+BEATS+1:
-    // in the select rank once walk_left + 3 <= BEATS, in the drain rank if
-    // BEATS >= 3, in the push rank if BEATS >= 2.
+    // 0 selected at A, added at A+1, on the push face at A+2) to the push
+    // rank; each rank counts once its offset from A is at least 3.
     uint32_t current_fifo_entries_opening() const {
+        constexpr uint32_t kOpenOffset = 3;
         const uint32_t beats = current_addr_gen_beats();
+        const uint32_t drain_offset = beats - 1 + LSU_AGEN_DRAIN_CYCLES;
+        const uint32_t push_offset = drain_offset + LSU_AGEN_META_PUSH_LAG_CYCLES;
         auto is_global = [](const AddrGenFIFOEntry& e) {
             return e.valid && !e.trace.is_shared_load && !e.trace.is_shared_store;
         };
         uint32_t n = 0;
         if (busy_.current() && is_global(pending_entry_.current()) &&
-            walk_left_.current() > 0 && walk_left_.current() + 3 <= beats) {
+            walk_left_.current() > 0 && walk_left_.current() + kOpenOffset <= beats) {
             ++n;
         }
-        if (beats >= 3 && is_global(drain_slot_.current())) ++n;
-        if (beats >= 2 && is_global(push_slot_.current())) ++n;
+        if (drain_offset >= kOpenOffset && is_global(drain_slot_.current())) ++n;
+        if (push_offset >= kOpenOffset && is_global(push_slot_.current())) ++n;
         return n;
     }
 

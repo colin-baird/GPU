@@ -28,8 +28,8 @@
 //   wb_stall_q                         REGISTERED back from wb_arbiter: the freeze.
 //
 // Parameter limits: NUM_WARPS <= 2**issue_pkg::WARP_W (WARP_W is not derived). Each of the
-// four occupancy caps must equal its producer's depth, and TENSOR_FIFO_DEPTH must be the
-// largest (IFT_W is sized from it). issue_pkg::OUTSTANDING_W must stay below 12.
+// four occupancy caps must equal its producer's depth. issue_pkg::OUTSTANDING_W must stay
+// below 12.
 //
 // Invariants:
 //   1. On a frozen cycle no rank evaluates, decides or acts, and the issue face holds.
@@ -64,6 +64,8 @@ module warp_scheduler #(
     parameter int unsigned SMEM_FIFO_DEPTH   = 4,
     parameter int unsigned TENSOR_FIFO_DEPTH = 128,
     parameter int unsigned COPY_FIFO_DEPTH   = 16,
+    // TMEM row width, fixed by the 12-bit immediate; `tensor_pkg::TMEM_ROW_W` mirrors it.
+    localparam int unsigned TMEM_ROW_W       = 12,
 
     // Width of the logical (non-frozen) cycle counter that reserved-SHLD deadlines are stamped in.
     // Modular: a deadline is meaningful only as a signed difference from the clock of at most
@@ -216,7 +218,7 @@ module warp_scheduler #(
     // the first edge and the composition owes the second, a one-rank `pipe_delay`.
     // `tmrow_q`: the §2.2/§7.1 effective TMEM row, (tmem_base + imm12) mod 4096, on every
     // dispatched bundle; the tensor writers and TMEMRD both consume it.
-    output logic [11:0]                            tmrow_q,
+    output logic [TMEM_ROW_W-1:0]                  tmrow_q,
     // `cps_valid_q`: this slot's bundle is a CPSHAPE, otherwise indistinguishable on the dispatch
     // face; the copy dispatch shim latches the shape at dispatch (§2.7.1).
     output logic                                   cps_valid_q,
@@ -229,8 +231,7 @@ module warp_scheduler #(
 
     // ---- fault face out (REGISTERED forward to soc_csr, §4.8.1, §4.8.3) -----------------
     // A one-cycle pulse at the faulting instruction's issue (§4.8.1 step 1). `pf_cause_q` is 0x2
-    // for INVALID and 0x0 for EBREAK, whose architectural cause is `r31` lane 0 (§4.8.2), which
-    // this stage cannot read.
+    // for INVALID and the placeholder 0x0 for EBREAK (§4.8.2).
     output logic                                   pf_valid_q,
     output logic [issue_pkg::WARP_W-1:0]           pf_warp_q,
     output logic [3:0]                             pf_cause_q,
@@ -314,11 +315,6 @@ module warp_scheduler #(
     localparam int unsigned TEN_SZ_W  = $clog2(TENSOR_FIFO_DEPTH + 1);
     localparam int unsigned CPY_SZ_W  = $clog2(COPY_FIFO_DEPTH + 1);
 
-    // In-flight counter width, sized from the tensor cap (assumed the largest of the four) with
-    // headroom for the in-flight records the gate adds.
-    localparam int unsigned IFT_W = $clog2(TENSOR_FIFO_DEPTH + 4) + 1;
-    localparam logic [IFT_W-1:0] IFT_ONE = 1;
-
     // ---- per-path occupancy geometry ------------------------------------------------------
     // Each gate compares one path's population (the producer's published depth plus this stage's
     // in-transit count) against that path's own cap, at that path's own width. The in-transit
@@ -327,6 +323,14 @@ module warp_scheduler #(
     localparam int unsigned OCC_CAP_SMEM = SMEM_FIFO_DEPTH;
     localparam int unsigned OCC_CAP_TEN  = TENSOR_FIFO_DEPTH;
     localparam int unsigned OCC_CAP_CPY  = COPY_FIFO_DEPTH;
+
+    // In-flight counter width, sized from the largest of the four caps with headroom for the
+    // in-flight records the gate adds.
+    localparam int unsigned IFT_CAP_A = (OCC_CAP_LDST > OCC_CAP_SMEM) ? OCC_CAP_LDST : OCC_CAP_SMEM;
+    localparam int unsigned IFT_CAP_B = (OCC_CAP_TEN  > OCC_CAP_CPY)  ? OCC_CAP_TEN  : OCC_CAP_CPY;
+    localparam int unsigned IFT_CAP   = (IFT_CAP_A > IFT_CAP_B) ? IFT_CAP_A : IFT_CAP_B;
+    localparam int unsigned IFT_W     = $clog2(IFT_CAP + 4) + 1;
+    localparam logic [IFT_W-1:0] IFT_ONE = 1;
 
     // What each producer publishes into the sum. `smem_unit` publishes a
     // COMPLETION total rather than a depth, so the shared path's entire
@@ -355,6 +359,11 @@ module warp_scheduler #(
     localparam logic [WARP_W:0]      NW_X     = (WARP_W+1)'(NUM_WARPS);
     localparam logic [WARP_W-1:0]    NW_S     = WARP_W'(NUM_WARPS);
 
+    // `pf_cause_q` codes (§4.8.3). CAUSE_EBREAK is a placeholder: EBREAK's cause is `r31` lane 0,
+    // which this stage cannot read.
+    localparam logic [3:0] CAUSE_ILLEGAL = 4'h2;
+    localparam logic [3:0] CAUSE_EBREAK  = 4'h0;
+
     // Bitmap reservation positions: the ACT rank writes the next-state array, one shift and two
     // ranks past evaluation, so §4.7 offset OFF is reserved at bit OFF - 3.
     localparam logic [BM_LEN-1:0] BM_RES_ALU  = BM_ONE << (OI_ALU  - 3);
@@ -366,37 +375,25 @@ module warp_scheduler #(
     // Bitmap collision masks per candidate class: bit rc of P1M_cc is set iff a class-rc record
     // reserves one §4.7 cycle beyond a class-cc candidate (record B's window); P2M_cc is the same
     // at two cycles (record A's). At the shipped offsets only P1M_SHLD[RC_MUL] is set
-    // (WB_OFF_MULTIPLY == WB_OFF_SHLD + 1). Bit order {SHLD, DIV, SFU, MUL, ALU}.
-    localparam logic [RC_N-1:0] P1M_ALU =
-        {OI_SHLD == OI_ALU + 1,  OI_DIV == OI_ALU + 1,  OI_SFU == OI_ALU + 1,
-         OI_MUL  == OI_ALU + 1,  OI_ALU == OI_ALU + 1};
-    localparam logic [RC_N-1:0] P1M_MUL =
-        {OI_SHLD == OI_MUL + 1,  OI_DIV == OI_MUL + 1,  OI_SFU == OI_MUL + 1,
-         OI_MUL  == OI_MUL + 1,  OI_ALU == OI_MUL + 1};
-    localparam logic [RC_N-1:0] P1M_SFU =
-        {OI_SHLD == OI_SFU + 1,  OI_DIV == OI_SFU + 1,  OI_SFU == OI_SFU + 1,
-         OI_MUL  == OI_SFU + 1,  OI_ALU == OI_SFU + 1};
-    localparam logic [RC_N-1:0] P1M_DIV =
-        {OI_SHLD == OI_DIV + 1,  OI_DIV == OI_DIV + 1,  OI_SFU == OI_DIV + 1,
-         OI_MUL  == OI_DIV + 1,  OI_ALU == OI_DIV + 1};
-    localparam logic [RC_N-1:0] P1M_SHLD =
-        {OI_SHLD == OI_SHLD + 1, OI_DIV == OI_SHLD + 1, OI_SFU == OI_SHLD + 1,
-         OI_MUL  == OI_SHLD + 1, OI_ALU == OI_SHLD + 1};
-    localparam logic [RC_N-1:0] P2M_ALU =
-        {OI_SHLD == OI_ALU + 2,  OI_DIV == OI_ALU + 2,  OI_SFU == OI_ALU + 2,
-         OI_MUL  == OI_ALU + 2,  OI_ALU == OI_ALU + 2};
-    localparam logic [RC_N-1:0] P2M_MUL =
-        {OI_SHLD == OI_MUL + 2,  OI_DIV == OI_MUL + 2,  OI_SFU == OI_MUL + 2,
-         OI_MUL  == OI_MUL + 2,  OI_ALU == OI_MUL + 2};
-    localparam logic [RC_N-1:0] P2M_SFU =
-        {OI_SHLD == OI_SFU + 2,  OI_DIV == OI_SFU + 2,  OI_SFU == OI_SFU + 2,
-         OI_MUL  == OI_SFU + 2,  OI_ALU == OI_SFU + 2};
-    localparam logic [RC_N-1:0] P2M_DIV =
-        {OI_SHLD == OI_DIV + 2,  OI_DIV == OI_DIV + 2,  OI_SFU == OI_DIV + 2,
-         OI_MUL  == OI_DIV + 2,  OI_ALU == OI_DIV + 2};
-    localparam logic [RC_N-1:0] P2M_SHLD =
-        {OI_SHLD == OI_SHLD + 2, OI_DIV == OI_SHLD + 2, OI_SFU == OI_SHLD + 2,
-         OI_MUL  == OI_SHLD + 2, OI_ALU == OI_SHLD + 2};
+    // (WB_OFF_MULTIPLY == WB_OFF_SHLD + 1).
+    localparam logic [32*RC_N-1:0] RC_OFF = {OI_SHLD, OI_DIV, OI_SFU, OI_MUL, OI_ALU};
+
+    function automatic logic [RC_N-1:0] coll_mask(input int unsigned cc, input int unsigned d);
+        for (int unsigned rc = 0; rc < RC_N; rc++) begin
+            coll_mask[rc] = (RC_OFF[32*rc +: 32] == RC_OFF[32*cc +: 32] + d);
+        end
+    endfunction
+
+    localparam logic [RC_N-1:0] P1M_ALU  = coll_mask(RC_ALU, 1);
+    localparam logic [RC_N-1:0] P1M_MUL  = coll_mask(RC_MUL, 1);
+    localparam logic [RC_N-1:0] P1M_SFU  = coll_mask(RC_SFU, 1);
+    localparam logic [RC_N-1:0] P1M_DIV  = coll_mask(RC_DIV, 1);
+    localparam logic [RC_N-1:0] P1M_SHLD = coll_mask(RC_SHLD, 1);
+    localparam logic [RC_N-1:0] P2M_ALU  = coll_mask(RC_ALU, 2);
+    localparam logic [RC_N-1:0] P2M_MUL  = coll_mask(RC_MUL, 2);
+    localparam logic [RC_N-1:0] P2M_SFU  = coll_mask(RC_SFU, 2);
+    localparam logic [RC_N-1:0] P2M_DIV  = coll_mask(RC_DIV, 2);
+    localparam logic [RC_N-1:0] P2M_SHLD = coll_mask(RC_SHLD, 2);
 
     // Countdown arming values: the spacing minus two, because the ACT rank arms two cycles after
     // evaluation and the depth-2 bypass covers those cycles (`issue_pkg.sv`, the arming note at
@@ -481,7 +478,7 @@ module warp_scheduler #(
     logic                       eq_noarr_q; // the §4.9 equality, one cycle ahead...
     logic                       eq_arr_q;   // ...with the winner's possible arrival
     logic [NUM_WARPS-1:0]       arr_oh_q;   // ...and which warp, if any, arrived
-    logic [NUM_WARPS-1:0][11:0] tmem_base_q;
+    logic [NUM_WARPS-1:0][TMEM_ROW_W-1:0] tmem_base_q;
     logic [WARP_W-1:0]          rr_ptr_q;
     logic [NUM_WARPS-1:0]       rr_mask_q;  // warp w is at or past the pointer
 
@@ -622,7 +619,7 @@ module warp_scheduler #(
     // as if the base landed at the pick edge; it is idempotent across a stall. `ecall_ret_set` is
     // gated by `act`; `is_ecall` is the flag `opcol` turns into §6.5's deact face.
     logic [NUM_WARPS-1:0]       tb_wr_en;
-    logic [NUM_WARPS-1:0][11:0] tb_imm;
+    logic [NUM_WARPS-1:0][TMEM_ROW_W-1:0] tb_imm;
     logic [NUM_WARPS-1:0]       tb_base_bit;
     logic [NUM_WARPS-1:0]       ecall_ret_set;
     generate
@@ -632,14 +629,14 @@ module warp_scheduler #(
         assign ecall_ret_set[gw] = act_w[gw] && wr_sel_oh_q[gw] && ce.is_ecall;
         assign tb_wr_en[gw]    = wr_valid_q && wr_sel_oh_q[gw]
                               && ce.is_tmembase;
-        assign tb_imm[gw]      = ce.imm[11:0];
+        assign tb_imm[gw]      = ce.imm[TMEM_ROW_W-1:0];
         assign tb_base_bit[gw] = tb_wr_en[gw] ? ce.imm[0]
                                               : tmem_base_q[gw][0];
         // Only the TMEMBASE flag, the immediate and the ECALL flag are read per warp; the rest of
         // the capture goes through the ACT rank's mux.
         logic unused_ce_sink;
         assign unused_ce_sink = ^{ce.pc, ce.unit, ce.op, ce.has_rd, ce.rd,
-                                  ce.rs1, ce.rs2, ce.imm[31:12],
+                                  ce.rs1, ce.rs2, ce.imm[31:TMEM_ROW_W],
                                   ce.predicted_taken, ce.is_barrier,
                                   ce.is_gbarrier,
                                   ce.is_twait, ce.is_cpwait, ce.is_ebreak,
@@ -1296,6 +1293,7 @@ module warp_scheduler #(
     // Committed-eligible bit and blocking plane, folded by SELECT under the decision vector
     // (`el_w`).
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_ok_q;
+    logic [NUM_WARPS-1:0][FACE_D-1:0][PK_N-1:0] pk_d;
     logic [NUM_WARPS-1:0][FACE_D-1:0][PK_N-1:0] pk_q;
     logic [NUM_WARPS-1:0]             sw_raw_q;
     logic [NUM_WARPS-1:0]             sw_twait_q;
@@ -1446,6 +1444,9 @@ module warp_scheduler #(
     logic [NUM_WARPS-1:0] lv_gbarrier;
     logic [NUM_WARPS-1:0] lv_shadow_set;
     logic [NUM_WARPS-1:0] lv_blk_shld;
+    logic [NUM_WARPS-1:0][FACE_D-1:0] cb_cd;
+    logic [NUM_WARPS-1:0][FACE_D-1:0] cb_shld;
+    logic [NUM_WARPS-1:0][FACE_D-1:0] cb_smem;
 
     generate
     for (gw = 0; gw < NUM_WARPS; gw++) begin : g_sel
@@ -1633,7 +1634,6 @@ module warp_scheduler #(
     // PK_NONE holds the deferral alone. The deferral is not a committed per-entry bit, because a
     // winner's shared op makes the SHLD unreservable and so cancels it; only that winner's column
     // can express this. Registered as `pk_q` beside the verdict pair; SELECT folds it in `el_w`.
-    logic [NUM_WARPS-1:0][FACE_D-1:0][PK_N-1:0] pk_d;
     generate
     for (gw = 0; gw < NUM_WARPS; gw++) begin : g_pc_w
         for (gk = 0; gk < int'(FACE_D); gk++) begin : g_pc_e
@@ -1670,9 +1670,6 @@ module warp_scheduler #(
     // Reduced once, for both entries of every warp, beside `wr_sel_oh_q`, so the one-hot feeds
     // only these and the ACT rank and each SELECT cone receives two fanout-1 bits. Off the
     // decision recurrence: they reach the diagnostic chain and (`cb_smem`) the reservation class.
-    logic [NUM_WARPS-1:0][FACE_D-1:0] cb_cd;
-    logic [NUM_WARPS-1:0][FACE_D-1:0] cb_shld;
-    logic [NUM_WARPS-1:0][FACE_D-1:0] cb_smem;
     generate
     for (gw = 0; gw < NUM_WARPS; gw++) begin : g_cb_w
         for (gk = 0; gk < int'(FACE_D); gk++) begin : g_cb_e
@@ -2132,15 +2129,15 @@ module warp_scheduler #(
 
     // The §2.2/§7.1 effective row of a TMEM row reference. The base cannot change under it: one op
     // issues per cycle, so every earlier TMEMBASE has landed.
-    logic [11:0] act_tmrow;
-    logic [11:0] act_base;
+    logic [TMEM_ROW_W-1:0] act_tmrow;
+    logic [TMEM_ROW_W-1:0] act_base;
     always_comb begin
         act_base = '0;
         for (int unsigned w = 0; w < NUM_WARPS; w++) begin
             if (wr_sel_oh_q[w]) act_base = tmem_base_q[w];
         end
     end
-    assign act_tmrow = act_base + ae.imm[11:0];
+    assign act_tmrow = act_base + ae.imm[TMEM_ROW_W-1:0];
 
     // ---- scoreboard faces (§8) ---------------------------------------------------------------
     // Presented in the ACT cycle, latched at its edge. Per warp, never encoded:
@@ -2360,9 +2357,7 @@ module warp_scheduler #(
     always_ff @(posedge clk) begin
         if (pf_fire) begin
             pf_warp_q  <= a_warp;
-            // §4.8.3: 0x2 = illegal instruction. EBREAK's cause is `r31` lane 0, which this stage
-            // cannot read.
-            pf_cause_q <= rec_fault_inv ? 4'h2 : 4'h0;
+            pf_cause_q <= rec_fault_inv ? CAUSE_ILLEGAL : CAUSE_EBREAK;
         end
     end
 

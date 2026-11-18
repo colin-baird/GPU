@@ -42,6 +42,7 @@
 #include "gpu_sim/timing/execution_unit.h"
 #include "gpu_sim/timing/scoreboard.h"
 #include "gpu_sim/timing/writeback_arbiter.h"
+#include "queued_writeback_source.h"
 
 #include <array>
 #include <cstdint>
@@ -823,4 +824,30 @@ TEST_CASE("DivideUnit: opportunistic-vs-reserved counters fire on exactly their 
         REQUIRE(h.stats.divide_reserved_drain_count == 1);
         REQUIRE(h.stats.divide_opportunistic_drain_count == 0);
     }
+}
+
+// ===========================================================================
+// The committed writeback carries the issue's active mask (spec §2.6, §4.7):
+// the boundary trace's WB record reports it, and the sim-vs-RTL issue-stream
+// comparison treats the mask as a compared field. A divergent divide whose
+// entry kept the all-lanes default would mismatch the RTL's WB mask.
+// ===========================================================================
+
+TEST_CASE("DivideUnit: the divide writeback carries the issue's active mask",
+          "[divide][writeback][mask]") {
+    constexpr uint32_t kMask = 0x0F0F00A5u;
+    DivArb h;
+    h.mark_pending(0, 5);
+    DispatchInput in = make_div(10u, /*rd=*/5);
+    in.trace.active_mask = kMask;
+    h.div.accept(in, 0);
+    h.div.commit();
+    std::optional<WritebackEntry> drained;
+    for (uint32_t c = 1; c <= 320 && !drained; ++c) {
+        const auto wb = h.step();
+        if (wb.has_value() && wb->source_unit == ExecUnit::DIVIDE) drained = wb;
+    }
+    REQUIRE(drained.has_value());
+    REQUIRE(drained->dest_reg == 5);
+    REQUIRE(drained->active_mask == kMask);
 }

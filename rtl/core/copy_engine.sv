@@ -591,6 +591,7 @@ module copy_engine #(
     logic rw_cnt_nz_d;
     logic rw_cnt_gt1_d;
     logic iw_un_zero_d;
+    logic row_pop;
 
     // The next-state head entry's zero test, from its carried flags: an
     // incremented entry is non-zero next cycle; any other is zero next cycle
@@ -917,7 +918,6 @@ module copy_engine #(
     assign eng_acquire = !eng_owned_q && row_ready_q && !eng_wr_port_busy_q
                          && !strm_blocks && !stall;
 
-    logic row_pop;
     logic desc_done;
 
     assign row_pop   = present && pl_last_q;

@@ -5,6 +5,7 @@
 #pragma once
 
 #include "gpu_sim/config.h"
+#include "runner/backend.h"
 #include "runner/exit_codes.h"
 #include "runner/memory_dump.h"
 
@@ -23,48 +24,13 @@ namespace rtl_backend {
 // because a wedged machine has no state that would end the loop.
 constexpr uint64_t kDefaultMaxCycles = 5000000;
 
-// The flags every RTL backend takes, parsed once ahead of the machine.
-struct RtlRunOptions {
-    std::string lookup_table_path;
-    // `--max-cycles`, kDefaultMaxCycles when the command line names none.
-    uint64_t max_cycles = 0;
-    std::vector<MemoryDumpSpec> memory_dumps;
-    // Each `--data=` argument's `<file>@<addr>`, in command-line order.
-    std::vector<std::string> data_preloads;
-};
-
-// Parse `--dump-mem=`, `--data=`, `--lookup-table=` and `--max-cycles=` into
-// `options`; every other argument goes to `extra_flag` (when given), which returns
-// false after a diagnostic for a malformed flag of its own. Returns false after a
-// diagnostic on any malformed flag. --functional-only is ignored rather than refused,
-// so the RISC-V compliance driver, which always passes it, can run an RTL backend.
+// parse_run_options() with `max_cycles` defaulting to kDefaultMaxCycles.
+// --functional-only is ignored rather than refused, so the RISC-V compliance
+// driver, which always passes it, can run an RTL backend.
 inline bool parse_rtl_run_options(int argc, char* argv[], const SimConfig& config,
-                                  RtlRunOptions& options,
+                                  RunOptions& options,
                                   const std::function<bool(const std::string&)>& extra_flag = {}) {
-    for (int i = 1; i < argc; ++i) {
-        const std::string arg = argv[i];
-        if (arg.substr(0, 11) == "--dump-mem=") {
-            MemoryDumpSpec spec;
-            if (!parse_memory_dump_spec(arg.substr(11), config.external_memory_size_bytes,
-                                        spec)) {
-                return false;
-            }
-            options.memory_dumps.push_back(spec);
-        } else if (arg.substr(0, 7) == "--data=") {
-            options.data_preloads.push_back(arg.substr(7));
-        } else if (arg.substr(0, 15) == "--lookup-table=") {
-            options.lookup_table_path = arg.substr(15);
-        } else if (arg.substr(0, 13) == "--max-cycles=") {
-            try {
-                options.max_cycles = std::stoull(arg.substr(13));
-            } catch (const std::exception&) {
-                std::cerr << "Error: invalid --max-cycles value: " << arg.substr(13) << "\n";
-                return false;
-            }
-        } else if (extra_flag && !extra_flag(arg)) {
-            return false;
-        }
-    }
+    if (!parse_run_options(argc, argv, config, options, extra_flag)) return false;
     if (options.max_cycles == 0) options.max_cycles = kDefaultMaxCycles;
     return true;
 }
@@ -73,14 +39,13 @@ inline bool parse_rtl_run_options(int argc, char* argv[], const SimConfig& confi
 // `--rtl-mem-delay=<N>` (N >= 1), an explicit slave delay in place of the one
 // derived from the simulator's latency. An `extra_flag` for parse_rtl_run_options.
 inline bool parse_rtl_mem_delay(const std::string& arg, int& mem_delay_override) {
-    if (arg.substr(0, 16) != "--rtl-mem-delay=") return true;
-    try {
-        mem_delay_override = std::stoi(arg.substr(16));
-    } catch (const std::exception&) {
-        mem_delay_override = 0;
-    }
+    std::string value;
+    if (!flag_value(arg, "--rtl-mem-delay=", value)) return true;
+    uint32_t delay = 0;
+    if (!parse_u32(value, delay) || delay > static_cast<uint32_t>(INT32_MAX)) delay = 0;
+    mem_delay_override = static_cast<int>(delay);
     if (mem_delay_override < 1) {
-        std::cerr << "Error: invalid --rtl-mem-delay value: " << arg.substr(16)
+        std::cerr << "Error: invalid --rtl-mem-delay value: " << value
                   << " (a cycle count >= 1)\n";
         return false;
     }
@@ -128,23 +93,12 @@ void print_panic_line(const Record& record) {
 }
 
 // A `--data=<file>@<addr>` host preload through the harness's `load_data`.
-// Returns false after printing its own diagnostic; the address parse matches
-// the perf_sim backend's (std::stoul base 0, so decimal and 0x both work).
+// Returns false after printing its own diagnostic.
 template <class Harness>
 bool apply_data_preload(Harness& machine, const std::string& spec) {
-    const auto at_pos = spec.find('@');
-    if (at_pos == std::string::npos) {
-        std::cerr << "Error: --data requires format <file>@<addr>\n";
-        return false;
-    }
-    const std::string data_path = spec.substr(0, at_pos);
+    std::string data_path;
     uint32_t addr = 0;
-    try {
-        addr = static_cast<uint32_t>(std::stoul(spec.substr(at_pos + 1), nullptr, 0));
-    } catch (const std::exception&) {
-        std::cerr << "Error: invalid address in --data: " << spec.substr(at_pos + 1) << "\n";
-        return false;
-    }
+    if (!parse_data_preload(spec, data_path, addr)) return false;
     try {
         machine.load_data(data_path, addr);
     } catch (const std::exception& e) {

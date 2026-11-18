@@ -3734,8 +3734,8 @@ tree's beat-counter idiom) marks only the last group. Each lane operand extends
 into bit 32 per the §4.5 `op[1:0]` variant (`MUL`/`MULH` signed, `MULHSU` rs1-signed
 rs2-unsigned, `MULHU` unsigned), so one signed 33x33 `prim_mult33_s_p3` serves all four
 products. **MULT**: the wrapper's three register stages, shadowed by a three-deep
-valid/last/high pipe (`s1_*`/`s2_*`), with the completing op's warp/dest/mask/writes-back
-sideband delayed beside the last group (`cs1_*`..`cs3_*` — needed because the shift ranks may
+valid/last/high pipe (`s_v_q`/`s_last_q`/`s_high_q[MULT_STAGES:1]`), with the completing op's warp/dest/mask/writes-back
+sideband (the `cs_t` struct) delayed beside the last group (`cs_q[1..3]` — needed because the shift ranks may
 be overwritten by the next accept one cycle after the last feed at the minimum spacing).
 **COLLECT**: the fx rank is the mirror shift rank — the landing group's high-or-low product
 words enter at the top group position while the rank shifts one group down on every landing,
@@ -3759,7 +3759,7 @@ the four-stage offset-13 mirror.
 |---|---|
 | Dispatch face in | `dp_valid_q`/`dp_bundle_q` + `dp_rs1_q`/`dp_rs2_q`, REGISTERED forward (opcol's rank + the GPRF read-data registers); self-select on `unit == UNIT_MULTIPLY`, no accept backpressure (§4.3 spacing = `GROUPS`) |
 | §4.7 client face out | ONE FACE, no take pin. `fx_valid`/`fx_warp`/`fx_dest`/`fx_mask`/`fx_data`, COMBINATIONAL forward, pin-shaped to `wb_arbiter`'s `FIXED_MUL` slice: a 2:1 select keyed by this unit's own `wb_stall_q` over the result rank `fx_*_q` — overwritten on every unfrozen edge, never held — and the skid rank `fxs_*_q` behind it (`fxs_valid_q` copies `fx_valid_q` unconditionally, the payload only under `fx_valid_q`), which is what the face presents while frozen, so it carries exactly the entry the freeze preempted; because the copy is an edge copy of the whole pre-edge rank, a following op's first group slice landing at that same edge cannot leak into the held entry. The take is a pure read (no `fx_take` pin). **Cadence expectation, not a contract invariant** (nothing relies on it — the arbiter never sees the pair): at §4.3's `GROUPS`-cycle spacing a second completion cannot mature while a preempted one is still held, so `fxs_valid_q && fx_valid_q` is expected never to hold here — the TB checks it, the unit carries no assertion |
-| Freeze in | `wb_stall_q`, REGISTERED backward (one replica of the arbiter's bank; gates the cap rank, the cursor, the wrapper `en`, the shadow/sideband ranks, the fx rank and the skid rank, and keys the outgoing face select); panic-drain occupancy = `dr_act_q \|\| s1_v_q \|\| s2_v_q \|\| s3_v_q \|\| fx_valid_q \|\| fxs_valid_q` — a result held in the skid rank is still owed a port cycle (in-FEED occupancy is opcol's `dp_valid_q`) |
+| Freeze in | `wb_stall_q`, REGISTERED backward (one replica of the arbiter's bank; gates the cap rank, the cursor, the wrapper `en`, the shadow/sideband ranks, the fx rank and the skid rank, and keys the outgoing face select); panic-drain occupancy = `dr_act_q \|\| \|s_v_q \|\| fx_valid_q \|\| fxs_valid_q` — a result held in the skid rank is still owed a port cycle (in-FEED occupancy is opcol's `dp_valid_q`) |
 | Schedule | face = FEED for group 0; group g's products land end of face+g+3; fx presents during face+`STAGES`+`GROUPS`-1 = issue+13 at the shipped 4-stage shape (ledger D1 ADOPTED — sim, spec §4.6/§4.7 and reference trace A2 all carry offset 13) — the offset the scheduler's bitmap reserves |
 
 ### `core/divide_unit.sv`
@@ -3841,7 +3841,7 @@ otherwise, so the arbiter sees the entry already chosen. `wb_stall_q`, one repli
 bank, gates every rank including the skid and keys that select; the unit has no once-per-op side
 effects and so takes no `was_frozen_q`.
 `fxs_valid_q && fx_valid_q` is expected never to hold at the §4.3 accept spacing — an informational
-TB check, not an assertion — and panic-drain occupancy is `dr_act_q || v0_q..v6_q || col_last_q || fx_valid_q || fxs_valid_q`. Both custom-1 instructions route here: raw `TLOOKUP` and the
+TB check, not an assertion — and panic-drain occupancy is `dr_act_q || |v_q || col_last_q || fx_valid_q || fxs_valid_q`. Both custom-1 instructions route here: raw `TLOOKUP` and the
 descriptor-configured PWL families (CLAMP, EXP_SPLIT, CLZ_NORM, CLZ_NORM_EVEN, WRAP). One warp at
 a time; the §4.3 countdown spaces accepts by the full occupancy. **The descriptor file is
 PRE-DECODED at load time**: the `tl_*` write path decodes each incoming §2.3.3 descriptor word
@@ -3965,7 +3965,8 @@ schedules against, and re-declares no bundle field encoding. Three parts:
 
 Geometry constants restate `dispatch_pkg`'s copies (package-forest rule); `WB_OFF_SFU` and
 `WB_OFF_DIVIDE` are pinned numerically with their derivations from `SFU_OCCUPANCY` / `DIV_WC_COMPUTE`
-written out at each.
+written out at each. `issue_cluster` checks the restated copies, the derivations and the entry width at
+elaboration.
 
 ### `core/scoreboard.sv`
 
@@ -4579,16 +4580,23 @@ wire that freezes `opcol`'s own sideband rank.
 emits `wb_stall_q` as a bank of `STALL_REPL` identical one-rank replicas; the bank leaves this node
 whole and every consumer anywhere in the composition takes exactly ONE index — never a re-registered
 copy, which would lag two cycles and break the depth the skid rank is sized for. `STALL_REPL` defaults
-to **14**, this node's standalone consumer count, and its elaboration guard admits exactly that floor
+to **17**, this node's standalone width (indices 0..16), and its elaboration guard admits exactly that floor
 or more — the map is absolute, so a narrower bank would put a consumer's index out of range — or the
 separate collapsed shape **1**, one flop for the whole domain on a dedicated high-fan-out network,
 which `stall_idx()` maps every index onto. The map therefore stays written the one way and the
 collapse is a width choice made at the top. The five consumers that live here take **0** `u_opcol`
 (the index every level re-exports as its single-bit observable), **1** the warp scheduler's TOTAL
 freeze, **2** the ALU's ranks and JOIN drain advance, **3** the divide (whose
-`dv_take` clear is exempt), and **4** the §2.2 TMEM row sideband's `pipe_delay` rank;
-`sm_outer_cluster` takes 5..7, and `sm_top` takes 8..12 plus the tensor cluster's contiguous 25..50
-slice. `was_frozen_q` is exported beside the bank.
+`dv_take` clear is exempt), **4** the §2.2 TMEM row sideband's `pipe_delay` rank, and **13..16** the
+ALU's skid-select replicas; `sm_outer_cluster` takes 5..7 and 17..24, and `sm_top` takes 8..12 plus the
+tensor cluster's contiguous 25..50 slice. `was_frozen_q` is exported beside the bank.
+
+**Package agreement is checked at elaboration.** Beside the `STALL_REPL` guard, ten guards in the same
+idiom tie the copies and derivations the two packages carry: `OP_W`, `UNIT_W` (against the bundle's
+`unit` field) and `NUM_REGS` agree between `issue_pkg` and `dispatch_pkg`; `IB_ENTRY_W` and
+`BUNDLE_W` equal the widths of `ib_entry_t` and the dispatch bundle; `WB_OFF_SFU`, `WB_OFF_DIVIDE` and
+`WB_OFF_MULTIPLY` equal their written-out derivations; `BITMAP_LEN` is `WB_OFF_DIVIDE + 1`; and
+`SPACING_SFU` is `SFU_OCCUPANCY`.
 
 | Contract point | Value |
 |---|---|
@@ -4610,7 +4618,7 @@ behind both is spec §2 (the ISA), §4.2 and §4.5 (the unit-local `op` encoding
 **The rank, and why the split falls where it does.** `fd_instr_q` is the instruction image's M10K
 read register: a path it launches affords about two lookup levels (see
 `resources/rtl_units/decode_unit.md`, Why this shape). Cycle 1 therefore computes off the raw word
-only the decode KEY and the 32 legality-qualified FORM TERMS `t_*` that read it -- two levels, and
+only the decode KEY and the 32 legality-qualified FORM TERMS (`t_d`, indexed by `term_e`) that read it -- two levels, and
 nothing deeper is captured. The rank `dq` holds those terms beside the word bits the fields still
 need (`dq_word_q`, bits 31:7 in the instruction's own numbering -- nothing past the terms reads the
 opcode), the PC, the warp as binary AND as a one-hot, and the valid. Cycle 2 forms the immediates,
@@ -4683,7 +4691,7 @@ more than one instruction asks with a bit index and no arithmetic.
 
 | Contract point | Value |
 |---|---|
-| Push in (REGISTERED forward, §4.2) | one entry per cycle naming its target warp as a **ONE-HOT-or-zero** (`push_oh`); it lands in the lowest free slot of that warp. The one-hot rather than a valid plus an index is decode's timing decision and this unit's gain: `push_oh` IS the per-warp write enable, so the accept reaches the write select (`push_oh[w] & wr_oh[w][i]`) with no decode in between and `push_here` is the port itself. The entry travels as an OPAQUE vector on the DATA path -- the storage is a plain packed array rather than an array of structs -- and **no member of it is read anywhere in this unit any more**: the three §8 bits arrive already formed on `push_pend_bits` |
+| Push in (REGISTERED forward, §4.2) | one entry per cycle naming its target warp as a **ONE-HOT-or-zero** (`push_oh`); it lands in the lowest free slot of that warp. The one-hot rather than a valid plus an index is decode's timing decision and this unit's gain: `push_oh` IS the per-warp write enable, so the accept reaches the write select (`push_oh[w] & wr_oh[w][i]`) with no decode in between. The entry travels as an OPAQUE vector on the DATA path -- the storage is a plain packed array rather than an array of structs -- and **no member of it is read anywhere in this unit any more**: the three §8 bits arrive already formed on `push_pend_bits` |
 | Head face out (REGISTERED forward, §4.2/§4.3) | `hd0_valid_q`/`hd0_entry_q` and `hd1_valid_q`/`hd1_entry_q`, TWO entries per warp, flattened warp-major (warp w at bits `[w*IB_ENTRY_W +: IB_ENTRY_W]`) -- pin-for-pin `issue_cluster`'s head inputs. An entry vector's contents are meaningful only while its valid bit is set |
 | Pending face out (REGISTERED forward, §8/§4.3) | `hd0_pend_q`/`hd1_pend_q`, `IB_PEND_W` = 3 bits per warp per entry, flattened warp-major on the same footing (`[w*IB_PEND_W +: IB_PEND_W]`, indexed by `issue_pkg::IB_PEND_RS1`/`_RS2`/`_RD`): the §8 PENDING bit of that entry's three register fields. What stands during cycle t is `(pending(t-1) & ~clr(t-1))` -- the committed word with the previous cycle's clear applied and WITHOUT its set, which `warp_scheduler` supplies from its own `set_prev_*_q` bank. Qualified by the entry's valid bit like the entry itself |
 | Pending source in (REGISTERED forward, §8) | `pending_q` (the scoreboard's committed plane, read ONLY by the pre-read rank below), `cmt_valid_q`/`cmt_warp_q`/`cmt_dest_q` (the arbiter's committed-writeback clear, pin-for-pin as the scoreboard sees it, x0 discard included) and `set_prev_valid_q`/`set_prev_warp_q`/`set_prev_reg_q` (the issue stage's set face registered once). All three cross the cluster boundary from `issue_cluster`, so the buffer and the issue stage exchange a face in each direction |
@@ -4933,7 +4941,7 @@ Everything else is a wire.
 **The freeze replica bank passes through whole.** `wb_arbiter` (inside `issue_cluster`) emits
 `wb_stall_q` as a bank of identical one-rank replicas of the §4.7 equation; the bank crosses this
 node untouched and each consumer takes exactly ONE index, never a re-registered copy. `STALL_REPL`
-defaults to **17** (five scalar consumers and the ALU's four skid-select replicas at 13..16, past the composition's other scalars), with an elaboration guard admitting that floor or more, or the collapsed **1**
+defaults to **25**, this node's standalone width (`issue_cluster`'s 0..4 and 13..16, the three scalars here, and the multiply and SFU skid-select replicas at 17..20 and 21..24), with an elaboration guard admitting that floor or more, or the collapsed **1**
 that this node's own `stall_idx()` resolves every index onto; the three consumers that live here take
 **5** `reconv_stack`'s shadow pipe and walk advance, **6** the multiply unit's ranks, **7** the SFU's.
 `was_frozen_q` — the arbiter's second rank — is the dedup key `alu_unit` (inside `issue_cluster`) and
@@ -5371,7 +5379,8 @@ header, exercised by `tb/cl_core/`. The load-bearing pieces:
   reuse rule); PANIC_PC populated only from the walk-panic face — the issue-side fault face
   exports no PC (`UNTESTED.md`).
 - The §5.6.2 slice map as a flat register file (identity-reset, IDLE-only writes) restored to its
-  (sm, channel, half) structure by elaboration-constant generate wiring.
+  (sm, channel, half) structure by elaboration-constant generate wiring. An elaboration guard
+  requires the identity map's largest base, `2*NUM_CHANNELS - 1`, to fit `BASE_W`.
 - **Two gate levels out, off the same state decode, with different sets.** `cfg_allowed` is IDLE
   only (image loads); `host_allow` is IDLE, DONE **or** PANICKED — §6.7's
   "exclusive host access" rule keyed on STATUS.BUSY's complement minus the reset states, because
@@ -5419,7 +5428,7 @@ on the deployment target. AXI4 512-bit slave in the shell domain, AXI3 256-bit m
 port domain, sharing SM 0 channel 0's port through `hbm_port_mux`. Addresses are RAW 34-bit
 physical HBM bytes, deliberately NOT put through §5.6.2's slice map (the host programmed it, so
 the host translates through it). Legality at AW/AR — the `load_bridge` `aw_bad` idiom — screens
-`host_allow`, AxSIZE 6, INCR-or-single-FIXED, 64-byte alignment and the whole burst inside the
+`host_allow` and, through one function (`cmd_illegal`) both channels share, AxSIZE 6, INCR-or-single-FIXED, 64-byte alignment and the whole burst inside the
 window; an illegal command is consumed and discarded (beats dropped, SLVERR on B; a refused read
 answered with the right number of zero beats and SLVERR). The **burst chopper** on the fast side
 turns one dma command into AXI3 sub-bursts each ending at the next 512-byte-aligned address: 16
@@ -5477,7 +5486,8 @@ vendor shell): `soc_csr` + the two dma_pcis windows (`load_router` → `load_bri
 `host_data_bridge`) + `soc_top` + one `avl_axi3_bridge` per (SM, channel), with `hbm_port_mux`
 on the SM 0 channel 0 port the host window shares. It exports the ocl AXI4-Lite face, the
 64-bit-addressed dma_pcis AXI4 face (bit 36 selects the window) and NUM_SMS×NUM_CHANNELS AXI3
-master planes in the AXI clock domain. WIRING ONLY except reset distribution: `soc_top` runs on
+master planes in the AXI clock domain. WIRING ONLY except reset distribution and three elaboration
+guards (below): `soc_top` runs on
 soc_csr's quiesce-gated `soc_rst_n` while the bridges, the windows and the control block run on
 the power-on `rst_n` — a §6.6 reset must not reset anything whose in-flight AXI traffic is what
 the quiesce waits out. One further scalar input, `hbm_ready`, passes straight to `soc_csr`: the
@@ -5491,6 +5501,11 @@ Window OPEN, Vivado-home. Lint-gated at three shapes: the default, the passthrou
 harness shape, and the **deployment shape** (`cl_core_deploy`, `-GNUM_SMS=8 -GLD_ID_W=16` — the
 eight-SM elaboration and the shell's 16-bit dma_pcis IDs, an L0-only gate since an 8-SM
 Verilation is a tier-2 cost). It hands `soc_top` two resets: `soc_rst_n` (the CSR's quiesce-gated machine reset, which each SM receives through its inbound control pipe) and the CL's own `rst_n` as `ctl_rst_n` for the seam pipes themselves.
+`RST_HOLD_CYCLES` (default 8) and `SETTLE_CYCLES` (default 64) pass through to `soc_csr`, and the
+guards tie them and the addressing to the control-pipe depth: `SLICE_REMAP != 0` needs the channel
+field at address bits [30:29] (`CH_SEL_LSB == 29` and `CH_SEL_LSB + $clog2(NUM_CHANNELS) == 31`),
+`RST_HOLD_CYCLES >= LINK_STAGES + 2`, and `SETTLE_CYCLES > 2 * (LINK_STAGES + 1)`, the launch round
+trip.
 
 ## `rtl/tb/` -- testbenches and harness libraries
 

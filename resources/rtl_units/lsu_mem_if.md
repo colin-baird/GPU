@@ -48,12 +48,13 @@ memory, and a drain predicate built on it inherits that boundary.
 - **Read submission.** A read pushed into the internal read queue becomes its head; the
   screen verdict for that head is registered one cycle after the head is present, so every new
   read head spends one cycle ineligible (the warm-up). This +1 per read submission is carried
-  by the timing model too (§5.6.1).
+  by the timing model too (§5.6).
 - **Write burst.** `take_wr` loads beat 0 of the head record into the presenter; each
   `wr_beat_taken` loads the next. The head record pops when its last beat is loaded (on the
   acceptance of beat `LINE_BEATS-2`), and the command register is free again on the cycle the
-  last beat is accepted (`wr_done`), so back-to-back bursts keep one burst per LINE_BEATS+1
-  cycles.
+  last beat is accepted (`wr_done`). The wrapper captures a command in one cycle and then
+  takes LINE_BEATS beats, so with no wait states back-to-back bursts run one per
+  LINE_BEATS+1 cycles.
 - **Read completion.** A read's last returning beat pops the issued-address queue and pushes
   the metadata queue on the same edge that registers the beat into `fill_beat_*`. A client
   whose metadata queue was empty therefore sees `rd_resp_valid_q` in the same cycle the last
@@ -63,20 +64,24 @@ memory, and a drain predicate built on it inherits that boundary.
 ## Invariants
 
 1. **The write queue is the §5.3.2 write buffer.** WRITE_Q_DEPTH restates
-   `write_buffer_depth`; `wr_req_stall` is the control `fifo_reg`'s `full_q`, which is the sim's
-   `next_request_stall()`. Checked: `lsu_mem_if_sva` `p_stall_is_full`; mutant
+   `write_buffer_depth`; `wr_req_stall` is the control `fifo_reg`'s `full_q`. The source header
+   maps the sim's `next_request_stall()` onto this port by name, but in the sim that method
+   reports the port's write-burst hold; the full-buffer test is `L1Cache`'s own depth check.
+   Checked: `lsu_mem_if_sva` `p_stall_is_full`; mutant
    `MUT_WR_PUSH_IGNORES_STALL`; `fifo_reg_sva` bound on the control queue.
 2. **The read path never fills.** §5.3.4 makes read ids unique while outstanding
    ([0, num_mshrs) an MSHR index, then a copy line-buffer index), so at most MAX_READ_IDS reads
-   exist. A live read occupies exactly one slot of exactly one of: the internal read queue; the
-   issued-address queue together with the wrapper's pending-id queue; the metadata queue. Each
+   exist. A live read occupies at most one slot of one of: the internal read queue; the
+   issued-address queue together with the wrapper's pending-id queue; the metadata queue
+   (between its take and the wrapper's capture it is in the command register alone). Each
    is MAX_READ_IDS deep, so none is pushed while full. Checked: `p_read_queue_never_full`
-   under the `a_reads_bounded` assumption.
+   (the read queue only) under the `a_reads_bounded` assumption; `fifo_reg_sva`'s
+   `a_no_push_on_full` on all three queues.
 3. **Same-line reads wait for buffered writes (§5.4).** A read head whose line address matches
-   the registered write slot or any WRITE_Q entry does not win the wrapper face; a write goes
-   instead. The slot counts because the cache's enqueue and the entry's appearance in WRITE_Q
-   are one event architecturally. Checked: `p_screened_read_yields`, `p_read_priority`;
-   mutant `MUT_WRITES_OVER_READS`.
+   the registered write slot or any WRITE_Q entry does not win the wrapper face; a queued
+   write, if any, goes instead. The slot counts because the cache's enqueue and the entry's
+   appearance in WRITE_Q are one event architecturally. Checked: `p_screened_read_yields`,
+   `p_idle_when_empty`, `p_read_priority`.
 4. **A verdict applies only to its own head.** The any-match OR, not per-entry match bits, is
    registered, so the verdict is a property of the set of buffered writes, which head
    compaction permutes but does not change. `screen_valid_q` clears on every read-queue pop.
@@ -84,8 +89,10 @@ memory, and a drain predicate built on it inherits that boundary.
 5. **A one-cycle-late verdict is stale only in the conservative direction.** The set of
    buffered writes that alias a queued read is fixed when the read enters and only shrinks:
    - An older aliasing store is visible from the read's first verdict. The cache consumes
-     commands in order with producer-side retry, so the store reached the write slot before
-     the read reached the read slot, and stays visible in the slot or in WRITE_Q.
+     commands in order with producer-side retry and holds a same-line miss allocate while it
+     still holds the store's record privately (`lsu_l1` invariant 16), so the store reached
+     the write slot before the read reached the read slot, and stays visible in the slot or in
+     WRITE_Q.
    - A younger same-line store cannot join. The read's MSHR is live until its drain
      completes, so a same-line store chains behind the fill as a store secondary (§5.3.1,
      §5.3.2) instead of being written around into this queue.
@@ -101,16 +108,18 @@ memory, and a drain predicate built on it inherits that boundary.
    always yields to a write while the queue drains in order, so it is delayed, never wedged.
    A read that overtakes queued writes is to a different line, where §5.4 promises no order.
    Checked:
-   `p_read_priority`, `p_write_when_no_eligible_read`, `p_warmup_takes_nothing`.
+   `p_read_priority`, `p_write_when_no_eligible_read`, `p_warmup_takes_nothing`; mutant
+   `MUT_WRITES_OVER_READS`.
 7. **No preemption.** A committed command, and a write for its whole burst, holds the command
    register until the wrapper takes it. Checked: `p_command_held`, `p_burst_holds_command`;
    mutant `MUT_PREEMPT_IN_FLIGHT`.
-8. **The write ring never reads the slot it is writing** (`prim_ram_mlab`'s same-address input
-   contract). The pointers move on exactly the push and pop events the counter does, so
-   `tail - head == size (mod WR_DEPTH)` and `tail == head` only at size 0 or WR_DEPTH. At
-   WR_DEPTH the push gate refuses the write. At 0 `wr_q_head_valid_q` is low, `take_wr` is false
-   and nothing captures the read. Checked: power-of-two depth by elaboration guard; the rest
-   unchecked (argument).
+8. **No read of the write ring that is used collides with its write** (`prim_ram_mlab`'s
+   same-address input contract). The pointers move on exactly the push and pop events the
+   counter does, so `tail - head == size (mod WR_DEPTH)` and `tail == head` only at size 0 or
+   WR_DEPTH. At WR_DEPTH the push gate refuses the write. At 0 `wr_q_head_valid_q` is low and
+   `take_wr` is false; the presenter can still load the ring output on the accepted last beat
+   of a burst that emptied the queue, but that load is never presented. Checked: power-of-two
+   depth by elaboration guard; the rest unchecked (argument).
 9. **Address pairing is head-to-head.** Returns are strictly in issue order (§5.6.1), the
    property the wrapper's pending-id queue also rests on, so the issued-address queue pairs
    each completion with its address without tag matching. Checked: `p_meta_head`,
@@ -151,7 +160,8 @@ memory, and a drain predicate built on it inherits that boundary.
   comparand and the head address `req_addr_q` takes simple.
 - **The verdict is registered.** Nothing combinational crosses from the comparator bank into
   the take terms, so the presenter's load enable, the command register's select and the queue
-  enables start at flops. The price is the one warm-up cycle per read head.
+  enables start at flops and the wrapper's backward wires (`req_stall`, `wr_beat_taken`),
+  never at the comparator bank. The price is the one warm-up cycle per read head.
 - **Screen placement differs from the sim.** The timing model carries the same registered
   verdict and warm-up, but in `L1Cache` ahead of its request slot rather than here behind the
   queued read. The harness calibration absorbs the placement into the bus model's delay so

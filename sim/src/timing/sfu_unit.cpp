@@ -6,17 +6,7 @@ namespace gpu_sim {
 void SfuUnit::accept(const DispatchInput& input, uint64_t cycle) {
     busy_.set_next(true);
     cycles_remaining_.set_next(occupancy_);
-    WritebackEntry& pr = pending_result_.next_mut();
-    // A write to x0 reserved no writeback slot at issue, so it presents no result.
-    pr.valid = input.decoded.has_rd && input.decoded.rd != 0;
-    pr.warp_id = input.warp_id;
-    pr.dest_reg = input.decoded.rd;
-    pr.values = input.trace.results;
-    pr.source_unit = ExecUnit::SFU;
-    pr.pc = input.pc;
-    pr.raw_instruction = input.decoded.raw;
-    pr.issue_cycle = cycle;
-    pr.active_mask = input.trace.active_mask;
+    pending_result_.set_next(make_writeback_entry(input, ExecUnit::SFU, cycle));
     accepted_this_cycle_.drive(true);
     accepted_func_id_.drive(func_id_of(input.decoded));
 }

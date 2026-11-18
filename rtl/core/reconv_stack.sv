@@ -164,8 +164,7 @@ module reconv_stack #(
     // =========================================================================
     // The ALU shadow pipe: s0/s1/s2 mirror alu_unit's e0/e1/e2; s2 stands at EX3
     // =========================================================================
-    // Same advance rule as the ALU ranks; carries only the warp, the PC (a JOIN's
-    // address is its PC, §2.6) and the two class bits.
+    // Same advance rule as the ALU ranks; a JOIN's address is its PC (§2.6).
     logic exec_alu;
     logic sn_join;
     logic sn_branch;
@@ -175,46 +174,52 @@ module reconv_stack #(
                     && (dp_bundle_q.op[6:4] == dispatch_pkg::ALU_SP_JOIN);
     assign sn_branch = (dp_bundle_q.op[9:8] == dispatch_pkg::ALU_CLS_BRANCH);
 
-    logic              s0_valid_q, s1_valid_q, s2_valid_q;
-    logic [WARP_W-1:0] s0_warp_q,  s1_warp_q,  s2_warp_q;
-    logic [31:0]       s0_pc_q,    s1_pc_q,    s2_pc_q;
-    logic              s0_join_q,  s1_join_q,  s2_join_q;
-    logic              s0_br_q,    s1_br_q,    s2_br_q;
+    typedef struct packed {
+        logic [WARP_W-1:0] warp;
+        logic [31:0]       pc;
+        logic              is_join;
+        logic              is_br;
+    } shadow_t;
+
+    shadow_t sn;
+    assign sn.warp    = dp_bundle_q.warp;
+    assign sn.pc      = dp_bundle_q.pc;
+    assign sn.is_join = sn_join;
+    assign sn.is_br   = sn_branch;
+
+    logic [2:0] s_valid_q;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            s0_valid_q <= 1'b0;
-            s1_valid_q <= 1'b0;
-            s2_valid_q <= 1'b0;
+            s_valid_q <= '0;
         end else if (!wb_stall_q) begin
-            s0_valid_q <= exec_alu;
-            s1_valid_q <= s0_valid_q;
-            s2_valid_q <= s1_valid_q;
+            s_valid_q <= {s_valid_q[1:0], exec_alu};
         end
     end
 
-    // no-reset: each rank's payload is only consumed when its valid (reset) is
-    // set — `alu_unit`'s own idiom for the same ranks.
+    // no-reset: each rank's payload is read only under its valid (reset).
+    // Flat: yosys mis-elaborates packed struct arrays.
+    localparam int SHADOW_W = $bits(sn);
+    logic [2:0][SHADOW_W-1:0] s_q;
+
     always_ff @(posedge clk) begin
         if (exec_alu && !wb_stall_q) begin
-            s0_warp_q <= dp_bundle_q.warp;
-            s0_pc_q   <= dp_bundle_q.pc;
-            s0_join_q <= sn_join;
-            s0_br_q   <= sn_branch;
+            s_q[0] <= sn;
         end
-        if (s0_valid_q && !wb_stall_q) begin
-            s1_warp_q <= s0_warp_q;
-            s1_pc_q   <= s0_pc_q;
-            s1_join_q <= s0_join_q;
-            s1_br_q   <= s0_br_q;
-        end
-        if (s1_valid_q && !wb_stall_q) begin
-            s2_warp_q <= s1_warp_q;
-            s2_pc_q   <= s1_pc_q;
-            s2_join_q <= s1_join_q;
-            s2_br_q   <= s1_br_q;
+        for (int unsigned k = 1; k <= 2; k++) begin
+            if (s_valid_q[k-1] && !wb_stall_q) begin
+                s_q[k] <= s_q[k-1];
+            end
         end
     end
+
+    // The class bits are read at s2.
+    /* verilator lint_off UNUSEDSIGNAL */
+    shadow_t s1;
+    /* verilator lint_on UNUSEDSIGNAL */
+    shadow_t s2;
+    assign s1 = s_q[1];
+    assign s2 = s_q[2];
 
     // The resolve cycle: the answer stands through a frozen re-presentation; the
     // state change fires once, on the same `was_frozen_q` key as `alu_unit`.
@@ -222,9 +227,9 @@ module reconv_stack #(
     logic jn_fire;
     logic br_fire;
 
-    assign jn_res  = s2_valid_q && s2_join_q;
+    assign jn_res  = s_valid_q[2] && s2.is_join;
     assign jn_fire = jn_res && !was_frozen_q;
-    assign br_fire = s2_valid_q && s2_br_q && !was_frozen_q;
+    assign br_fire = s_valid_q[2] && s2.is_br && !was_frozen_q;
 
     // =========================================================================
     // Per-warp state
@@ -294,7 +299,7 @@ module reconv_stack #(
         assign w_top_bt[gw]  = top_l.below_take;
         // The switch target this warp would answer with, selected off its own flag.
         assign w_nextpc[gw]  = toplive_q[gw] ? top_l.other_pc : nxt_l.other_pc;
-        assign w_p_eq[gw]    = top_l.rpc == s1_pc_q;
+        assign w_p_eq[gw]    = top_l.rpc == s1.pc;
 
         // The pushed entry (§2.6): `rpc` is the armed address; `run_below` and
         // `below_take` are the push-time fields, sharing one rpc compare.
@@ -341,10 +346,10 @@ module reconv_stack #(
     logic [RUN_W-1:0] p1_run;
     logic             p1_rps;       // resolve pop, then switch into `nxt`
 
-    assign p1_match   = (sp_q[s1_warp_q] != '0) && w_p_eq[s1_warp_q];
-    assign p1_toplive = toplive_q[s1_warp_q];
-    assign p1_nxttake = p1_match && w_top_bt[s1_warp_q];
-    assign p1_run     = run_q[s1_warp_q];
+    assign p1_match   = (sp_q[s1.warp] != '0) && w_p_eq[s1.warp];
+    assign p1_toplive = toplive_q[s1.warp];
+    assign p1_nxttake = p1_match && w_top_bt[s1.warp];
+    assign p1_run     = run_q[s1.warp];
     assign p1_rps     = p1_match && !p1_toplive && (p1_run == RUN_ONE)
                      && p1_nxttake;
 
@@ -357,10 +362,10 @@ module reconv_stack #(
     logic [JOIN_N_W-1:0] s2_drain_q; // the JN_MERGE drain count
     logic [31:0]       s2_nextpc_q;  // the JN_SWITCH target
 
-    // no-reset: consumed only under `jn_fire` / `jn_res`, whose `s2_valid_q`
+    // no-reset: consumed only under `jn_fire` / `jn_res`, whose `s_valid_q[2]`
     // is reset — the shadow ranks' own idiom.
     always_ff @(posedge clk) begin
-        if (s1_valid_q && !wb_stall_q) begin
+        if (s_valid_q[1] && !wb_stall_q) begin
             s2_match_q  <= p1_match;
             s2_sw0_q    <= p1_match && p1_toplive;
             s2_rpop_q   <= p1_match && !p1_toplive;
@@ -369,7 +374,7 @@ module reconv_stack #(
             s2_switch_q <= (p1_match && p1_toplive) || p1_rps;
             s2_drain_q  <= JOIN_N_W'((p1_match && !p1_toplive && !p1_rps)
                                      ? p1_run : RUN_ONE);
-            s2_nextpc_q <= w_nextpc[s1_warp_q];
+            s2_nextpc_q <= w_nextpc[s1.warp];
         end
     end
 
@@ -398,7 +403,7 @@ module reconv_stack #(
         localparam logic [WARP_W-1:0] WID = WARP_W'(gw);
 
         assign w_push[gw] = dv_push && (dv_push_warp == WID);
-        assign w_jres[gw] = jn_fire && (s2_warp_q == WID);
+        assign w_jres[gw] = jn_fire && (s2.warp == WID);
         // The walk advance is freeze-gated like `alu_unit`'s drain counter; its
         // arm, the resolve cycle's own pop, is not, as in the ALU.
         assign w_walk[gw] = wk_active_q[gw] && !wb_stall_q;
@@ -560,7 +565,7 @@ module reconv_stack #(
                     arm_valid_q[w] <= 1'b1;
                 end else if (ar_valid && (ar_warp == WARP_W'(w)) && !ar_hold) begin
                     arm_valid_q[w] <= 1'b0;
-                end else if (br_fire && (s2_warp_q == WARP_W'(w))) begin
+                end else if (br_fire && (s2.warp == WARP_W'(w))) begin
                     arm_valid_q[w] <= 1'b0;
                 end
             end
@@ -789,7 +794,7 @@ module reconv_stack #(
     always_comb begin
         pn_valid = 1'b0;
         pn_warp  = dv_push_warp;
-        pn_pc    = s2_pc_q;
+        pn_pc    = s2.pc;
         pn_cause = CAUSE_NO_RPC;
         for (int unsigned w = 0; w < NUM_WARPS; w++) begin
             if (w_norpc[w]) begin

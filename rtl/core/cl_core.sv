@@ -21,7 +21,7 @@
 // with CH_SEL_LSB lowered (avl_axi3_bridge's address extension).
 //
 // Invariants:
-//   1. Wiring only, apart from reset distribution; every contract lives in a member module.
+//   1. Wiring, reset distribution and elaboration guards only; contracts live in member modules.
 //   2. soc_top runs on soc_csr's quiesce-gated soc_rst_n (§6.6); its pipes ride rst_n.
 //   3. The bridges, soc_csr and the windows run on rst_n: a §6.6 reset must not cut AXI traffic.
 //   4. rtl/cl/cl_gpu_soc/ adds only the shell, the HBM IP and its clock; this core is shared
@@ -49,7 +49,8 @@ module cl_core #(
     parameter int unsigned IMEM_WORDS   = 8192,
     parameter int unsigned NUM_WARPS    = issue_pkg::NUM_WARPS,
     parameter int unsigned WARP_W       = issue_pkg::WARP_W,
-    parameter int unsigned SETTLE_CYCLES = 64
+    parameter int unsigned SETTLE_CYCLES = 64,
+    parameter int unsigned RST_HOLD_CYCLES = 8
 ) (
     input  logic clk,        // the SM/shell domain (clk_main_a0)
     input  logic rst_n,      // power-on reset, SM domain
@@ -146,6 +147,24 @@ module cl_core #(
 
     // §5.6.2 slice-base width: the HBM address bits above one 512 MB slice.
     localparam int unsigned BASE_W = AXI_ADDR_W - 29;
+
+    // Elaboration guards.
+    localparam int BAD_REMAP  = ((SLICE_REMAP != 0) &&
+                                 ((CH_SEL_LSB != 29) ||
+                                  (CH_SEL_LSB + $clog2(NUM_CHANNELS) != 31))) ? 1 : 0;
+    localparam int BAD_HOLD   = (RST_HOLD_CYCLES < LINK_STAGES + 2) ? 1 : 0;
+    localparam int BAD_SETTLE = (SETTLE_CYCLES <= 2 * (LINK_STAGES + 1)) ? 1 : 0;
+    generate
+    if (BAD_REMAP != 0) begin : g_remap_guard
+        $error("cl_core: SLICE_REMAP needs the channel field at address bits [30:29]");
+    end
+    if (BAD_HOLD != 0) begin : g_hold_guard
+        $error("cl_core: RST_HOLD_CYCLES must be at least LINK_STAGES + 2");
+    end
+    if (BAD_SETTLE != 0) begin : g_settle_guard
+        $error("cl_core: SETTLE_CYCLES must exceed the launch round trip, 2 * (LINK_STAGES + 1)");
+    end
+    endgenerate
 
     // ---- Control-plane wiring ----
     logic                     soc_rst_n;
@@ -327,9 +346,9 @@ module cl_core #(
         .IMEM_WORDS    (IMEM_WORDS),
         .BASE_W        (BASE_W),
         .SETTLE_CYCLES (SETTLE_CYCLES),
-        // The pulse's travel out plus the busy plane's travel back through
-        // soc_top's control pipes, plus the sweep's own start latency (1) and
-        // margin.
+        .RST_HOLD_CYCLES (RST_HOLD_CYCLES),
+        // The round trip through soc_top's control pipes, plus the sweep's own
+        // start latency (1) and margin.
         .ZERO_GUARD_CYCLES (2 * (LINK_STAGES + 1) + 4)
     ) u_csr (
         .clk                    (clk),

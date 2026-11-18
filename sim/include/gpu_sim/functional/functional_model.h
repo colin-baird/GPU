@@ -61,11 +61,8 @@ public:
     // space (spec sec 5.4, 6.8). `memory` must be non-null.
     FunctionalModel(const SimConfig& config, std::shared_ptr<FlatMemory> memory);
 
-    // Execute the instruction at the given PC for the given warp.
-    // Updates register file and memory state. Returns a TraceEvent.
     TraceEvent execute(WarpId warp_id, uint32_t pc);
 
-    // State accessors
     FunctionalRegisterFile& register_file() { return reg_file_; }
     const FunctionalRegisterFile& register_file() const { return reg_file_; }
     FunctionalTensorMemory& tensor_memory() { return tmem_; }
@@ -82,7 +79,6 @@ public:
     SharedMemory& shared_memory() { return shared_mem_; }
     const SharedMemory& shared_memory() const { return shared_mem_; }
 
-    // Warp state
     bool is_warp_active(WarpId warp) const { return warp_active_[warp]; }
     void set_warp_active(WarpId warp, bool active) { warp_active_[warp] = active; }
     bool is_panicked() const { return panicked_; }
@@ -123,6 +119,19 @@ public:
     uint32_t divergence_stack_peak() const { return div_stack_peak_; }
 
 private:
+    // The steps of execute(), in order.
+    bool passes_prechecks(const TraceEvent& evt, uint32_t& jalr_target);
+    void execute_warp_uniform(TraceEvent& evt);
+    void execute_tmma(TraceEvent& evt, uint32_t a_base, uint32_t b_base);
+    bool copy_descriptor_legal(const CopyShape& shape, uint32_t src_base,
+                               uint32_t dest_base) const;
+    void execute_copy_async(TraceEvent& evt, uint32_t src_base, uint32_t dest_base);
+    uint32_t execute_lane(TraceEvent& evt, LaneId lane, uint32_t& taken_mask);
+    void resolve_control(TraceEvent& evt, uint32_t taken_mask, uint32_t jalr_target);
+
+    // The TMEM row an imm12 names for the warp, wrapped once (spec sec 2.2).
+    uint32_t effective_tmem_row(WarpId warp, uint16_t imm12) const;
+
     uint32_t execute_load(MemOp op, uint32_t addr);
     void execute_store(MemOp op, uint32_t addr, uint32_t data);
     uint8_t mem_access_size(MemOp op) const;

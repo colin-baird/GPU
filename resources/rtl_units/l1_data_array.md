@@ -7,9 +7,11 @@ beat-serialized lane<->line port (spec §5.2, §5.2.1 *Write port*, §5.3
 ## Contract
 
 - **Command** (`cmd_*`, REGISTERED in from the cache controller). One command
-  port, one operation in flight. §5.3.1's FILL > secondary drain > HIT
-  priority is the controller's; this unit only says, through the
-  COMBINATIONAL `cmd_stall`, whether the presented command can start.
+  port; a command is granted only while the select stage is idle or on its
+  last cycle, so operations overlap only past the regrant (Schedule).
+  §5.3.1's FILL > secondary drain > HIT priority is the controller's; this
+  unit only says, through the COMBINATIONAL `cmd_stall`, whether the
+  presented command can start.
   `cmd_stall` depends on `cmd_op_q` and `cmd_row_q`, so the controller must
   not derive either from it.
 - **Three operations.** GATHER (line -> lane): each active lane names any
@@ -70,32 +72,34 @@ writer is granted at the earliest at writer-G+N+3, the sim's
 1. **The array is read only on a GATHER's grant cycle and written only from
    the compose stage, one write per cycle.** Both writers (scatter and fill)
    use the compose stage, which carries one operation's beat, and a writer's
-   first write lands the cycle after the retiring writer's last.
+   first write lands no earlier than the cycle after the retiring writer's
+   last.
    Checked: `rtl/tb/l1_data_array` throughput and tap/fill schedule cases.
 2. **No undefined read, and write-before-read order (§5.4).**
    `prim_ram_sdp_be`'s mixed-port read-during-write to one row is undefined;
    different rows are independent. A writer has writes outstanding from its
-   grant through its last compose beat while it occupies the select,
-   FABRIC-A and compose stages. `cmd_port_conflict` refuses a GATHER whose
-   row equals the row held by any of those stages that carries a writer,
-   each stage compared against its own row because at the regrant overlap
-   the three can carry three operations. So the only cycle that enables both
-   ports pairs a read with a different-row write, and a same-row reader
-   waits until the whole writer has been accepted; a read accepted at edge C
-   sees every write accepted at an earlier edge. This is what makes the drain
-   replay safe: it is a same-row reader behind its own fill. The window is
-   the same for both scatter variants, so the port's cadence never depends on
-   a tag verdict. Checked: `rtl/tb/l1_data_array` turnaround equality cases.
+   grant through its last compose beat while it occupies the select, FABRIC-A
+   and compose stages. `cmd_port_conflict` refuses a GATHER whose row equals
+   the row held by any of those stages that carries a writer (the select
+   stage's term only at BEATS == 1, invariant 3), each stage compared against
+   its own row because at the regrant overlap the stages carry different
+   operations (three at BEATS == 1). So the only cycle that enables both ports
+   pairs a read with a different-row write, and a same-row reader waits until
+   the whole writer has been accepted; a read accepted at edge C sees every
+   write accepted at an earlier edge. This is what makes the drain replay
+   safe: it is a same-row reader behind its own fill. The window is the same
+   for both scatter variants, so the port's cadence never depends on a tag
+   verdict. Checked: `rtl/tb/l1_data_array` turnaround equality cases.
 3. **The select-stage turnaround term is needed only at BEATS == 1**
    (`SEL_TERM_LIVE`). At N >= 2 a grantable cycle with a writer in the select
    stage is that writer's last select cycle, which an earlier select cycle
    preceded, so the same writer is also in FABRIC-A and that stage's term
    covers it. Checked: the `L1_TB_ONE_BEAT` build of the testbench.
-4. **The payload LUTRAM never sees `raddr == waddr` while `wen` is high**
-   (`prim_ram_mlab`'s input contract). Within an operation the write on
-   cycle G+r is row r and the live phase is at most r-1, because every phase
-   costs at least one beat. At the regrant overlap the successor's row-0
-   write meets the retiring walk's last select, which is always phase
+4. **The payload LUTRAM never presents a captured read at its write row while
+   `wen` is high** (`prim_ram_mlab`'s input contract). Within an operation the
+   write on cycle G+r is row r and the live phase is at most r-1, because
+   every phase costs at least one beat. At the regrant overlap the successor's
+   row-0 write meets the retiring walk's last select, which is always phase
    BEATS-1. With the select stage idle the read address is presented but
    nothing captures it. Bursts never overlap: N >= BEATS. Unchecked
    (structural).
@@ -135,7 +139,8 @@ writer is granted at the earliest at writer-G+N+3, the sim's
 9. **A lane is served on exactly one beat of its phase.** The serve mask is
    (phase lanes) AND (active) AND (quarter id == served quarter), and the
    walk visits each touched quarter once per phase. An inactive lane is never
-   served. Checked: `rtl/tb/l1_data_array` writeback face accumulation.
+   served. Checked: `rtl/tb/l1_data_array` per-beat `wbb_srv_q` compare
+   against the walk (`check_port`).
 
 ## Why this shape
 
@@ -156,7 +161,7 @@ writer is granted at the earliest at writer-G+N+3, the sim's
   BEAT_LANES copies of rotate/extend and placement rather than LANES.
   Size and signedness are operation-uniform, and §2.1's natural alignment
   keeps every access inside one line, so no cross-line path exists.
-- **Four latency stages.** The select stage keeps the producer's address path
+- **The latency stages.** The select stage keeps the producer's address path
   and the select fabric out of one period; it costs nothing at beat 0 because
   the line is not on `rd_line_q` before G+2 anyway, so every beat goes through
   it with no special case. The block-RAM output register launches the gather
@@ -167,14 +172,15 @@ writer is granted at the earliest at writer-G+N+3, the sim's
   not the offset, so the shared decode is not duplicated in FABRIC-B. Both
   cuts land on one stage, so the store cut costs no latency, only one more
   cycle of same-row window.
-- **Both writers share the port by replication.** A beat's bytes lie in one
-  quarter, so the merge is a quarter wide and reaches the line by replication
-  plus byte enables, the same shape a fill beat uses; the write port is a 2:1
-  between the two under `cp_fill_q`.
+- **Both writers share the port by replication.** At `BANKED = 1` a beat's
+  bytes lie in one quarter, so the merge is a quarter wide and reaches the
+  line by replication plus byte enables, the same shape a fill beat uses;
+  the write port is a 2:1 between the two under `cp_fill_q`.
 - **The payload is a LUTRAM.** One row written and one read per cycle is the
   LUTRAM's shape, and its asynchronous read keeps the select stage's cycle
-  shape. Offsets, mask and controls stay in flops because they arrive whole
-  at the grant from pins that are not held afterwards.
+  shape (at BEATS == 1 the one row is flops: `prim_ram_mlab` needs
+  DEPTH >= 2). Offsets, mask and controls stay in flops because they arrive
+  whole at the grant from pins that are not held afterwards.
 - **No backward wire on the writeback face.** The machine has one extraction
   port (§5.2.1), so at most one beat exists per cycle and the consumer's
   single write port never refuses; the beat sequencer has no stall input.
@@ -184,5 +190,6 @@ writer is granted at the earliest at writer-G+N+3, the sim's
   control.
 - **`BANKED = 0`** replaces the presence matrix with the identity for every
   operation, folding the walk to one beat per phase; it is the sim's
-  regression-anchor configuration. Only the gather source select and the
-  merge's line placement change shape with the parameter.
+  regression-anchor configuration. The parameter also drops the serve
+  mask's quarter compare, folds away the gather source select and the merge's
+  line placement, and widens the word decode, AND-OR and merge to the line.

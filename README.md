@@ -623,7 +623,7 @@ The simulator configuration lives in `SimConfig` and can be supplied from JSON p
 - `--copy-boundary-trace=<path>` (COPY boundary-capture record file — the async global→SMEM copy engine's accept / line-issue / write-port / completion boundary, same purpose)
 - `--issue-boundary-trace=<path>` (ISSUE/WRITEBACK boundary-capture record file — the issue→operand-collect edge and the writeback arbiter's port decisions, same purpose; also accepted by `--backend=rtl`, which writes the same record format from the Verilated SM)
 - `--json`
-- `--arg0=<N>` through `--arg5=<N>` (parsed as **base ten** — a `0x`-prefixed value silently reads as 0)
+- `--arg0=<N>` through `--arg5=<N>` (decimal or `0x`-prefixed hexadecimal, at most `0xFFFFFFFF`; a malformed value is rejected)
 - `--dump-mem=<file>@<addr>:<len>` (repeatable; after a CLEAN run, writes `len` raw bytes of external memory from `addr` to `file`. A panic or timeout writes nothing, and a malformed or out-of-range spec is rejected before the run starts with exit code 4 rather than producing a truncated file. `addr` and `len` accept decimal or `0x` hex.)
 - `--start-pc=<N>`
 - `--memory-backend=<fixed|dramsim3|hbm_f2>` (default `fixed` for the runner; benchmarks default to `dramsim3`). `hbm_f2` is the AWS F2 deployment path (spec §5.6.2): the per-SM port splitter over Avalon→AXI3 bridge models on one shared HBM fabric — register slices, the HBM IP's ports, the 32 pseudo-channels as one DRAMSim3 engine at 900 MHz — built at every SM count. Naming it sets `--fpga-clock-mhz` to 250 and `--dram-clock-mhz` to 900 unless given.

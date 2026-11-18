@@ -1,4 +1,4 @@
-# Open points raised by the comment clean-up
+# Open points raised by the clean-up waves
 
 Recorded on 2026-11-17 from the comment pass over `sim/`, `runner/`, `rtl/core/` and
 `rtl/common/` (base `983dba63`). The pass changed comments only. These are the points its
@@ -7,6 +7,36 @@ where the code, the spec and the old comments disagree, and arguments that are k
 unchecked. Each entry is one reader's observation and has not been confirmed. The work items
 they point at are in `project-plans/sim-rtl-quality-backlog.md`.
 
+
+
+## Raised by the source-level wave (2026-11-17)
+
+Bugs and hazards, none fixed here:
+
+- **An assertion fires once assertions are compiled in.** `sim/src/timing/load_gather_buffer.cpp` asserts that a deferred claim never lands on a busy gather buffer. The gate build defines `NDEBUG`, so it has never run. With assertions on, it aborts six of the 25 cases in `sim/tests/test_line_port_beats.cpp` (the cases at about lines 408, 449, 855, 944, 1233 and 1557 at `c2994762`). Either the model overwrites a busy row silently or those fixtures drive an illegal sequence.
+- **The register-verify build does not compile.** With `GPU_SIM_REG_VERIFY=ON` (or `GPU_SIM_REG_STATS=ON`), `reg_measure::same_value` in `sim/include/gpu_sim/timing/reg.h` takes the address of a `std::vector<bool>` proxy; three translation units fail.
+- **The panic sweep can replay a stale tensor push (SB-05, judged from the code).** `TensorUnit::evaluate()` stages a FIFO push on a frozen cycle and relies on the next tick's seed to discard it; the panic sweep never seeds the tensor unit. Scenario: a fault latches at issue while a tensor op sits on the operand collector's output and the writeback stall is registered for the trigger tick; the first panic tick commits the stale push, the op runs, and its completion decrements the outstanding counter a second time. The copy engine returns before staging and is not affected; the other units were not checked.
+- **`TimingModel::run()` at `num_sms > 1` on a kernel with a grid barrier** has no node to release the barrier and runs to the cycle limit. No in-tree caller does this.
+- **DRAMSim3 writes `libdramsim3.so` into its source directory**, so every build directory that shares the fetched source rewrites one library that all of them load.
+- **`dispatch_pkg::DIV_DLC_W`** is commented as `$clog2(DIV_WC_COMPUTE + 3)` in effect, while `divide_unit` loads `DIV_WC_COMPUTE + 3`, which needs `$clog2(DIV_WC_COMPUTE + 4)`. Both give 9 at the shipped geometry.
+- **`warp_scheduler` still fails lint at `NUM_WARPS=16`**: `WARP_W` comes from `issue_pkg` rather than from `NUM_WARPS` (the other half of RS-09).
+
+Backlog items whose premise or scope was wrong:
+
+- **RS-33 (dead outputs).** The six outputs are value-checked by the `l1_tag_array` and `l1_mshr` unit testbenches, so they are unit-contract ports. What can go is `lsu_l1`'s sink-only inputs, leaving the leaf outputs unconnected in `l1_cluster`; that needs `l1_cluster.sv` and the `lsu_l1` probe top.
+- **RS-07 (verdict structs).** Yosys's SystemVerilog frontend rejects a struct-member select on an array element, and the RTL standard lists that construct as out, so the per-warp, per-entry verdict planes would each need a scalar struct temporary. The change gets larger, not smaller.
+- **RS-37 (`ctl_out_t` split).** The saving needs a `soc_top` port change. The harness reads those ports by name, and spec section 6.8 and the F2 floorplan's pblock pattern both assume one control-pipe pair per SM.
+- **RS-35, the `str_ready_next3` rename.** The name is in the design notes, `rtl_arch.md`, the SVA files and a probe top.
+- **RS-20 in `warp_scheduler`.** `tensor_pkg` is not in the issue-side file lists, so the row width became a module parameter `TMEM_ROW_W` that must equal `tensor_pkg::TMEM_ROW_W`; a root geometry package (G-03) would remove that.
+- **SS-10 and SS-11 (shared base for the fixed-latency units).** `tools/diagram_extract_ast.py` counts every `ExecutionUnit` subclass as a diagram module and cannot see base-class fields, so the signal-diagram snapshot would lose a module boundary and several edges. The extractor changes first.
+- **SS-02 and SS-14.** `tools/check_sim_rtl_constants.py` binds `kIssueToWritebackOffset`, `kWritebackBitmapLen` and the scoreboard's outstanding-counter fields by name; SS-14 also has about 70 call sites in other units and tests.
+- **SS-32.** The boundary-trace configuration structs have users that hold no `SimConfig` (the SM harness and a test).
+- **SB-06 (fatal checker exceptions).** No existing runner exit code fits: 0 clean, 2 panic, 3 timeout, 4 load or configuration error, and the checkers are explicitly not architectural panics. A new code is a contract change.
+- **RS-11.** Four of the listed guards relate names that `issue_cluster` cannot see and belong in `reconv_stack`, `sfu_unit`, `sm_top` and `multiply_unit`. Yosys also rejects `$bits(<package>::<type>)` in a `localparam`; it accepts `$bits` of a port, a member select or a typed `localparam`. No guarded relation fails today.
+
+- **Spec section 4.6.1 against the tensor stage.** The spec says the section 2.2 row un-permutation is applied "when rows are read out of the staging buffer"; the RTL applies it on the fill write and the read side carries no key. The result is the same; the sentence does not describe the RTL as built.
+
+Design notes: a verification pass over the 25 notes corrected 183 statements and reported 78 false statements that the comment pass had left in source comments; those are corrected in the commit that follows this wave.
 
 ## warp_scheduler
 

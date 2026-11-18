@@ -19,7 +19,6 @@ class RtlSocBackend : public Backend {
 public:
     int run(const ProgramImage& image, SimConfig& config,
             int argc, char* argv[]) override;
-    std::string name() const override { return "rtl_soc"; }
 };
 
 } // namespace gpu_sim

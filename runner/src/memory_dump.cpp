@@ -1,33 +1,11 @@
 #include "runner/memory_dump.h"
 
-#include <exception>
+#include "gpu_sim/parse_number.h"
+
 #include <fstream>
 #include <iostream>
 
 namespace gpu_sim {
-
-namespace {
-
-// Parse one unsigned 32-bit numeric field. Accepts decimal and the `0x` hex
-// form (std::stoul base 0, matching --data's address parse) and requires the
-// WHOLE field to be consumed, so a value such as `0xnotanaddr` is rejected
-// instead of silently reading as 0.
-bool parse_u32_field(const std::string& text, uint32_t& out) {
-    if (text.empty() || text[0] == '-') return false;
-    unsigned long value = 0;
-    std::size_t consumed = 0;
-    try {
-        value = std::stoul(text, &consumed, 0);
-    } catch (const std::exception&) {
-        return false;
-    }
-    if (consumed != text.size()) return false;
-    if (value > 0xFFFFFFFFul) return false;
-    out = static_cast<uint32_t>(value);
-    return true;
-}
-
-} // namespace
 
 bool parse_memory_dump_spec(const std::string& value, uint32_t memory_size,
                             MemoryDumpSpec& spec) {
@@ -50,11 +28,11 @@ bool parse_memory_dump_spec(const std::string& value, uint32_t memory_size,
     }
     const std::string addr_text = value.substr(at_pos + 1, colon_pos - at_pos - 1);
     const std::string len_text = value.substr(colon_pos + 1);
-    if (!parse_u32_field(addr_text, spec.addr)) {
+    if (!parse_u32(addr_text, spec.addr)) {
         std::cerr << "Error: invalid address in --dump-mem: " << addr_text << "\n";
         return false;
     }
-    if (!parse_u32_field(len_text, spec.length)) {
+    if (!parse_u32(len_text, spec.length)) {
         std::cerr << "Error: invalid length in --dump-mem: " << len_text << "\n";
         return false;
     }

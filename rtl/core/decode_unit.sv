@@ -21,7 +21,7 @@
 //                   one-hot-or-zero, which drops the named warp's staged entries that cycle.
 //
 // A word on the fetch register in cycle N is in the rank at N's edge and an `instr_buffer`
-// entry at N+1's edge. Cycle 1 forms the legality-qualified form terms `t_*` off `fd_instr_q`;
+// entry at N+1's edge. Cycle 1 forms the legality-qualified form terms `t_d` off `fd_instr_q`;
 // cycle 2 forms every field as a masked OR over the registered terms.
 //
 // Decode registers no fault: EBREAK and INVALID enroll like any instruction and panic at issue.
@@ -217,7 +217,7 @@ module decode_unit #(
     assign f3_st_ok  = (f3 <= 3'h2);
 
     // Reserved-field and address tests. The SFU reserved field is tested in two halves so that
-    // `t_sfu` is no deeper than the other form terms.
+    // `t_d[T_SFU]` is no deeper than the other terms.
     logic sfu_rsv_hi, sfu_rsv_lo;
     logic sys_imm_z, sys_imm_one, csr_hi_ok, csr_lo_ok, rs1_x0;
 
@@ -229,71 +229,75 @@ module decode_unit #(
     assign csr_lo_ok   = (imm12[2:0] <= 3'd4);
     assign rs1_x0      = (fd_instr_q[19:15] == {DEST_W{1'b0}});
 
-    // The legality-qualified form terms. One signal per decoded form, each
+    // The legality-qualified form terms. One bit per decoded form, each
     // false for every encoding §4.8.3 rejects. The illegal set is therefore
     // "no term asserted" — including the reserved custom-0 / custom-2 funct3
     // 0x7, everything but funct3 0x2 in custom-3, and every unrecognized
     // opcode, for which no one-hot fires.
-    logic t_op_alu, t_op_md, t_opimm_i, t_opimm_sh, t_lui, t_auipc, t_jal;
-    logic t_jalr, t_branch, t_load, t_store, t_fence;
-    logic t_ecall, t_ebreak, t_csr;
-    logic t_tmma, t_tmemrd, t_tmemz, t_twait, t_setrpc, t_join;
-    logic t_tlookup, t_sfu;
-    logic t_barrier, t_gbarrier, t_tmembase, t_shldw, t_tmemld, t_cpasync;
-    logic t_cpshape, t_cpwait, t_shst;
+    typedef enum int unsigned {
+        T_OP_ALU, T_OP_MD, T_OPIMM_I, T_OPIMM_SH, T_LUI, T_AUIPC,
+        T_JAL, T_JALR, T_BRANCH, T_LOAD, T_STORE,
+        T_FENCE, T_ECALL, T_EBREAK, T_CSR, T_TMMA,
+        T_TMEMRD, T_TMEMZ, T_TWAIT, T_SETRPC, T_JOIN,
+        T_TLOOKUP, T_SFU, T_BARRIER, T_TMEMBASE, T_SHLDW,
+        T_TMEMLD, T_CPASYNC, T_CPSHAPE, T_CPWAIT, T_SHST, T_GBARRIER,
+        T_N
+    } term_e;
+
+    logic [T_N-1:0] t_d;
 
     // funct7 is checked on every R-type arm: a reserved value is an illegal
     // instruction, not a silently accepted ADD (§4.8.3). 0x20 is legal only on
     // ADD/SUB and SRL/SRA, and 0x01 is the M extension.
-    assign t_op_alu   = o_op && (f7_base || (f7_alt && f3_alt_ok));
-    assign t_op_md    = o_op && f7_muldiv;
+    assign t_d[T_OP_ALU]   = o_op && (f7_base || (f7_alt && f3_alt_ok));
+    assign t_d[T_OP_MD]    = o_op && f7_muldiv;
 
     // A shift-immediate carries a 5-bit shamt, not a signed 12-bit immediate;
     // its upper funct7 half is reserved, and 0x20 there selects SRAI.
-    assign t_opimm_i  = o_opimm && !f3_shift;
-    assign t_opimm_sh = o_opimm && f3_shift &&
-                        (f7_base || (f7_alt && (f3 == F3_SRL_SRA)));
+    assign t_d[T_OPIMM_I]  = o_opimm && !f3_shift;
+    assign t_d[T_OPIMM_SH] = o_opimm && f3_shift &&
+                             (f7_base || (f7_alt && (f3 == F3_SRL_SRA)));
 
-    assign t_lui      = o_lui;
-    assign t_auipc    = o_auipc;
-    assign t_jal      = o_jal;
-    assign t_jalr     = o_jalr && (f3 == 3'd0);
-    assign t_branch   = o_branch && f3_br_ok;
-    assign t_load     = o_load && f3_ld_ok;
-    assign t_store    = o_store && f3_st_ok;
+    assign t_d[T_LUI]      = o_lui;
+    assign t_d[T_AUIPC]    = o_auipc;
+    assign t_d[T_JAL]      = o_jal;
+    assign t_d[T_JALR]     = o_jalr && (f3 == 3'd0);
+    assign t_d[T_BRANCH]   = o_branch && f3_br_ok;
+    assign t_d[T_LOAD]     = o_load && f3_ld_ok;
+    assign t_d[T_STORE]    = o_store && f3_st_ok;
     // A single-hart machine needs no ordering action, so FENCE has no
     // reserved-field obligation of its own; it dispatches as an ALU ADD with
     // has_rd = 0 below (§2.1, §4.5).
-    assign t_fence    = o_fence;
+    assign t_d[T_FENCE]    = o_fence;
 
     // The accepted SYSTEM forms are ECALL, EBREAK, and CSRRS rd, csr, x0 on
     // one of the five §6.4 identity registers (§4.8.3, §6.4).
-    assign t_ecall    = o_system && (f3 == F3_PRIV) && sys_imm_z;
-    assign t_ebreak   = o_system && (f3 == F3_PRIV) && sys_imm_one;
-    assign t_csr      = o_system && (f3 == F3_CSRRS) && rs1_x0 &&
-                        csr_hi_ok && csr_lo_ok;
+    assign t_d[T_ECALL]    = o_system && (f3 == F3_PRIV) && sys_imm_z;
+    assign t_d[T_EBREAK]   = o_system && (f3 == F3_PRIV) && sys_imm_one;
+    assign t_d[T_CSR]      = o_system && (f3 == F3_CSRRS) && rs1_x0 &&
+                             csr_hi_ok && csr_lo_ok;
 
-    assign t_tmma     = o_tensor && ((f3 == F3_TMMA_LO) || (f3 == F3_TMMA_HI));
-    assign t_tmemrd   = o_tensor && (f3 == F3_TMEMRD);
-    assign t_tmemz    = o_tensor && (f3 == F3_TMEMZ);
-    assign t_twait    = o_tensor && (f3 == F3_TWAIT);
-    assign t_setrpc   = o_tensor && (f3 == F3_SETRPC);
-    assign t_join     = o_tensor && (f3 == F3_JOIN);
+    assign t_d[T_TMMA]     = o_tensor && ((f3 == F3_TMMA_LO) || (f3 == F3_TMMA_HI));
+    assign t_d[T_TMEMRD]   = o_tensor && (f3 == F3_TMEMRD);
+    assign t_d[T_TMEMZ]    = o_tensor && (f3 == F3_TMEMZ);
+    assign t_d[T_TWAIT]    = o_tensor && (f3 == F3_TWAIT);
+    assign t_d[T_SETRPC]   = o_tensor && (f3 == F3_SETRPC);
+    assign t_d[T_JOIN]     = o_tensor && (f3 == F3_JOIN);
 
     // imm12[11:4] are reserved-zero on SFU: rejecting them is a decode
     // obligation, so the unit performs no check of its own (§2.3).
-    assign t_tlookup  = o_sfu && (f3 == F3_TLOOKUP);
-    assign t_sfu      = o_sfu && (f3 == F3_SFU) && sfu_rsv_hi && sfu_rsv_lo;
+    assign t_d[T_TLOOKUP]  = o_sfu && (f3 == F3_TLOOKUP);
+    assign t_d[T_SFU]      = o_sfu && (f3 == F3_SFU) && sfu_rsv_hi && sfu_rsv_lo;
 
-    assign t_barrier  = o_shld && (f3 == F3_BARRIER);
-    assign t_tmembase = o_shld && (f3 == F3_TMEMBASE);
-    assign t_shldw    = o_shld && (f3 == F3_SHW);
-    assign t_tmemld   = o_shld && (f3 == F3_TMEMLD);
-    assign t_cpasync  = o_shld && (f3 == F3_CPASYNC);
-    assign t_cpshape  = o_shld && (f3 == F3_CPSHAPE);
-    assign t_cpwait   = o_shld && (f3 == F3_CPWAIT);
-    assign t_gbarrier = o_shld && (f3 == F3_GBARRIER);
-    assign t_shst     = o_shst && (f3 == F3_SHW);
+    assign t_d[T_BARRIER]  = o_shld && (f3 == F3_BARRIER);
+    assign t_d[T_TMEMBASE] = o_shld && (f3 == F3_TMEMBASE);
+    assign t_d[T_SHLDW]    = o_shld && (f3 == F3_SHW);
+    assign t_d[T_TMEMLD]   = o_shld && (f3 == F3_TMEMLD);
+    assign t_d[T_CPASYNC]  = o_shld && (f3 == F3_CPASYNC);
+    assign t_d[T_CPSHAPE]  = o_shld && (f3 == F3_CPSHAPE);
+    assign t_d[T_CPWAIT]   = o_shld && (f3 == F3_CPWAIT);
+    assign t_d[T_GBARRIER] = o_shld && (f3 == F3_GBARRIER);
+    assign t_d[T_SHST]     = o_shst && (f3 == F3_SHW);
 
     // ---- the rank `dq`: form terms, word bits, PC, warp (captured at fd_take) ----
     // `dq_word_q` keeps the instruction's own bit numbering; the terms consume the opcode.
@@ -303,13 +307,7 @@ module decode_unit #(
     logic [31:0]          dq_pc_q;
     logic [WARP_W-1:0]    dq_warp_q;
 
-    logic t_op_alu_q, t_op_md_q, t_opimm_i_q, t_opimm_sh_q, t_lui_q;
-    logic t_auipc_q, t_jal_q, t_jalr_q, t_branch_q, t_load_q, t_store_q;
-    logic t_fence_q, t_ecall_q, t_ebreak_q, t_csr_q;
-    logic t_tmma_q, t_tmemrd_q, t_tmemz_q, t_twait_q, t_setrpc_q, t_join_q;
-    logic t_tlookup_q, t_sfu_q;
-    logic t_barrier_q, t_tmembase_q, t_shldw_q, t_tmemld_q, t_cpasync_q;
-    logic t_cpshape_q, t_cpwait_q, t_shst_q, t_gbarrier_q;
+    logic [T_N-1:0]       t_q;
 
     // ---- the pending slot -------------------------------------------------
     issue_pkg::ib_entry_t pend_entry_q;
@@ -409,25 +407,25 @@ module decode_unit #(
     // Kept so no partial merges with an immediate select; timing-driven, undoing it needs a fit.
     (* keep = 1, dont_touch = "yes" *) logic [LEG_NGRP-1:0] legal_part;
 
-    assign legal_part[0] = t_op_alu_q || t_op_md_q || t_opimm_i_q ||
-                           t_opimm_sh_q || t_lui_q || t_auipc_q;
-    assign legal_part[1] = t_jal_q || t_jalr_q || t_branch_q || t_load_q ||
-                           t_store_q;
-    assign legal_part[2] = t_fence_q || t_ecall_q || t_ebreak_q || t_csr_q ||
-                           t_tmma_q;
-    assign legal_part[3] = t_tmemrd_q || t_tmemz_q || t_twait_q ||
-                           t_setrpc_q || t_join_q;
-    assign legal_part[4] = t_tlookup_q || t_sfu_q || t_barrier_q ||
-                           t_tmembase_q || t_shldw_q;
-    assign legal_part[5] = t_tmemld_q || t_cpasync_q || t_cpshape_q ||
-                           t_cpwait_q || t_shst_q || t_gbarrier_q;
+    assign legal_part[0] = t_q[T_OP_ALU] || t_q[T_OP_MD] || t_q[T_OPIMM_I] ||
+                           t_q[T_OPIMM_SH] || t_q[T_LUI] || t_q[T_AUIPC];
+    assign legal_part[1] = t_q[T_JAL] || t_q[T_JALR] || t_q[T_BRANCH] || t_q[T_LOAD] ||
+                           t_q[T_STORE];
+    assign legal_part[2] = t_q[T_FENCE] || t_q[T_ECALL] || t_q[T_EBREAK] || t_q[T_CSR] ||
+                           t_q[T_TMMA];
+    assign legal_part[3] = t_q[T_TMEMRD] || t_q[T_TMEMZ] || t_q[T_TWAIT] ||
+                           t_q[T_SETRPC] || t_q[T_JOIN];
+    assign legal_part[4] = t_q[T_TLOOKUP] || t_q[T_SFU] || t_q[T_BARRIER] ||
+                           t_q[T_TMEMBASE] || t_q[T_SHLDW];
+    assign legal_part[5] = t_q[T_TMEMLD] || t_q[T_CPASYNC] || t_q[T_CPSHAPE] ||
+                           t_q[T_CPWAIT] || t_q[T_SHST] || t_q[T_GBARRIER];
 
     assign legal = |legal_part;
     assign dec_invalid = !legal;
 
     // ALU function code (§4.5): funct3 picks the base; funct7 0x20 promotes ADD to SUB and SRL to
-    // SRA, a +1 on an even code. Among the funct7 values `t_op_alu` and `t_opimm_sh` accept
-    // (0x00, 0x20), 0x20 is exactly word bit 30. `t_opimm_i` is excluded, so ADDI never promotes.
+    // SRA, a +1 on an even code. Among the funct7 values `T_OP_ALU` and `T_OPIMM_SH` accept
+    // (0x00, 0x20), 0x20 is exactly word bit 30. `T_OPIMM_I` is excluded, so ADDI never promotes.
     logic [3:0] fn_base;
     logic       fn_alt;
     logic [3:0] alu_fn;
@@ -446,7 +444,7 @@ module decode_unit #(
         endcase
     end
 
-    assign fn_alt = dq_word_q[30] && (t_op_alu_q || t_opimm_sh_q);
+    assign fn_alt = dq_word_q[30] && (t_q[T_OP_ALU] || t_q[T_OPIMM_SH]);
     assign alu_fn = fn_base | {3'd0, fn_alt};
 
     // The routed unit. UNIT_ALU is the all-zero code, so ALU-path forms contribute no term.
@@ -464,14 +462,14 @@ module decode_unit #(
     logic [UNIT_W-1:0] unit_p;
     logic [UNIT_W-1:0] dec_unit;
 
-    assign u_mul    = t_op_md_q && !q_f3[2];
-    assign u_div    = t_op_md_q &&  q_f3[2];
-    assign u_ldst   = t_load_q || t_store_q || t_shldw_q || t_shst_q;
-    assign u_sfu    = t_tlookup_q || t_sfu_q;
-    assign u_system = t_barrier_q || t_gbarrier_q || t_twait_q ||
-                      t_cpwait_q || t_tmembase_q || t_ecall_q || t_ebreak_q;
-    assign u_tensor = t_tmma_q || t_tmemz_q || t_tmemld_q;
-    assign u_copy   = t_cpasync_q;
+    assign u_mul    = t_q[T_OP_MD] && !q_f3[2];
+    assign u_div    = t_q[T_OP_MD] &&  q_f3[2];
+    assign u_ldst   = t_q[T_LOAD] || t_q[T_STORE] || t_q[T_SHLDW] || t_q[T_SHST];
+    assign u_sfu    = t_q[T_TLOOKUP] || t_q[T_SFU];
+    assign u_system = t_q[T_BARRIER] || t_q[T_GBARRIER] || t_q[T_TWAIT] ||
+                      t_q[T_CPWAIT] || t_q[T_TMEMBASE] || t_q[T_ECALL] || t_q[T_EBREAK];
+    assign u_tensor = t_q[T_TMMA] || t_q[T_TMEMZ] || t_q[T_TMEMLD];
+    assign u_copy   = t_q[T_CPASYNC];
 
     assign unit_p = ({UNIT_W{u_mul}}    & U_MULTIPLY)
                   | ({UNIT_W{u_div}}    & U_DIVIDE)
@@ -523,8 +521,8 @@ module decode_unit #(
     logic            sel_opimm;
     logic            sel_arith;
 
-    assign sel_opimm = t_opimm_i_q || t_opimm_sh_q;
-    assign sel_arith = t_op_alu_q || sel_opimm;
+    assign sel_opimm = t_q[T_OPIMM_I] || t_q[T_OPIMM_SH];
+    assign sel_arith = t_q[T_OP_ALU] || sel_opimm;
 
     // op[4]: 0 = second source rs2, 1 = the immediate (§4.5). The R and I arithmetic forms share
     // one arm because `sel_opimm` is exactly that bit under `sel_arith`.
@@ -548,30 +546,30 @@ module decode_unit #(
                           dispatch_pkg::TN_OP_TMMA};
     assign op_sfu_v    = {5'd0, dq_word_q[23:20], dispatch_pkg::SFU_V_SFU};
 
-    assign op_p = ({OP_W{sel_arith}}    & op_arith_v)
-                | ({OP_W{t_op_md_q}}    & op_muldiv)
-                | ({OP_W{t_lui_q}}      & OP_LUI_C)
-                | ({OP_W{t_auipc_q}}    & OP_AUI_C)
-                | ({OP_W{t_jal_q}}      & OP_JAL_C)
-                | ({OP_W{t_jalr_q}}     & OP_JALR_C)
-                | ({OP_W{t_branch_q}}   & op_branch_v)
-                | ({OP_W{t_load_q}}     & op_load_v)
-                | ({OP_W{t_store_q}}    & op_store_v)
-                | ({OP_W{t_shldw_q}}    & op_shldw_v)
-                | ({OP_W{t_shst_q}}     & op_shst_v)
-                | ({OP_W{t_ecall_q}}    & OP_ECAL_C)
-                | ({OP_W{t_ebreak_q}}   & OP_EBRK_C)
-                | ({OP_W{t_csr_q}}      & op_csr_v)
-                | ({OP_W{t_tmma_q}}     & op_tmma_v)
-                | ({OP_W{t_tmemrd_q}}   & OP_TMRD_C)
-                | ({OP_W{t_tmemz_q}}    & OP_TMZ_C)
-                | ({OP_W{t_tmemld_q}}   & OP_TMLD_C)
-                | ({OP_W{t_twait_q}}    & OP_TWT_C)
-                | ({OP_W{t_cpwait_q}}   & OP_CPW_C)
-                | ({OP_W{t_tmembase_q}} & OP_TMB_C)
-                | ({OP_W{t_join_q}}     & OP_JOIN_C)
-                | ({OP_W{t_sfu_q}}      & op_sfu_v)
-                | ({OP_W{t_gbarrier_q}} & OP_GBAR_C);
+    assign op_p = ({OP_W{sel_arith}}       & op_arith_v)
+                | ({OP_W{t_q[T_OP_MD]}}    & op_muldiv)
+                | ({OP_W{t_q[T_LUI]}}      & OP_LUI_C)
+                | ({OP_W{t_q[T_AUIPC]}}    & OP_AUI_C)
+                | ({OP_W{t_q[T_JAL]}}      & OP_JAL_C)
+                | ({OP_W{t_q[T_JALR]}}     & OP_JALR_C)
+                | ({OP_W{t_q[T_BRANCH]}}   & op_branch_v)
+                | ({OP_W{t_q[T_LOAD]}}     & op_load_v)
+                | ({OP_W{t_q[T_STORE]}}    & op_store_v)
+                | ({OP_W{t_q[T_SHLDW]}}    & op_shldw_v)
+                | ({OP_W{t_q[T_SHST]}}     & op_shst_v)
+                | ({OP_W{t_q[T_ECALL]}}    & OP_ECAL_C)
+                | ({OP_W{t_q[T_EBREAK]}}   & OP_EBRK_C)
+                | ({OP_W{t_q[T_CSR]}}      & op_csr_v)
+                | ({OP_W{t_q[T_TMMA]}}     & op_tmma_v)
+                | ({OP_W{t_q[T_TMEMRD]}}   & OP_TMRD_C)
+                | ({OP_W{t_q[T_TMEMZ]}}    & OP_TMZ_C)
+                | ({OP_W{t_q[T_TMEMLD]}}   & OP_TMLD_C)
+                | ({OP_W{t_q[T_TWAIT]}}    & OP_TWT_C)
+                | ({OP_W{t_q[T_CPWAIT]}}   & OP_CPW_C)
+                | ({OP_W{t_q[T_TMEMBASE]}} & OP_TMB_C)
+                | ({OP_W{t_q[T_JOIN]}}     & OP_JOIN_C)
+                | ({OP_W{t_q[T_SFU]}}      & op_sfu_v)
+                | ({OP_W{t_q[T_GBARRIER]}} & OP_GBAR_C);
 
     assign dec_op = op_p | ({OP_W{dec_invalid}} & OP_INV_C);
 
@@ -580,13 +578,13 @@ module decode_unit #(
     logic use_rs1, use_rs2, use_rd_as_rs2;
     logic [DEST_W-1:0] dec_rs1, dec_rs2;
 
-    assign use_rs1 = t_op_alu_q || t_op_md_q || t_opimm_i_q || t_opimm_sh_q ||
-                     t_jalr_q || t_branch_q || t_load_q || t_store_q ||
-                     t_tlookup_q || t_sfu_q || t_tmma_q || t_shldw_q ||
-                     t_tmemld_q || t_cpasync_q || t_cpshape_q || t_shst_q;
-    assign use_rs2 = t_op_alu_q || t_op_md_q || t_branch_q || t_store_q ||
-                     t_cpasync_q || t_cpshape_q || t_shst_q;
-    assign use_rd_as_rs2 = t_tmma_q;
+    assign use_rs1 = t_q[T_OP_ALU] || t_q[T_OP_MD] || t_q[T_OPIMM_I] || t_q[T_OPIMM_SH] ||
+                     t_q[T_JALR] || t_q[T_BRANCH] || t_q[T_LOAD] || t_q[T_STORE] ||
+                     t_q[T_TLOOKUP] || t_q[T_SFU] || t_q[T_TMMA] || t_q[T_SHLDW] ||
+                     t_q[T_TMEMLD] || t_q[T_CPASYNC] || t_q[T_CPSHAPE] || t_q[T_SHST];
+    assign use_rs2 = t_q[T_OP_ALU] || t_q[T_OP_MD] || t_q[T_BRANCH] || t_q[T_STORE] ||
+                     t_q[T_CPASYNC] || t_q[T_CPSHAPE] || t_q[T_SHST];
+    assign use_rd_as_rs2 = t_q[T_TMMA];
 
     assign dec_rs1 = {DEST_W{use_rs1}} & rs1_f;
     assign dec_rs2 = ({DEST_W{use_rs2}}       & rs2_f)
@@ -594,26 +592,26 @@ module decode_unit #(
 
     logic dec_has_rd;
 
-    assign dec_has_rd = t_op_alu_q || t_op_md_q || t_opimm_i_q ||
-                        t_opimm_sh_q || t_lui_q || t_auipc_q || t_jal_q ||
-                        t_jalr_q || t_load_q || t_csr_q || t_tmemrd_q ||
-                        t_tlookup_q || t_sfu_q || t_shldw_q;
+    assign dec_has_rd = t_q[T_OP_ALU] || t_q[T_OP_MD] || t_q[T_OPIMM_I] ||
+                        t_q[T_OPIMM_SH] || t_q[T_LUI] || t_q[T_AUIPC] || t_q[T_JAL] ||
+                        t_q[T_JALR] || t_q[T_LOAD] || t_q[T_CSR] || t_q[T_TMEMRD] ||
+                        t_q[T_TLOOKUP] || t_q[T_SFU] || t_q[T_SHLDW];
 
     // The immediate: the seven §2.1 forms under one-hot selects, ORed.
     logic sel_i, sel_s, sel_b, sel_u, sel_j, sel_z, sel_sh;
     logic [31:0] dec_imm;
 
-    assign sel_i  = t_opimm_i_q || t_jalr_q || t_load_q || t_shldw_q ||
-                    t_tlookup_q;
-    assign sel_s  = t_store_q || t_shst_q;
-    assign sel_b  = t_branch_q || t_setrpc_q;
-    assign sel_u  = t_lui_q || t_auipc_q;
-    assign sel_j  = t_jal_q;
-    assign sel_sh = t_opimm_sh_q;
+    assign sel_i  = t_q[T_OPIMM_I] || t_q[T_JALR] || t_q[T_LOAD] || t_q[T_SHLDW] ||
+                    t_q[T_TLOOKUP];
+    assign sel_s  = t_q[T_STORE] || t_q[T_SHST];
+    assign sel_b  = t_q[T_BRANCH] || t_q[T_SETRPC];
+    assign sel_u  = t_q[T_LUI] || t_q[T_AUIPC];
+    assign sel_j  = t_q[T_JAL];
+    assign sel_sh = t_q[T_OPIMM_SH];
     // The zero-extended imm12 forms: tensor rows, TWAIT / CPWAIT thresholds, the SFU function id
     // and the TMEMBASE base.
-    assign sel_z  = t_tmma_q || t_tmemrd_q || t_tmemz_q || t_twait_q ||
-                    t_sfu_q || t_tmembase_q || t_tmemld_q || t_cpwait_q;
+    assign sel_z  = t_q[T_TMMA] || t_q[T_TMEMRD] || t_q[T_TMEMZ] || t_q[T_TWAIT] ||
+                    t_q[T_SFU] || t_q[T_TMEMBASE] || t_q[T_TMEMLD] || t_q[T_CPWAIT];
 
     assign dec_imm = ({32{sel_i}}  & imm_i)
                    | ({32{sel_s}}  & imm_s)
@@ -629,7 +627,7 @@ module decode_unit #(
     // so this one bit reconstructs the whole prediction at resolve.
     logic dec_predicted_taken;
 
-    assign dec_predicted_taken = (t_branch_q && dq_word_q[31]) || t_jal_q;
+    assign dec_predicted_taken = (t_q[T_BRANCH] && dq_word_q[31]) || t_q[T_JAL];
 
     // ---- the decoded entry -------------------------------------------------
     // The complete entry, `dec_invalid` included; the pending slot loads it. `rd` carries the
@@ -646,27 +644,27 @@ module decode_unit #(
         dec_entry.rs2              = dec_rs2;
         dec_entry.imm              = dec_imm;
         dec_entry.predicted_taken  = dec_predicted_taken;
-        dec_entry.is_barrier       = t_barrier_q;
-        dec_entry.is_gbarrier      = t_gbarrier_q;
-        dec_entry.is_twait         = t_twait_q;
-        dec_entry.is_cpwait        = t_cpwait_q;
-        dec_entry.is_tmembase      = t_tmembase_q;
-        dec_entry.is_ebreak        = t_ebreak_q;
+        dec_entry.is_barrier       = t_q[T_BARRIER];
+        dec_entry.is_gbarrier      = t_q[T_GBARRIER];
+        dec_entry.is_twait         = t_q[T_TWAIT];
+        dec_entry.is_cpwait        = t_q[T_CPWAIT];
+        dec_entry.is_tmembase      = t_q[T_TMEMBASE];
+        dec_entry.is_ebreak        = t_q[T_EBREAK];
         dec_entry.is_invalid       = dec_invalid;
-        dec_entry.is_ecall         = t_ecall_q;
+        dec_entry.is_ecall         = t_q[T_ECALL];
         // JOIN pops the divergence stack and may redirect on JOIN_SWITCH, so
         // it enters the branch shadow; SETRPC only arms the pending
         // reconvergence PC and never redirects, so it does not (§2.6, §4.2).
-        dec_entry.shadow_setting   = t_branch_q || t_jal_q || t_jalr_q ||
-                                     t_join_q;
-        dec_entry.is_tensor_writer = t_tmma_q || t_tmemz_q || t_tmemld_q;
-        dec_entry.is_cpasync       = t_cpasync_q;
-        dec_entry.is_cpshape       = t_cpshape_q;
-        dec_entry.is_setrpc        = t_setrpc_q;
-        dec_entry.is_tmemrd        = t_tmemrd_q;
-        dec_entry.is_load          = t_load_q || t_shldw_q;
-        dec_entry.is_store         = t_store_q || t_shst_q;
-        dec_entry.is_shared        = t_shldw_q || t_shst_q;
+        dec_entry.shadow_setting   = t_q[T_BRANCH] || t_q[T_JAL] || t_q[T_JALR] ||
+                                     t_q[T_JOIN];
+        dec_entry.is_tensor_writer = t_q[T_TMMA] || t_q[T_TMEMZ] || t_q[T_TMEMLD];
+        dec_entry.is_cpasync       = t_q[T_CPASYNC];
+        dec_entry.is_cpshape       = t_q[T_CPSHAPE];
+        dec_entry.is_setrpc        = t_q[T_SETRPC];
+        dec_entry.is_tmemrd        = t_q[T_TMEMRD];
+        dec_entry.is_load          = t_q[T_LOAD] || t_q[T_SHLDW];
+        dec_entry.is_store         = t_q[T_STORE] || t_q[T_SHST];
+        dec_entry.is_shared        = t_q[T_SHLDW] || t_q[T_SHST];
     end
 
     // ---- the push face -----------------------------------------------------
@@ -801,38 +799,7 @@ module decode_unit #(
             dq_word_q    <= fd_instr_q[31:7];
             dq_pc_q      <= fd_pc_q;
             dq_warp_q    <= fd_warp_q;
-            t_op_alu_q   <= t_op_alu;
-            t_op_md_q    <= t_op_md;
-            t_opimm_i_q  <= t_opimm_i;
-            t_opimm_sh_q <= t_opimm_sh;
-            t_lui_q      <= t_lui;
-            t_auipc_q    <= t_auipc;
-            t_jal_q      <= t_jal;
-            t_jalr_q     <= t_jalr;
-            t_branch_q   <= t_branch;
-            t_load_q     <= t_load;
-            t_store_q    <= t_store;
-            t_fence_q    <= t_fence;
-            t_ecall_q    <= t_ecall;
-            t_ebreak_q   <= t_ebreak;
-            t_csr_q      <= t_csr;
-            t_tmma_q     <= t_tmma;
-            t_tmemrd_q   <= t_tmemrd;
-            t_tmemz_q    <= t_tmemz;
-            t_twait_q    <= t_twait;
-            t_setrpc_q   <= t_setrpc;
-            t_join_q     <= t_join;
-            t_tlookup_q  <= t_tlookup;
-            t_sfu_q      <= t_sfu;
-            t_barrier_q  <= t_barrier;
-            t_tmembase_q <= t_tmembase;
-            t_shldw_q    <= t_shldw;
-            t_tmemld_q   <= t_tmemld;
-            t_cpasync_q  <= t_cpasync;
-            t_cpshape_q  <= t_cpshape;
-            t_cpwait_q   <= t_cpwait;
-            t_shst_q     <= t_shst;
-            t_gbarrier_q <= t_gbarrier;
+            t_q          <= t_d;
         end
     end
 

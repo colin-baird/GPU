@@ -10,6 +10,7 @@
 #include "gpu_sim/functional/functional_model.h"
 #include "gpu_sim/decoder.h"
 #include "gpu_sim/isa.h"
+#include "queued_writeback_source.h"
 #include "rv32_encode.h"
 
 using namespace gpu_sim;
@@ -718,7 +719,7 @@ TEST_CASE("WarpScheduler: scoreboard-stalled warp becomes eligible next cycle wh
 
 TEST_CASE("WarpScheduler: fully-pipelined ALU issues one op per cycle",
           "[scheduler][timing]") {
-    // ALU is a fully-pipelined unit (kUnitIterationLatency[ALU] == 0), so it
+    // ALU is a fully-pipelined unit, so it
     // has no structural input gate — its only issue limiter is the writeback
     // bitmap, which advances one slot per cycle and therefore frees a fresh
     // offset-0 entry every cycle. A bookkeeping bug that armed unit_busy_ for

@@ -241,10 +241,8 @@ static constexpr uint16_t CSR_NUM_SMS   = 0xC04;
 // Instruction field extraction helpers
 inline uint32_t opcode(uint32_t instr)  { return instr & 0x7F; }
 inline uint32_t rd(uint32_t instr)      { return (instr >> 7) & 0x1F; }
-inline uint32_t funct3(uint32_t instr)  { return (instr >> 12) & 0x7; }
 inline uint32_t rs1(uint32_t instr)     { return (instr >> 15) & 0x1F; }
 inline uint32_t rs2(uint32_t instr)     { return (instr >> 20) & 0x1F; }
-inline uint32_t funct7(uint32_t instr)  { return (instr >> 25) & 0x7F; }
 
 // Immediate extraction (sign-extended)
 inline int32_t imm_i(uint32_t instr) {

@@ -10,7 +10,8 @@ index selection; everything else is a named connection.
 ## Contract
 
 Internal edges, by direction (R = REGISTERED forward, C = COMBINATIONAL
-backward, per `timing_discipline.md`; F = a fold this node forms):
+backward, per `timing_discipline.md`; C-fwd = COMBINATIONAL forward; F = a
+fold this node forms):
 
 | Edge | Dir | Governs |
 |------|-----|---------|
@@ -40,9 +41,12 @@ backward, per `timing_discipline.md`; F = a fold this node forms):
   the way out. Standalone, `SmTopHarness` plays `gbar_sync_node` at
   `num_sms == 1`, rank for rank, so `gbar_release` follows `gbar_ready_q`
   by the node's two ranks.
-- `gbar_release` drives the scheduler's plane clear and the L1
-  `flash_inv` on the same edge, with no rank between them (§4.9.1: the clear
-  and the invalidate are one event).
+- `gbar_release` drives the scheduler's plane clear and the L1 `flash_inv`
+  with no rank between them here (§4.9.1: the clear and the invalidate are
+  one event). The L1 invalidates on the grant edge; the scheduler clears on
+  that edge only if it is a `run` cycle, and otherwise holds the grant in
+  `gbar_rel_pend_q` and clears on its first `run` cycle, so no released warp
+  issues before the invalidate.
 
 ## Invariants
 
@@ -61,7 +65,8 @@ backward, per `timing_discipline.md`; F = a fold this node forms):
 4. **The freeze reaches exactly** `u_tensor`, the copy engine's
    `cp_stall` and the TMEMRD return rank here. The three shims take the
    stall as a dedup gate: `!wb_stall_q` marks the one cycle of a held
-   presentation on which the push fires (each shim's header). `lsu_cluster`,
+   presentation on which the push fires (each shim's header); the tensor and
+   copy shims also enable their sideband `pipe_delay` on it. `lsu_cluster`,
    `smem_unit` and `smem_front` take none. Unchecked by a dedicated
    property; the end-to-end gates exercise it.
 5. **The TMEMRD return rank is freeze-gated.** Both endpoints live in
@@ -69,7 +74,8 @@ backward, per `timing_discipline.md`; F = a fold this node forms):
    freezes on the same bank), so a free-running rank would pass a frozen
    EX3 capture its successor's row. Unchecked.
 6. **Every gather entry releases exactly once on a scoreboard arm.** Either
-   its granted presentation (`gdec_valid = wbr_valid_q && wbr_accept`) or
+   its granted presentation (`gdec_valid = gwb_valid_q && gwb_accept`, the
+   gather file's `wbr_valid_q` and the arbiter's `wbr_accept`) or
    its §5.2.1 x0 drop (`gxd_*_q`). Unchecked by a dedicated property; a
    missing arm leaves a warp at its §4.3 cap.
 7. **One statement of the drain predicate.** `gbar_drained` is §6.5's
@@ -83,7 +89,7 @@ backward, per `timing_discipline.md`; F = a fold this node forms):
   register-duplicated and a combinational cone cannot; one replica per
   consumer keeps each clock-enable fan-out small. The lag is covered inside
   each fixed unit by a skid rank behind its result rank, selected under the
-  unit's own replica. `STALL_REPL == 1` is the other legal shape: one flop
+  unit's own `WB_SKID_REPL`-wide skid slice of the bank. `STALL_REPL == 1` is the other legal shape: one flop
   on a dedicated high-fan-out network; `stall_idx()` resolves every scalar
   index to 0 and the tensor slice becomes a fan-out of replica 0, so the
   map is written once. `wb_arbiter` keeps the stall equation as a named
@@ -114,8 +120,9 @@ backward, per `timing_discipline.md`; F = a fold this node forms):
   claims a buffer, runs in full and is released without presenting, so the
   conjunction never sees it; `gxd_*_q` carries that release, wires the whole
   way. It is outside the freeze (neither `lsu_cluster` nor `scoreboard`
-  takes the stall) and fires on frozen cycles; the grant cannot, because a
-  preempting arbiter grants nothing to the gather file.
+  takes the stall) and fires on frozen cycles. So can the grant:
+  `wb_arbiter` never freezes and grants a presenting gather file on every
+  cycle (`wbr_accept = wbr_valid_q`).
 - **`gbar_drained_q` is exported beside `gbar_ready_q`.** §4.9.1 releases
   when every SM is ready or retired, and retired means §6.5 DONE, which
   includes the drain. `all_inactive` rises at the ECALL's dispatch, before
@@ -124,7 +131,8 @@ backward, per `timing_discipline.md`; F = a fold this node forms):
   parked warp is resident.
 - **`gbar_ready_q` falls only on release.** With every warp parked the SM
   issues nothing, so no drain term returns to busy; the one fall is
-  `warp_scheduler`'s `gbar_all_arrived_q` low the cycle after a grant, which
-  re-arms the node. The ready register is not freeze-gated so that low keeps
-  its one-cycle width; both operands are committed state that cannot move on
-  a frozen cycle.
+  `warp_scheduler`'s `gbar_all_arrived_q` low the cycle after it takes a
+  grant (`gbar_rel_take`), which re-arms the node. The ready register is not
+  freeze-gated so that low keeps its one-cycle width. Gating would not hold
+  the drain terms either: the LSU, the scratchpad and the scoreboard's
+  counters are outside the freeze and move on frozen cycles.

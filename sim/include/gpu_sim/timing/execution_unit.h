@@ -3,11 +3,9 @@
 #include "gpu_sim/types.h"
 #include "gpu_sim/trace_event.h"
 #include "gpu_sim/sfu_descriptor.h"
-#include "gpu_sim/timing/reg.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <deque>
 
 namespace gpu_sim {
 
@@ -64,23 +62,6 @@ inline constexpr uint32_t compute_sfu_drain_groups(uint32_t num_sfu_lanes) {
 inline constexpr uint32_t compute_sfu_occupancy(uint32_t num_sfu_lanes) {
     return compute_sfu_drain_groups(num_sfu_lanes) + sfu::SFU_PIPE_DEPTH;
 }
-
-// Compile-time issue spacing per unit: >0 blocks a new issue to the unit for that many cycles.
-// Every entry is 0. MULTIPLY and SFU spacing is runtime, armed from the configured lane count;
-// DIVIDE latency is data-dependent, so the scheduler gates it on the unit's busy wire plus an
-// issue-to-accept travel window; TENSOR and COPY gate on their own command FIFOs.
-constexpr std::array<uint32_t, kExecUnitCount> kUnitIterationLatency = [] {
-    std::array<uint32_t, kExecUnitCount> t{};
-    t[exec_unit_index(ExecUnit::ALU)]      = 0;                // fully pipelined
-    t[exec_unit_index(ExecUnit::MULTIPLY)] = 0;                // runtime drain spacing
-    t[exec_unit_index(ExecUnit::DIVIDE)]   = 0;                // busy wire + travel window
-    t[exec_unit_index(ExecUnit::LDST)]     = 0;                // FIFO accounting
-    t[exec_unit_index(ExecUnit::SFU)]      = 0;                // runtime occupancy
-    t[exec_unit_index(ExecUnit::SYSTEM)]   = 0;                // no fixed unit
-    t[exec_unit_index(ExecUnit::TENSOR)]   = 0;                // own command-FIFO gate
-    t[exec_unit_index(ExecUnit::COPY)]     = 0;                // own command-FIFO gate
-    return t;
-}();
 
 // Registered edges from the issue stage's evaluation cycle (the §4.3 scan) to the unit's
 // accept. Every issue-to-writeback offset is these edges plus the unit's own datapath depth.
@@ -219,7 +200,7 @@ public:
     // TimingModel::execution_units_drained().
     virtual bool current_busy() const = 0;
     // Copies carry-forward state current -> next before evaluate(), so a frozen cycle (commit()
-    // skipped) re-runs identically. Empty where evaluate() restages every Reg (ALUUnit).
+    // skipped) re-runs identically.
     virtual void seed_next() = 0;
     virtual void evaluate() = 0;
     virtual void commit() = 0;
@@ -238,46 +219,6 @@ public:
     // Only DivideUnit overrides it; a fixed unit's result reaches its face in its reserved
     // slot, and the gather buffer reserves none.
     virtual bool current_writeback_due() const { return false; }
-};
-
-// Test-only writeback source: tests enqueue() pre-built entries and the arbiter pops them via
-// consume_result(). Both stage on queue_.next_mut() and commit at once, so the arbiter sees
-// the change the same cycle; seed_next() and commit() are empty.
-class QueuedWritebackSource : public ExecutionUnit, public RegisteredStage {
-public:
-    explicit QueuedWritebackSource(ExecUnit type) : type_(type) {
-        register_state(&queue_);
-    }
-
-    void enqueue(const WritebackEntry& entry) {
-        if (entry.valid) {
-            queue_.next_mut().push_back(entry);
-            queue_.commit();
-        }
-    }
-
-    void seed_next() override {}
-    void evaluate() override {}
-    void commit() override {}
-    void reset() override { reset_all(); }
-    bool current_busy() const override { return false; }
-    bool current_has_result() const override { return !queue_.current().empty(); }
-
-    WritebackEntry consume_result() override {
-        WritebackEntry entry = queue_.current().front();
-        queue_.next_mut().pop_front();
-        queue_.commit();
-        return entry;
-    }
-
-    ExecUnit get_type() const override { return type_; }
-
-    size_t queue_depth() const { return queue_.current().size(); }
-
-private:
-    ExecUnit type_;
-    // Enrolled only so reset_all() clears it; the mutators commit it themselves.
-    Reg<std::deque<WritebackEntry>> queue_;
 };
 
 } // namespace gpu_sim

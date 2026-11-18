@@ -20,8 +20,8 @@ class WritebackArbiter;
 // The ALU resolves branches and JOINs (spec §2.6, §4.2): it updates the predictor, drives the
 // combinational redirect and clears the branch shadow. Those effects fire once per op, on its
 // first presentation: a re-evaluation under a writeback freeze is recognized by the arbiter's
-// registered current_was_frozen_last_cycle(). Peer pointers are null in unit tests, which
-// drive accept() directly; the unit then never freezes.
+// registered current_was_frozen_last_cycle(). Peer pointers are null in unit tests, where the
+// unit never freezes.
 class ALUUnit : public ExecutionUnit, public RegisteredStage {
 public:
     explicit ALUUnit(Stats& stats) : stats_(stats) {
@@ -45,7 +45,7 @@ public:
     // The simulation cycle accept() stamps into issue_cycle.
     void set_sim_cycle(const uint64_t* cycle) { sim_cycle_ = cycle; }
 
-    // Empty: evaluate() restages every pipe slot from the accept wire and the committed ranks.
+    // Empty: evaluate() stages from committed state alone, so a frozen re-run stages identically.
     void seed_next() override {}
     void evaluate() override;
     void commit() override;
@@ -66,8 +66,7 @@ public:
         return next_redirect_.value();
     }
 
-    // Test hook: evaluate() drives the override into next_redirect_ before resolution, which
-    // may overwrite it.
+    // Test hook: evaluate() drives the override before resolution, which may overwrite it.
     void set_redirect_request_override(bool valid, uint32_t warp_id,
                                        uint32_t target_pc) {
         RedirectRequest req;
@@ -114,9 +113,24 @@ public:
     }
 
 private:
+    struct WalkState {
+        std::array<uint32_t, MAX_WARPS> left;
+        std::array<bool, MAX_WARPS> is_switch;
+        std::array<uint32_t, MAX_WARPS> pc;
+        std::array<bool, MAX_WARPS> slot_valid;
+        std::array<uint32_t, MAX_WARPS> slot_pc;
+    };
+
     // The selected writeback face (spec §4.7): the skid rank while the arbiter's registered
     // writeback stall is high, else the result rank (always, with no arbiter).
     const WritebackEntry& selected_face() const;
+
+    void advance_pipe();
+    void advance_walks(WalkState& walks);
+    void resolve_branch(const DispatchInput& in);
+    void resolve_join(const DispatchInput& in, WalkState& walks);
+    void present_redirect_slot(WalkState& walks);
+    void drive_redirect(uint32_t warp_id, uint32_t target_pc);
 
     Stats& stats_;
     // ex0_* / ex1_* / ex2_* hold the ops whose EX1 / EX2 / EX3 run this cycle; result_buffer_
@@ -140,11 +154,21 @@ private:
     // EX3 occupancy, counted into alu_stats at an unfrozen commit().
     Wire<bool> processed_this_cycle_;
 
-    // The arbiter's registered writeback stall, sampled once at the top of evaluate(); the
-    // walk advance and commit() read this sample.
+    // The arbiter's registered writeback stall, sampled once at the top of evaluate().
     Wire<bool> frozen_this_cycle_;
 
     Wire<RedirectRequest> next_redirect_;
+    // Branch and JOIN counts of a first-presentation resolve, added to stats_ at commit().
+    struct ResolveCounts {
+        uint32_t divergent_branches = 0;
+        uint32_t branch_predictions = 0;
+        uint32_t branch_mispredictions = 0;
+        uint32_t branch_flushes = 0;
+        uint32_t join_switches = 0;
+        uint32_t join_merges = 0;
+        uint32_t join_nops = 0;
+    };
+    Wire<ResolveCounts> resolve_counts_;
     // Test-only override; when set, evaluate() reads it into next_redirect_.
     std::optional<RedirectRequest> redirect_override_;  // test-only-override
 

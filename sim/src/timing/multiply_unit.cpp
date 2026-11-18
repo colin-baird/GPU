@@ -6,18 +6,7 @@ namespace gpu_sim {
 void MultiplyUnit::accept(const DispatchInput& input, uint64_t cycle) {
     // The pushed entry is visible to this cycle's evaluate() through pipeline_.next().
     PipelineEntry entry;
-    // A write to x0 reserved no writeback slot at issue, so it presents no result; an
-    // unscheduled result could collide with a scheduled one (count_fixed_with_result() <= 1).
-    const bool writes_back = input.decoded.has_rd && input.decoded.rd != 0;
-    entry.wb.valid = writes_back;
-    entry.wb.warp_id = input.warp_id;
-    entry.wb.values = input.trace.results;
-    entry.wb.source_unit = ExecUnit::MULTIPLY;
-    entry.wb.pc = input.pc;
-    entry.wb.raw_instruction = input.decoded.raw;
-    entry.wb.issue_cycle = cycle;
-    entry.wb.active_mask = input.trace.active_mask;
-    entry.wb.dest_reg = input.decoded.rd;
+    entry.wb = make_writeback_entry(input, ExecUnit::MULTIPLY, cycle);
     // The last lane-group enters the pipeline (drain_groups_ - 1) cycles after accept.
     entry.cycles_remaining = pipeline_stages_ + (drain_groups_ - 1);
     pipeline_.next_mut().push_back(entry);

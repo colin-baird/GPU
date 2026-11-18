@@ -145,15 +145,14 @@ RunStatus run_traced(SmTopHarness& machine, uint64_t max_cycles,
 
 int RtlBackend::run(const ProgramImage& image, SimConfig& config,
                     int argc, char* argv[]) {
-    rtl_backend::RtlRunOptions options;
+    RunOptions options;
     std::string issue_boundary_trace_path;
     // `--rtl-mem-delay` (rtl_backend::parse_rtl_mem_delay); 0 = derive.
     int mem_delay_override = 0;
     const auto extra_flag = [&](const std::string& arg) {
-        if (arg.substr(0, 23) == "--issue-boundary-trace=") {
-            // The perf_sim backend's flag and record format
-            // (trace_and_perf_counters.md §4.8), compared by tools/issue_stream_diff.py.
-            issue_boundary_trace_path = arg.substr(23);
+        // The perf_sim backend's flag and record format
+        // (trace_and_perf_counters.md §4.8), compared by tools/issue_stream_diff.py.
+        if (flag_value(arg, "--issue-boundary-trace=", issue_boundary_trace_path)) {
             return true;
         }
         return rtl_backend::parse_rtl_mem_delay(arg, mem_delay_override);
@@ -191,11 +190,6 @@ int RtlBackend::run(const ProgramImage& image, SimConfig& config,
     rtl_tb::RuntimeMode memory_model;
     memory_model.fixed.delay = fixed_delay;
     if (config.memory_backend == "dramsim3") {
-        if (config.dramsim3_config_path.empty()) {
-            std::cerr << "--memory-backend=dramsim3 requires a non-empty "
-                         "dramsim3_config_path\n";
-            return runner_exit::LOAD_CONFIG;
-        }
         memory_model.dram.config_path = config.dramsim3_config_path;
         memory_model.dram.output_dir = config.dramsim3_output_dir;
         memory_model.dram.dram_clock_mhz = config.dram_clock_mhz;

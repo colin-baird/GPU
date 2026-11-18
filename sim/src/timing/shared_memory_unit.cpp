@@ -7,6 +7,43 @@
 
 namespace gpu_sim {
 
+namespace {
+
+// key = bank ^ (lane mod banks) (§5.7).
+struct LaneDecode {
+    uint32_t word, bank, row, phase, key;
+};
+
+LaneDecode decode_lane(uint32_t lane, uint32_t addr, uint32_t num_banks) {
+    const uint32_t bank_mask = num_banks - 1;
+    const uint32_t row_shift = static_cast<uint32_t>(__builtin_ctz(num_banks));
+    const uint32_t word = addr >> 2;
+    const uint32_t bank = word & bank_mask;
+    return {word, bank, word >> row_shift, lane >> row_shift,
+            bank ^ (lane & bank_mask)};
+}
+
+// uniform() while each phase lies in one bank row.
+class PhaseRowFold {
+public:
+    void add(uint32_t phase, uint32_t row) {
+        if (seen_[phase]) {
+            uniform_ &= (row == row_[phase]);
+        } else {
+            seen_[phase] = true;
+            row_[phase] = row;
+        }
+    }
+    bool uniform() const { return uniform_; }
+
+private:
+    std::array<uint32_t, WARP_SIZE> row_{};
+    std::array<bool, WARP_SIZE> seen_{};
+    bool uniform_ = true;
+};
+
+}  // namespace
+
 uint32_t bank_conflict_degree(const std::array<uint32_t, WARP_SIZE>& addresses,
                               uint32_t num_banks, uint32_t active_mask) {
     // Each iteration serves one distinct word per bank, so the iteration
@@ -14,10 +51,8 @@ uint32_t bank_conflict_degree(const std::array<uint32_t, WARP_SIZE>& addresses,
     assert(num_banks > 0 && "bank_conflict_degree: num_banks must be > 0");
     assert((num_banks & (num_banks - 1)) == 0 &&
            "bank_conflict_degree: num_banks must be a power of two");
-    // A zero mask would never terminate the loop below.
     assert(active_mask != 0 &&
            "bank_conflict_degree: active_mask must be non-zero");
-    const uint32_t bank_mask = num_banks - 1;
     uint32_t remaining = active_mask;
     uint32_t cycles = 0;
     while (remaining != 0) {
@@ -28,11 +63,10 @@ uint32_t bank_conflict_degree(const std::array<uint32_t, WARP_SIZE>& addresses,
         // First pass: pick a leader per bank.
         for (uint32_t i = 0; i < WARP_SIZE; ++i) {
             if (!(remaining & (1u << i))) continue;
-            const uint32_t word = addresses[i] >> 2;
-            const uint32_t bank = word & bank_mask;
-            if (!bank_served[bank]) {
-                bank_served[bank] = true;
-                bank_word[bank] = word;
+            const LaneDecode d = decode_lane(i, addresses[i], num_banks);
+            if (!bank_served[d.bank]) {
+                bank_served[d.bank] = true;
+                bank_word[d.bank] = d.word;
                 serviced |= (1u << i);
             }
         }
@@ -41,9 +75,8 @@ uint32_t bank_conflict_degree(const std::array<uint32_t, WARP_SIZE>& addresses,
         for (uint32_t i = 0; i < WARP_SIZE; ++i) {
             if (!(remaining & (1u << i))) continue;
             if (serviced & (1u << i)) continue;
-            const uint32_t word = addresses[i] >> 2;
-            const uint32_t bank = word & bank_mask;
-            if (bank_served[bank] && bank_word[bank] == word) {
+            const LaneDecode d = decode_lane(i, addresses[i], num_banks);
+            if (bank_served[d.bank] && bank_word[d.bank] == d.word) {
                 serviced |= (1u << i);
             }
         }
@@ -61,55 +94,41 @@ Stats::SmemAccessPattern smem_access_pattern(
            "smem_access_pattern: num_banks must be a nonzero power of two");
     assert(active_mask != 0 &&
            "smem_access_pattern: active_mask must be non-zero");
-    const uint32_t bank_mask = num_banks - 1;
-    const uint32_t row_shift = static_cast<uint32_t>(__builtin_ctz(num_banks));
     // Every clause is per lane phase: lanes [p*banks, (p+1)*banks) are served
     // on cycle p (§5.7), so only an intra-phase collision costs cycles.
     // bank_word is indexed phase * banks + bank, within WARP_SIZE.
     std::array<uint32_t, WARP_SIZE> bank_word{};
     std::array<bool, WARP_SIZE> bank_claimed{};
-    // Per-phase row fold for the MULTI_ROW / SEG_BROADCAST split below.
-    std::array<uint32_t, WARP_SIZE> phase_row{};
-    std::array<bool, WARP_SIZE> phase_seen{};
+    PhaseRowFold rows;
     bool intra_phase_conflict = false;
-    bool phase_row_uniform = true;
     bool duplicate_words = false;
     bool first = true;
     uint32_t first_word = 0, first_key = 0;
     bool single_word = true, single_key = true;
     for (uint32_t i = 0; i < WARP_SIZE; ++i) {
         if (!(active_mask & (1u << i))) continue;
-        const uint32_t word = addresses[i] >> 2;
-        const uint32_t bank = word & bank_mask;
-        const uint32_t row = word >> row_shift;
-        const uint32_t phase = i >> row_shift;
-        const uint32_t key = bank ^ (i & bank_mask);
-        const uint32_t slot = phase * num_banks + bank;
+        const LaneDecode d = decode_lane(i, addresses[i], num_banks);
+        const uint32_t slot = d.phase * num_banks + d.bank;
         if (bank_claimed[slot]) {
-            if (bank_word[slot] != word) intra_phase_conflict = true;
-            duplicate_words |= (bank_word[slot] == word);
+            if (bank_word[slot] != d.word) intra_phase_conflict = true;
+            duplicate_words |= (bank_word[slot] == d.word);
         } else {
             bank_claimed[slot] = true;
-            bank_word[slot] = word;
+            bank_word[slot] = d.word;
         }
-        if (phase_seen[phase]) {
-            phase_row_uniform &= (row == phase_row[phase]);
-        } else {
-            phase_seen[phase] = true;
-            phase_row[phase] = row;
-        }
+        rows.add(d.phase, d.row);
         if (first) {
             first = false;
-            first_word = word;
-            first_key = key;
+            first_word = d.word;
+            first_key = d.key;
         } else {
-            single_word &= (word == first_word);
-            single_key &= (key == first_key);
+            single_word &= (d.word == first_word);
+            single_key &= (d.key == first_key);
         }
     }
     if (intra_phase_conflict) return P::CONFLICTED;
     if (single_word) return P::BROADCAST;
-    if (!phase_row_uniform) return P::MULTI_ROW;
+    if (!rows.uniform()) return P::MULTI_ROW;
     if (duplicate_words) return P::SEG_BROADCAST;
     if (single_key) return first_key == 0 ? P::IDENTITY : P::XOR_PERM;
     return P::ROW_PERM;
@@ -123,7 +142,6 @@ bool smem_fixed_mapping_fast_path(
     assert(active_mask != 0 &&
            "smem_fixed_mapping_fast_path: active_mask must be non-zero");
     const uint32_t bank_mask = num_banks - 1;
-    const uint32_t row_shift = static_cast<uint32_t>(__builtin_ctz(num_banks));
 
     // Disagreement masks against the first active lane, over every lane: the
     // controls are shared across phases (§5.7). Routable iff no bit disagrees
@@ -132,31 +150,21 @@ bool smem_fixed_mapping_fast_path(
     uint32_t first_t = 0, first_bank = 0;
     uint32_t t_disagree = 0, bank_disagree = 0;
     // Row uniformity is per phase: one shared row address per service cycle.
-    std::array<uint32_t, WARP_SIZE> phase_row{};
-    std::array<bool, WARP_SIZE> phase_seen{};
-    bool phase_row_uniform = true;
+    PhaseRowFold rows;
     for (uint32_t i = 0; i < WARP_SIZE; ++i) {
         if (!(active_mask & (1u << i))) continue;
-        const uint32_t word = addresses[i] >> 2;
-        const uint32_t bank = word & bank_mask;
-        const uint32_t row = word >> row_shift;
-        const uint32_t phase = i >> row_shift;
-        const uint32_t t = bank ^ (i & bank_mask);
+        const LaneDecode d = decode_lane(i, addresses[i], num_banks);
         if (first) {
             first = false;
-            first_t = t;
-            first_bank = bank;
+            first_t = d.key;
+            first_bank = d.bank;
         } else {
-            t_disagree |= (t ^ first_t);
-            bank_disagree |= (bank ^ first_bank);
+            t_disagree |= (d.key ^ first_t);
+            bank_disagree |= (d.bank ^ first_bank);
         }
-        if (phase_seen[phase]) {
-            phase_row_uniform &= (row == phase_row[phase]);
-        } else {
-            phase_seen[phase] = true;
-            phase_row[phase] = row;
-        }
+        rows.add(d.phase, d.row);
     }
+    const bool phase_row_uniform = rows.uniform();
     const bool routable = ((t_disagree & bank_disagree) & bank_mask) == 0;
     if (!routable) return false;
     // An all-XOR mapping is a bijection within each phase, and the write
@@ -227,57 +235,7 @@ void SharedMemoryUnit::evaluate() {
     head_armed_.set_next(!fifo_empty);
 
     if (busy_.next()) {
-        if (cycles_remaining_.next() > 0) {
-            cycles_remaining_.next_mut()--;
-        }
-        // Completion, once; a held result is already valid and just holds.
-        if (cycles_remaining_.next() == 0 && !result_buffer_.next().valid) {
-            const auto& entry = pending_entry_.next();
-            if (entry.trace.is_shared_load) {
-                // An x0 SHLD is dropped without presenting a writeback.
-                if (entry.dest_reg != 0) {
-                    WritebackEntry& wb = result_buffer_.next_mut();
-                    wb.valid = true;
-                    wb.warp_id = entry.warp_id;
-                    wb.dest_reg = entry.dest_reg;
-                    wb.values = entry.trace.results;
-                    wb.source_unit = ExecUnit::LDST;
-                    wb.pc = entry.trace.pc;
-                    wb.raw_instruction = entry.trace.decoded.raw;
-                    wb.issue_cycle = entry.issue_cycle;
-                    // For the arbiter's smem_writeback_preempt_cycles.
-                    wb.from_scratchpad = true;
-                    // Reserved-SHLD instrumentation (§4.3): the result
-                    // presents at the scheduler's committed logical cycle + 2.
-                    // Early means a freeze elapsed while this exempt unit kept
-                    // draining (§5.7); late means the reservation was missed.
-                    if (entry.smem_wb_deadline != 0 && scheduler_ != nullptr) {
-                        const uint64_t present =
-                            scheduler_->current_logical_cycle() + 2;
-                        if (present == entry.smem_wb_deadline) {
-                            stats_.smem_wb_reserved_hits++;
-                        } else if (present > entry.smem_wb_deadline) {
-                            stats_.smem_wb_reserved_late++;
-                        } else {
-                            stats_.smem_wb_reserved_early++;
-                        }
-                    }
-                } else {
-                    // Counted here exactly once: commit() is never gated, so
-                    // busy_ = false latches this cycle.
-                    stats_.loads_dropped_x0++;
-                    completions_total_.next_mut()++;
-                    busy_.set_next(false);
-                    pending_entry_.next_mut().valid = false;
-                }
-            } else {
-                // SHST: its last record lands one cycle after busy_ clears.
-                completions_total_.next_mut()++;
-                busy_.set_next(false);
-                pending_entry_.next_mut().valid = false;
-                store_landing_.set_next(1);
-            }
-        }
+        finish_service();
         return;
     }
 
@@ -292,13 +250,6 @@ void SharedMemoryUnit::evaluate() {
         return;
     }
 
-    // Copy-engine write-port gate (§5.7), the mirror image: a SHST head waits,
-    // and under single-port banks so does a SHLD.
-    const bool engine_holds_write_ports =
-        copy_engine_ != nullptr &&
-        (copy_engine_->current_smem_write_owned() ||
-         copy_engine_->next_smem_write_acquire());
-
     if (fifo_empty) {
         return;
     }
@@ -310,9 +261,79 @@ void SharedMemoryUnit::evaluate() {
         ldst_ != nullptr
             ? ldst_->current_shared_fifo_front()
             : shared_mem_fifo_->current_front();
-    if (streamer_holds_read_ports && front.trace.is_shared_load) {
+    if (pop_blocked(front, streamer_holds_read_ports)) {
         return;
     }
+    start_service(front, streamer_holds_read_ports);
+}
+
+void SharedMemoryUnit::finish_service() {
+    if (cycles_remaining_.next() > 0) {
+        cycles_remaining_.next_mut()--;
+    }
+    // Completion, once; a held result is already valid and just holds.
+    if (cycles_remaining_.next() != 0 || result_buffer_.next().valid) {
+        return;
+    }
+    const auto& entry = pending_entry_.next();
+    if (entry.trace.is_shared_load) {
+        // An x0 SHLD is dropped without presenting a writeback.
+        if (entry.dest_reg != 0) {
+            WritebackEntry& wb = result_buffer_.next_mut();
+            wb.valid = true;
+            wb.warp_id = entry.warp_id;
+            wb.dest_reg = entry.dest_reg;
+            wb.values = entry.trace.results;
+            wb.source_unit = ExecUnit::LDST;
+            wb.pc = entry.trace.pc;
+            wb.raw_instruction = entry.trace.decoded.raw;
+            wb.issue_cycle = entry.issue_cycle;
+            wb.active_mask = entry.trace.active_mask;
+            // For the arbiter's smem_writeback_preempt_cycles.
+            wb.from_scratchpad = true;
+            // Reserved-SHLD instrumentation (§4.3): the result
+            // presents at the scheduler's committed logical cycle + 2.
+            // Early means a freeze elapsed while this exempt unit kept
+            // draining (§5.7); late means the reservation was missed.
+            if (entry.smem_wb_deadline != 0 && scheduler_ != nullptr) {
+                const uint64_t present =
+                    scheduler_->current_logical_cycle() + 2;
+                if (present == entry.smem_wb_deadline) {
+                    stats_.smem_wb_reserved_hits++;
+                } else if (present > entry.smem_wb_deadline) {
+                    stats_.smem_wb_reserved_late++;
+                } else {
+                    stats_.smem_wb_reserved_early++;
+                }
+            }
+        } else {
+            // Counted here exactly once: commit() is never gated, so
+            // busy_ = false latches this cycle.
+            stats_.loads_dropped_x0++;
+            completions_total_.next_mut()++;
+            busy_.set_next(false);
+            pending_entry_.next_mut().valid = false;
+        }
+    } else {
+        // SHST: its last record lands one cycle after busy_ clears.
+        completions_total_.next_mut()++;
+        busy_.set_next(false);
+        pending_entry_.next_mut().valid = false;
+        store_landing_.set_next(1);
+    }
+}
+
+bool SharedMemoryUnit::pop_blocked(const AddrGenFIFOEntry& front,
+                                   bool streamer_holds_read_ports) {
+    if (streamer_holds_read_ports && front.trace.is_shared_load) {
+        return true;
+    }
+    // Copy-engine write-port gate (§5.7), the mirror image: a SHST head waits,
+    // and under single-port banks so does a SHLD.
+    const bool engine_holds_write_ports =
+        copy_engine_ != nullptr &&
+        (copy_engine_->current_smem_write_owned() ||
+         copy_engine_->next_smem_write_acquire());
     // The counter watches the SHST starvation residual the short ownership
     // windows bound (§5.7, spec Appendix B.3).
     if (engine_holds_write_ports &&
@@ -320,8 +341,13 @@ void SharedMemoryUnit::evaluate() {
         if (!front.trace.is_shared_load) {
             stats_.copy_write_port_blocked_shst_cycles++;
         }
-        return;
+        return true;
     }
+    return false;
+}
+
+void SharedMemoryUnit::start_service(const AddrGenFIFOEntry& front,
+                                     bool streamer_holds_read_ports) {
     if (shared_mem_fifo_ != nullptr) {
         shared_mem_fifo_->stage_pop();
     }
@@ -349,7 +375,13 @@ void SharedMemoryUnit::evaluate() {
         (fixed_fast ? service_phases : (2 * fixed_slow_words + 2)) + read_cut;
     const uint32_t occupancy = fixed_mapping_ ? fixed_service : degree;
     cycles_remaining_.set_next(bram_latency_cycles_ + occupancy);
+    count_pop(front, degree, fixed_fast, fixed_slow_words,
+              streamer_holds_read_ports);
+}
 
+void SharedMemoryUnit::count_pop(const AddrGenFIFOEntry& front, uint32_t degree,
+                                 bool fixed_fast, uint32_t fixed_slow_words,
+                                 bool streamer_holds_read_ports) {
     // Per-op stats, once at pop. The histogram index is degree - 1.
     if (front.trace.is_shared_load) {
         stats_.shared_mem_loads++;

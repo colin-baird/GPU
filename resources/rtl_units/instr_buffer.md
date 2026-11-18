@@ -24,9 +24,10 @@ unit. Sim mirror: `InstructionBuffer`
   forward). The committed pending plane, the scoreboard's clear port and the
   previous cycle's set port, each with the scoreboard's x0 discard (§7).
 - **Pre-read** (`pre_*`, from and to decode). `pre_take` is decode's
-  `fd_take`; `pre_warp` and the raw `rs1` / `rs2` / `rd` fields of the word
-  entering decode's rank address one read of `pending_q`, a cycle before the
-  push.
+  `fd_take`; `pre_warp` and the low `DEST_W-1` bits of the raw `rs1` / `rs2` /
+  `rd` fields of the word entering decode's rank address one read of
+  `pending_q`, at least a cycle before the push (more when decode holds the
+  entry).
 
 ## Schedule
 
@@ -47,20 +48,29 @@ unit. Sim mirror: `InstructionBuffer`
    `occ_q[w][k-1]` means "at least k entries". Checked against a reference
    FIFO model in `rtl/tb/instr_buffer/tb_instr_buffer.cpp`.
 2. **The head pair advances by one place on a pop.** What stood at `hd1` when
-   `hd_pop` pulsed stands at `hd0` next cycle. Checked by the issue-side TBs.
+   `hd_pop` pulsed (with no same-cycle flush of that warp) stands at `hd0`
+   next cycle. Checked on every cycle by `issue_tb::check_advance`
+   (`rtl/tb/issue_common/issue_tb_common.h`, the assertion the issue-side TBs
+   place on their own face drivers), applied to this unit in
+   `tb_instr_buffer.cpp`.
 3. **No entry is overwritten.** Flush beats push and pop for its warp; a pop
    and a push compose (pop first), so a warp at DEPTH-1 that pops and pushes
    stays at DEPTH-1; a push to a full warp with no same-cycle pop is dropped.
-   Decode's backpressure keeps the last case out of the machine.
-4. **Pending-bit contract.** During cycle t, `pend_q[w][k][f]` is
-   `(pending(t-1) & ~clr(t-1))` at register `entry.f`: the scoreboard's word
-   committed at t-1 with the clear of the t-1 → t edge applied and the set of
-   that edge left out. The issue stage ORs in `set_prev` itself, reproducing
-   the scoreboard's clear-then-set order (set wins). Checked against an
+   Decode's backpressure keeps the last case out of the machine. The flush and
+   pop-plus-push cases are checked by `tb_instr_buffer.cpp`'s flush and
+   compose arms; the dropped push is unchecked (the TB never presents it).
+4. **Pending-bit contract.** During cycle t, a valid slot's
+   `pend_q[w][k][f]` is `(pending(t-1) & ~clr(t-1))` at register `entry.f`:
+   the scoreboard's word committed at t-1 with the clear of the t-1 → t edge
+   applied and the set of that edge left out. The issue stage ORs in
+   `set_prev` itself, reproducing the scoreboard's clear-then-set order (set
+   wins). Checked on the valid head slots (`hd0`, `hd1`) against an
    independent scoreboard model in `rtl/tb/instr_buffer/tb_instr_buffer.cpp`,
-   which also checks the pre-read capture.
+   which also checks the pre-read capture; deeper slots are seen only once
+   shifted into the face.
 5. **An entry and its pending bits never separate.** Both take the same
-   three-way select.
+   three-way select. Covered by invariant 4's check, which compares the head
+   slots' bits against their own entries' fields every cycle.
 
 ### Why the pending-bit contract holds
 

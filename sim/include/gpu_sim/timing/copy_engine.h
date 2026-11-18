@@ -159,6 +159,12 @@ private:
     // Conflict-free write groups one row costs: ceil(L / write_group_bytes_),
     // at least 1 (§4.6.2).
     uint32_t compute_write_groups(uint32_t row_bytes) const;
+    void drain_response();
+    void step_write_grant(bool row_ready);
+    bool step_formatter();
+    void walk_rows();
+    void stage_row_ready();
+    void stage_util_flags();
 
     uint32_t fifo_depth_;      // config (copy_fifo_depth)
     uint32_t max_inflight_;    // config (copy_engine_max_inflight)

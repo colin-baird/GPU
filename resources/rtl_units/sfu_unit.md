@@ -34,7 +34,7 @@ model `SfuUnit` (`sim/src/timing/sfu_unit.cpp`).
   §4.7). High freezes this edge: every rank and delay line, the drain cursor,
   the table RAMs' read enable and the DSP `en`. The unit has no once-per-op
   side effects, so it needs no previous-edge-frozen dedup.
-- **Panic-drain occupancy** (§4.5): `dr_act_q || v0_q..v6_q || col_last_q ||
+- **Panic-drain occupancy** (§4.5): `dr_act_q || |v_q || col_last_q ||
   fx_valid_q || fxs_valid_q`; no busy port. A face-cycle op is still opcol's
   `dp_valid_q`. The shadow pipe stops at S6 yet covers S7: a non-final group
   in S7 has its successor in S6, and the final one is `col_last_q`.
@@ -48,8 +48,8 @@ four registered issue-path edges of the §4.7 offset table.
   qualified by the variant bit, loads the `op_*` rank, which holds for the
   whole drain. Group 0's operands load `sel_q`; groups 1..GROUPS-1 load the
   `sh_q` shift rank (position k holds group k+1); the sideband loads `cap_*`.
-- **Pre-select.** `sh_q` shifts toward position 0 on every unfrozen edge, so
-  group g is at position 0 during face+g and loads `sel_q` at its end.
+- **Pre-select.** `sh_q` shifts toward position 0 on every unfrozen edge but
+  the face's, so group g is at position 0 during face+g and loads `sel_q` at its end.
 - **Lane stages.** Group g is in stage Sk during face+1+g+k:
   S0 prep, S1 funnel, S2 address add in front of the table RAM's own address
   register, S3 table read register, S4 `rd_q` and the DSP operand map,
@@ -60,9 +60,10 @@ four registered issue-path edges of the §4.7 offset table.
 - **Collect.** A group lands at the end of its S7: it enters the top group
   position while the rank shifts one group down, so after GROUPS consecutive
   unfrozen landings group g is at lane-major position g. The shift enables
-  `col_en_x_q` are registered from `v6_q`, one replica per (group, lane).
-- **Present.** The last group lands at the end of face+GROUPS+7;
-  `fx_valid_q` presents during face+GROUPS+8 = face+`SFU_OCCUPANCY` = E+`issue_pkg::WB_OFF_SFU`.
+  `col_en_x_q` are registered from `v_q[6]`, one replica per (group, lane).
+- **Present.** The last group lands at the end of face+GROUPS+7; `fx_valid_q`
+  presents during face+GROUPS+8 = face+`SFU_OCCUPANCY` = E+`issue_pkg::WB_OFF_SFU`
+  at the default `NUM_LANES` (no guard ties the eight stages to `SFU_PIPE_DEPTH`).
 
 ## Invariants
 
@@ -78,22 +79,21 @@ four registered issue-path edges of the §4.7 offset table.
    descriptor reads the table through TABLE_BASE" (unloaded slot).
 2. **The image survives `rst_n`.** Neither the table copies nor the
    descriptor file has a reset port (§6.6). Unchecked in the unit TB.
-3. **A frozen edge moves nothing.** The table RAMs run at `OUTPUT_REG = 0`:
-   their one read register updates only on an accepted read, which the gated
-   `ren` controls; an output register would advance unconditionally. Checked:
-   `tb_sfu_unit` "the registered freeze shifts the schedule by exactly the
-   frozen count".
+3. **A frozen edge moves nothing** but the `ld_*` rank. The table RAMs run at
+   `OUTPUT_REG = 0`, whose one read register updates only on a read the gated
+   `ren` accepts; at `OUTPUT_REG = 1` the output stage follows the previous
+   edge's `ren` and would advance on the first frozen edge. Checked: `tb_sfu_unit`
+   "the registered freeze shifts the schedule by exactly the frozen count".
 4. **A TLOOKUP's derived constants are dead.** They reach the `op_*` rank
    unqualified; every consumer of a mask, bound or phase sits behind a class
    or arm flag the variant bit cleared. The shift planes are consumed
    unconditionally, but the index mask is cleared for a raw op, so the
    funnel's addend is zero, and the raw select discards the arithmetic result.
-   Checked: `tb_sfu_unit` TLOOKUP case.
-5. **`cap_*` is still the completing op's at the last group's S7.** The last
-   group's S7 is face+GROUPS+7 and the successor's face, the only writer of
-   `cap_*`, is no earlier than face+`SFU_OCCUPANCY`. So S7 reads `cap_*_q`
-   with no delay chain. Checked: `tb_sfu_unit` "back-to-back ops at the
-   minimum accept spacing".
+   Unchecked: the TLOOKUP case reads only never-loaded slot 0 (all zero).
+5. **`cap_*` is still the completing op's at the last group's S7**
+   (face+GROUPS+7): the successor's face, the only writer of `cap_*`, is no
+   earlier than face+`SFU_OCCUPANCY`, so S7 reads `cap_*_q` with no delay chain.
+   Checked: `tb_sfu_unit` "back-to-back ops at the minimum accept spacing".
 6. **Both writeback ranks are never valid together.** At the `SFU_OCCUPANCY`
    accept spacing a second completion cannot mature while a preempted one is
    held. A property of the occupancy, not of the writeback contract (the
@@ -133,9 +133,8 @@ the half-index one-hot into the index when e is odd; this matches the model's
 two-span split bit for bit, so there is no second datapath.
 
 **Interpolation and POST.** The DSP wrapper's sum of two products computes
-`slope*f16 + (2*base + 1)*2^15`, which is the model's
-`(base << 16) + slope*f16 + 2^15`, so the interpolant is the slice
-`p[33:16]`. The slice is exact because the accumulator fits 34 signed bits
+`slope*f16 + (2*base + 1)*2^15`, the model's `(base << 16) + slope*f16 + 2^15`,
+so the interpolant is the slice `p[33:16]`. The slice is exact because the accumulator fits 34 signed bits
 for every table entry (|slope*f16| < 2^31, |(2*base + 1)*2^15| < 2^32), so
 `p[36:34]` are sign copies and `acc >> 16` fits the 18-bit interpolant.
 Every POST shift is the interpolant pre-scaled by 2^15 shifted right by R (e for SHR_E, e >> 1 for SHR_E_HALF, min(i, 18) + 15 for SHR_I).
@@ -143,18 +142,19 @@ Rounding uses `(v + 2^(R-1)) >> R == (v >> R) + v[R-1]`, so the round bit
 rides the shared adder's carry-in. The SHR_I clamp at 18 is exact: an 18-bit
 interpolant shifted right by 18 or more rounds to zero for both signs.
 
-**Write-time descriptor decode.** Every per-op constant except the variant
-qualification is a function of the descriptor word alone, so it is decoded
-once at the load face and the file stores the decoded record (`PD_W` bits).
-DSEL is then a mux and an AND. The fraction mask, index mask and domain bound
-are thermometers written as one constant compare per bit, exact over each
-width's full range. The `ld_*` rank keeps the decode off the store's fan-out.
+**Write-time descriptor decode.** The per-op constants are functions of the
+descriptor word alone, so they are decoded once at the load face and the file
+stores the decoded record (`sfu_desc_t`, `PD_W` bits). DSEL is then a mux and an AND, plus
+the shift-amount planes (below); `isat_hi` and `i18_thr` are derived after
+the op rank (invariant 1). The fraction mask, index mask and domain bound are
+thermometers written as one constant compare per bit, exact over each width's
+full range. The `ld_*` rank keeps the decode off the store's fan-out.
 
-**The shift-amount select.** The lane neither encodes e nor adds it. The
-prefix one-hot is exactly one-hot (u == 0 folds into bit 0, the index the
-model reports for it), and amount bit j is one AND-OR of that one-hot
-against a registered 32-bit plane whose bit k is bit j of the amount at
-leading-one position k. With delta bit k of plane j = "bit j of shb + k
+**The shift-amount select.** For the funnel amount the lane neither encodes e
+nor adds it. The prefix one-hot is exactly one-hot (u == 0 folds into bit 0,
+the index the model reports for it), and amount bit j is one AND-OR of that
+one-hot against a registered 32-bit plane whose bit k is bit j of the amount
+at leading-one position k. With delta bit k of plane j = "bit j of shb + k
 differs from shb[j]" = k[j] XOR the carry out of the low j bits of shb + k,
 the plane is `{32{shb[j]}} ^ (clz ? delta[j] : 0)`; a non-CLZ op's plane is
 `{32{shb[j]}}`. A constant XOR of the plane is a constant XOR of the reduce,
@@ -188,13 +188,13 @@ unreachable, and the integer part cannot exceed 15.
 nothing reads R before S6, so S0 registers the ingredients, S1 selects, and R
 rides a delay line one stage shallower than the S0 sideband to reach S6.
 
-**The arm select at S6.** Every symmetry fixup and POST arm is an add, so S7
-is one shared 32-bit adder. Every non-shift arm's operands are functions of
-S6 data, so S6 selects them and the rank carries one (a, b, carry) triple and
-the NORM_PACK word. S7's select is a flat OR over arms, and moving a subset
-of that OR across the register is exact for any arm combination.
+**The arm select at S6.** Every symmetry fixup and every POST arm but
+NORM_PACK (an OR) is an add, so S7 is one shared 32-bit adder. Every non-shift
+arm's operands are functions of S6 data, so S6 selects them and the rank
+carries one (a, b, carry) triple and the NORM_PACK word. S7's select is a flat
+OR over arms; moving a subset of it across the register is exact for any mix.
 
-**The skid rank.** The stall is registered, so a due result preempted by the
-LDST port is frozen one edge late, when `fx_*_q` may already hold its
+**The skid rank.** The stall is registered, so a due result preempted by an
+LDST-typed source is frozen one edge late, when `fx_*_q` may already hold its
 successor. The skid copies the result rank on every unfrozen edge, so on the
 frozen cycle it holds the preempted entry.

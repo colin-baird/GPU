@@ -21,7 +21,7 @@ using rtl_harness::ClRunStatus;
 // parsing, identical for both elaborated SM counts.
 template <typename Harness>
 int run_machine(const ProgramImage& image, SimConfig& config,
-                const rtl_backend::RtlRunOptions& options) {
+                const RunOptions& options) {
     if (const int refused = rtl_backend::refuse_elaboration_mismatch<Harness>(config)) {
         return refused;
     }
@@ -77,7 +77,7 @@ int run_machine(const ProgramImage& image, SimConfig& config,
 } // namespace
 
 int RtlClBackend::run(const ProgramImage& image, SimConfig& config, int argc, char* argv[]) {
-    rtl_backend::RtlRunOptions options;
+    RunOptions options;
     if (!rtl_backend::parse_rtl_run_options(argc, argv, config, options)) {
         return runner_exit::LOAD_CONFIG;
     }

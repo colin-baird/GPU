@@ -17,6 +17,15 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 > **Reading `SYNTH-PENDING` entries.** The RTL fit gate is Vivado on the synthesis worker (`rtl/CLAUDE.md` tier 2); a new entry names the Vivado probe that will clear it. Entries written before 2026-11-16 name Quartus jobs on the Cyclone V, a flow that is now shelved: **those jobs are not owed.** Read such an entry as "this change has no fit result on the F2 gate yet"; the next harvested Vivado probe that contains the changed unit (its own, or the whole-SM / `soc_top` / `cl_core` probe) clears it, and the entry's targeted-test half stands as written.
 
+### RTL source clean-up of 2026-11-17: the restructured units have no Vivado fit — SYNTH-PENDING
+
+- **Date:** 2026-11-17
+- **Commit:** (this change)
+- **What changed:** behaviour-preserving source restructuring in `warp_scheduler`, `sfu_unit`, `alu_unit`, `multiply_unit`, `reconv_stack`, `decode_unit`, `instr_buffer`, `opcol`, `copy_engine`, `tensor_array`, `issue_cluster`, `cl_core`, `soc_csr` and `host_data_bridge`: sideband registers as vectors or packed structs, hand-written tables as constant functions, named constants, declaration order, and new elaboration guards. No port, schedule or storage change; `cl_core` and `soc_csr` gain a `RST_HOLD_CYCLES` parameter whose default is the previous constant.
+- **Covered now:** each unit proven equivalent to its form at `c2994762` with `tools/rtl_equiv.sh` (Yosys, over all states, memories black-boxed in the clusters), and by tier 1.
+- **Why untested:** Yosys equivalence is not a Vivado netlist comparison; regrouped registers and re-expressed logic can synthesise differently. The next `sm_top` and `cl_core` Vivado probes cover every changed unit.
+- **Test priority:** low.
+
 ### Fused-epilog narrow-M matmul builds: the live-row bound has no matmul-level test
 
 - **Date:** 2026-10-22
@@ -630,7 +639,7 @@ Changes that passed regression but have not yet received targeted test coverage.
 ### Issue-time instruction-mix counters (`issued_by_type` and the three sub-histograms)
 - **Date:** 2026-08-02
 - **Commit:** (this change)
-- **What changed:** `Stats` gains `issued_by_type` (32 bins) plus `issued_alu_r_ops` / `issued_alu_i_ops` / `issued_mem_ops` / `issued_muldiv_ops`, binned by `WarpScheduler::count_issue_mix()` on every path that increments `total_instructions_issued` (the shared `issue_consumed()` tail, which now takes the decoded instruction, and the dispatched-issue path). Reporting in `Stats::report()` and the JSON emitter; `GPU_SIM_MIX_DUMP=1` adds a per-launch stderr dump in `run_launch()`.
+- **What changed:** `Stats` gains `issued_by_type` (32 bins) plus `issued_alu_r_ops` / `issued_alu_i_ops` / `issued_mem_ops` / `issued_muldiv_ops`, binned by `WarpScheduler::count_issue_mix()` on every path that increments `total_instructions_issued` (`consume_at_issue()`, which handles every issue-consumed instruction, and the dispatched-issue path). Reporting in `Stats::report()` and the JSON emitter; `GPU_SIM_MIX_DUMP=1` adds a per-launch stderr dump in `run_launch()`.
 - **Why untested:** deferred. Observation-only — no `Reg`, no issue decision, no timing path is touched, and the existing scheduler suite already pins `total_instructions_issued` on every issue-consumed arm. The obvious targeted test is the invariant `sum(issued_by_type) == total_instructions_issued` across a mixed-opcode program, plus one case per issue-consumed arm (BARRIER / TWAIT / CPWAIT / TMEMBASE / INVALID / EBREAK) confirming its bin advances.
 - **Test priority:** medium
 

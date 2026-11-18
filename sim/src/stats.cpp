@@ -1,4 +1,5 @@
 #include "gpu_sim/stats.h"
+#include <initializer_list>
 #include <iomanip>
 #include <sstream>
 
@@ -35,14 +36,106 @@ static_assert(sizeof(kMulDivOpNames) / sizeof(kMulDivOpNames[0])
                   == Stats::kNumMulDivOps,
               "mul/div-op name table out of step with MulDivOp");
 
+// A scalar counter with its text label or JSON key.
+struct Field {
+    const char* name;
+    uint64_t Stats::*member;
+    const char* suffix = "";
+};
+
+#define STATS_FIELD(m) Field{#m, &Stats::m}
+
+struct WarpCounter {
+    const char* json_key;
+    const char* text_label;
+    std::array<uint64_t, MAX_WARPS> Stats::*member;
+};
+
+const WarpCounter kWarpCounters[] = {
+    {"warp_instructions", "issued", &Stats::warp_instructions},
+    {"warp_cycles_active", "active_cycles", &Stats::warp_cycles_active},
+    {"warp_stall_scoreboard", "stall_scoreboard", &Stats::warp_stall_scoreboard},
+    {"warp_stall_buffer_empty", "stall_buffer_empty", &Stats::warp_stall_buffer_empty},
+    {"warp_stall_branch_shadow", "stall_branch_shadow", &Stats::warp_stall_branch_shadow},
+    {"warp_stall_unit_busy", "stall_unit_busy", &Stats::warp_stall_unit_busy},
+    {"warp_stall_barrier", "stall_barrier", &Stats::warp_stall_barrier},
+    {"warp_stall_gbarrier", "stall_gbarrier", &Stats::warp_stall_gbarrier},
+};
+
+void print_fields(std::ostream& out, const Stats& s, std::initializer_list<Field> fields) {
+    for (const Field& f : fields) out << f.name << s.*f.member << f.suffix << "\n";
+}
+
+template <size_t N>
+uint64_t total(const std::array<uint64_t, N>& bins) {
+    uint64_t sum = 0;
+    for (uint64_t c : bins) sum += c;
+    return sum;
+}
+
+template <size_t N>
+void print_bins(std::ostream& out, const std::array<uint64_t, N>& bins, const char* prefix,
+                uint32_t base, const char* infix) {
+    for (uint32_t n = 0; n < N; ++n) {
+        if (bins[n] == 0) continue;
+        out << prefix << std::setw(2) << (n + base) << infix << bins[n] << "\n";
+    }
+}
+
+// Writes one flat JSON object, a member per line.
+class JsonObject {
+public:
+    explicit JsonObject(std::ostream& out) : out_(out) { out_ << "{\n"; }
+
+    std::ostream& key(const char* name, const char* suffix = "") {
+        out_ << (first_ ? "" : ",\n") << "  \"" << name << suffix << "\": ";
+        first_ = false;
+        return out_;
+    }
+
+    void scalars(const Stats& s, std::initializer_list<Field> fields) {
+        for (const Field& f : fields) key(f.name) << s.*f.member;
+    }
+
+    void array(const char* name, const uint64_t* values, size_t count) {
+        key(name) << "[";
+        for (size_t i = 0; i < count; ++i) out_ << (i > 0 ? ", " : "") << values[i];
+        out_ << "]";
+    }
+
+    template <size_t N>
+    void array(const char* name, const std::array<uint64_t, N>& values) {
+        array(name, values.data(), N);
+    }
+
+    void mix(const char* name, const uint64_t* bins, const char* const* names, size_t count) {
+        key(name) << "{";
+        bool first = true;
+        for (size_t i = 0; i < count; ++i) {
+            if (bins[i] == 0) continue;
+            out_ << (first ? "" : ", ") << "\"" << names[i] << "\": " << bins[i];
+            first = false;
+        }
+        out_ << "}";
+    }
+
+    void close() { out_ << "\n}\n"; }
+
+private:
+    std::ostream& out_;
+    bool first_ = true;
+};
+
 } // namespace
 
 void Stats::report(std::ostream& out, uint32_t num_warps) const {
     out << "=== GPU Simulator Statistics ===\n\n";
 
     out << "--- Global ---\n";
-    out << "Total cycles:              " << total_cycles << "\n";
-    out << "Total instructions issued: " << total_instructions_issued << "\n";
+    print_fields(out, *this, {
+        {"Total cycles:              ", &Stats::total_cycles},
+        {"Total instructions issued: ", &Stats::total_instructions_issued},
+    });
     if (total_cycles > 0) {
         out << "IPC:                       " << std::fixed << std::setprecision(3)
             << static_cast<double>(total_instructions_issued) / static_cast<double>(total_cycles) << "\n";
@@ -54,83 +147,73 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
 
     out << "--- Per-Warp ---\n";
     for (uint32_t w = 0; w < num_warps; ++w) {
-        out << "Warp " << w << ": issued=" << warp_instructions[w]
-            << " active_cycles=" << warp_cycles_active[w]
-            << " stall_scoreboard=" << warp_stall_scoreboard[w]
-            << " stall_buffer_empty=" << warp_stall_buffer_empty[w]
-            << " stall_branch_shadow=" << warp_stall_branch_shadow[w]
-            << " stall_unit_busy=" << warp_stall_unit_busy[w]
-            << " stall_barrier=" << warp_stall_barrier[w]
-            << " stall_gbarrier=" << warp_stall_gbarrier[w] << "\n";
+        out << "Warp " << w << ":";
+        for (const WarpCounter& c : kWarpCounters) {
+            out << " " << c.text_label << "=" << (this->*c.member)[w];
+        }
+        out << "\n";
     }
     out << "\n";
 
     out << "--- Pipeline ---\n";
-    out << "Fetch skips:               " << fetch_skip_count << "\n";
-    out << "  Backpressure:            " << fetch_skip_backpressure << "\n";
-    out << "  All buffers full:        " << fetch_skip_all_full << "\n";
-    out << "Fetch doomed words:        " << fetch_doomed_words << "\n";
-    out << "Fetch squashed words:      " << fetch_squashed_words << "\n";
-    out << "Scheduler idle cycles:     " << scheduler_idle_cycles << "\n";
-    out << "  Frontend stall:          " << scheduler_frontend_stall_cycles << "\n";
-    out << "  Backend stall:           " << scheduler_stall_backend_cycles << "\n";
-    {
-        uint64_t unit_busy_total = 0;
-        uint64_t wb_contention_total = 0;
-        for (size_t u = 0; u < scheduler_unit_busy_stall_cycles.size(); ++u) {
-            unit_busy_total += scheduler_unit_busy_stall_cycles[u];
-            wb_contention_total += scheduler_writeback_contention_stall_cycles[u];
-        }
-        out << "  Unit-busy stall:         " << unit_busy_total << "\n";
-        out << "  Writeback-contention:    " << wb_contention_total << "\n";
-        out << "  LDST FIFO-full stall:    " << scheduler_ldst_fifo_full_stall_cycles << "\n";
-        out << "  LSU-outstanding stall:   " << scheduler_lsu_outstanding_stall_cycles << "\n";
-        out << "  Tensor FIFO-full stall:  " << tensor_fifo_full_stall_cycles << "\n";
-        out << "  TWAIT stall:             " << twait_stall_cycles << "\n";
-        out << "  Copy FIFO-full stall:    " << copy_fifo_full_stall_cycles << "\n";
-        out << "  CPWAIT stall:            " << cpwait_stall_cycles << "\n";
-    }
-    out << "Barrier arrivals:          " << barrier_arrivals << "\n";
-    out << "Barrier releases:          " << barrier_releases << "\n";
-    out << "Grid-barrier arrivals:     " << gbarrier_arrivals << "\n";
-    out << "Grid-barrier releases:     " << gbarrier_releases << "\n";
-    out << "Grid-barrier parked cycles: " << gbarrier_parked_cycles << "\n";
-    out << "Grid-barrier ready wait:   " << gbarrier_ready_wait_cycles << "\n";
-    out << "Operand collector busy:    " << operand_collector_busy_cycles << "\n";
-    out << "Branch predictions:        " << branch_predictions << "\n";
-    out << "Branch mispredictions:     " << branch_mispredictions << "\n";
-    out << "Branch flushes:            " << branch_flushes << "\n";
+    print_fields(out, *this, {
+        {"Fetch skips:               ", &Stats::fetch_skip_count},
+        {"  Backpressure:            ", &Stats::fetch_skip_backpressure},
+        {"  All buffers full:        ", &Stats::fetch_skip_all_full},
+        {"Fetch doomed words:        ", &Stats::fetch_doomed_words},
+        {"Fetch squashed words:      ", &Stats::fetch_squashed_words},
+        {"Scheduler idle cycles:     ", &Stats::scheduler_idle_cycles},
+        {"  Frontend stall:          ", &Stats::scheduler_frontend_stall_cycles},
+        {"  Backend stall:           ", &Stats::scheduler_stall_backend_cycles},
+    });
+    out << "  Unit-busy stall:         " << total(scheduler_unit_busy_stall_cycles) << "\n";
+    out << "  Writeback-contention:    "
+        << total(scheduler_writeback_contention_stall_cycles) << "\n";
+    print_fields(out, *this, {
+        {"  LDST FIFO-full stall:    ", &Stats::scheduler_ldst_fifo_full_stall_cycles},
+        {"  LSU-outstanding stall:   ", &Stats::scheduler_lsu_outstanding_stall_cycles},
+        {"  Tensor FIFO-full stall:  ", &Stats::tensor_fifo_full_stall_cycles},
+        {"  TWAIT stall:             ", &Stats::twait_stall_cycles},
+        {"  Copy FIFO-full stall:    ", &Stats::copy_fifo_full_stall_cycles},
+        {"  CPWAIT stall:            ", &Stats::cpwait_stall_cycles},
+        {"Barrier arrivals:          ", &Stats::barrier_arrivals},
+        {"Barrier releases:          ", &Stats::barrier_releases},
+        {"Grid-barrier arrivals:     ", &Stats::gbarrier_arrivals},
+        {"Grid-barrier releases:     ", &Stats::gbarrier_releases},
+        {"Grid-barrier parked cycles: ", &Stats::gbarrier_parked_cycles},
+        {"Grid-barrier ready wait:   ", &Stats::gbarrier_ready_wait_cycles},
+        {"Operand collector busy:    ", &Stats::operand_collector_busy_cycles},
+        {"Branch predictions:        ", &Stats::branch_predictions},
+        {"Branch mispredictions:     ", &Stats::branch_mispredictions},
+        {"Branch flushes:            ", &Stats::branch_flushes},
+    });
     out << "\n";
 
     out << "--- Warp Divergence ---\n";
-    out << "SETRPC issued:              " << setrpc_issued << "\n";
-    out << "Divergent branches:         " << divergent_branches << "\n";
-    out << "JOIN switches:               " << join_switches << "\n";
-    out << "JOIN merges:                 " << join_merges << "\n";
-    out << "JOIN no-ops:                 " << join_nops << "\n";
-    out << "Reconvergence stack peak:    " << divergence_stack_peak << "\n";
+    print_fields(out, *this, {
+        {"SETRPC issued:              ", &Stats::setrpc_issued},
+        {"Divergent branches:         ", &Stats::divergent_branches},
+        {"JOIN switches:               ", &Stats::join_switches},
+        {"JOIN merges:                 ", &Stats::join_merges},
+        {"JOIN no-ops:                 ", &Stats::join_nops},
+        {"Reconvergence stack peak:    ", &Stats::divergence_stack_peak},
+    });
     out << "\n";
 
     out << "--- Execution Units ---\n";
-    auto print_unit = [&](const char* name, const UnitStats& s) {
-        out << name << ": busy=" << s.busy_cycles << " instructions=" << s.instructions;
+    auto print_unit = [&](const char* name, uint64_t busy, uint64_t instructions) {
+        out << name << ": busy=" << busy << " instructions=" << instructions;
         if (total_cycles > 0) {
             out << " utilization=" << std::fixed << std::setprecision(1)
-                << (100.0 * s.busy_cycles / total_cycles) << "%";
+                << (100.0 * busy / total_cycles) << "%";
         }
         out << "\n";
     };
-    print_unit("ALU    ", alu_stats);
-    print_unit("MUL    ", mul_stats);
-    print_unit("DIV    ", div_stats);
-    print_unit("LD/ST  ", ldst_stats);
-    out << "SFU    : busy=" << sfu_stats.busy_cycles
-        << " instructions=" << sfu_stats.instructions;
-    if (total_cycles > 0) {
-        out << " utilization=" << std::fixed << std::setprecision(1)
-            << (100.0 * sfu_stats.busy_cycles / total_cycles) << "%";
-    }
-    out << "\n";
+    print_unit("ALU    ", alu_stats.busy_cycles, alu_stats.instructions);
+    print_unit("MUL    ", mul_stats.busy_cycles, mul_stats.instructions);
+    print_unit("DIV    ", div_stats.busy_cycles, div_stats.instructions);
+    print_unit("LD/ST  ", ldst_stats.busy_cycles, ldst_stats.instructions);
+    print_unit("SFU    ", sfu_stats.busy_cycles, sfu_stats.instructions);
     for (uint32_t f = 0; f < sfu_stats.func_instructions.size(); ++f) {
         if (sfu_stats.func_instructions[f] == 0) continue;
         out << "  fn " << std::setw(2) << f << ":                 "
@@ -178,112 +261,91 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
     }
 
     out << "--- Memory System ---\n";
-    uint64_t total_accesses = cache_hits + cache_misses;
-    out << "Cache hits:                " << cache_hits << "\n";
-    out << "Cache misses:              " << cache_misses << "\n";
+    print_fields(out, *this, {
+        {"Cache hits:                ", &Stats::cache_hits},
+        {"Cache misses:              ", &Stats::cache_misses},
+    });
+    const uint64_t total_accesses = cache_hits + cache_misses;
     if (total_accesses > 0) {
         out << "Hit rate:                  " << std::fixed << std::setprecision(1)
             << (100.0 * cache_hits / total_accesses) << "%\n";
     }
     out << "Load hits/misses:          " << load_hits << "/" << load_misses << "\n";
     out << "Store hits/misses:         " << store_hits << "/" << store_misses << "\n";
-    out << "MSHR stall cycles:         " << mshr_stall_cycles << "\n";
-    out << "Write buffer stall cycles: " << write_buffer_stall_cycles << "\n";
-    out << "Total line requests:       " << total_line_requests << "\n";
-    {
-        uint64_t total_accesses_hist = 0;
-        for (uint64_t c : unique_lines_histogram) total_accesses_hist += c;
-        out << "Unique lines/access:       " << total_accesses_hist << " accesses\n";
-        for (uint32_t n = 0; n < WARP_SIZE; ++n) {
-            if (unique_lines_histogram[n] == 0) continue;
-            out << "  " << std::setw(2) << (n + 1) << " line(s):              "
-                << unique_lines_histogram[n] << "\n";
-        }
-    }
-    out << "External memory reads:     " << external_memory_reads << "\n";
-    out << "External memory writes:    " << external_memory_writes << "\n";
+    print_fields(out, *this, {
+        {"MSHR stall cycles:         ", &Stats::mshr_stall_cycles},
+        {"Write buffer stall cycles: ", &Stats::write_buffer_stall_cycles},
+        {"Total line requests:       ", &Stats::total_line_requests},
+    });
+    out << "Unique lines/access:       " << total(unique_lines_histogram) << " accesses\n";
+    print_bins(out, unique_lines_histogram, "  ", 1, " line(s):              ");
+    print_fields(out, *this, {
+        {"External memory reads:     ", &Stats::external_memory_reads},
+        {"External memory writes:    ", &Stats::external_memory_writes},
+    });
     if (external_read_latency_count > 0) {
         out << "Avg external read latency: " << std::fixed << std::setprecision(1)
             << static_cast<double>(external_read_latency_total) /
                    static_cast<double>(external_read_latency_count)
             << " cycles (" << external_read_latency_count << " samples)\n";
     }
-    out << "Gather buffer stall:       " << gather_buffer_stall_cycles << "\n";
-    out << "Gather buffer port conf.:  " << gather_buffer_port_conflict_cycles << "\n";
+    print_fields(out, *this, {
+        {"Gather buffer stall:       ", &Stats::gather_buffer_stall_cycles},
+        {"Gather buffer port conf.:  ", &Stats::gather_buffer_port_conflict_cycles},
+    });
     if (ideal_ldst_ops > 0) {
         out << "Ideal LSU achieved lat.:   "
             << static_cast<double>(ideal_ldst_latency_total) /
                    static_cast<double>(ideal_ldst_ops)
             << " cycles (" << ideal_ldst_ops << " ops)\n";
     }
-    out << "Loads dropped (x0 dest):   " << loads_dropped_x0 << "\n";
-    out << "MSHR merged loads:         " << mshr_merged_loads << "\n";
-    out << "MSHR merged stores:        " << mshr_merged_stores << "\n";
-    out << "Line pin stall cycles:     " << line_pin_stall_cycles << "\n";
-    out << "Secondary drain cycles:    " << secondary_drain_cycles << "\n";
-    out << "Fill conflict retry cycles:" << fill_conflict_retry_cycles << "\n";
-    out << "Write buffer port conflict cycles:" << write_buffer_port_conflict_cycles << "\n";
-    out << "Write-around store misses: " << write_around_store_misses << "\n";
-    out << "Resident chained accesses: " << resident_chained_accesses << "\n";
-    out << "Record read hold cycles:   " << record_read_hold_cycles << "\n";
-    out << "Chain close retry cycles:  " << chain_close_retry_cycles << "\n";
-    out << "Read screen hold cycles:   " << read_screen_hold_cycles << "\n";
-    out << "Port order hold cycles:    " << external_read_order_hold_cycles << "\n";
-    {
-        uint64_t hbm_accesses = 0;
-        for (uint32_t pc = 0; pc < 32; ++pc) hbm_accesses += hbm_pc_reads[pc] + hbm_pc_writes[pc];
-        if (hbm_accesses > 0) {
-            out << "HBM bridge stall cycles:   " << hbm_bridge_stall_cycles
-                << " (RAW hold " << hbm_bridge_raw_hold_cycles << ")\n";
-            out << "HBM non-local accesses:    " << hbm_nonlocal_accesses << "\n";
-            out << "HBM lateral stall ticks:   " << hbm_lateral_stall_ticks << "\n";
-            for (uint32_t pc = 0; pc < 32; ++pc) {
-                if (hbm_pc_reads[pc] == 0 && hbm_pc_writes[pc] == 0) continue;
-                out << "  HBM PC " << std::setw(2) << pc << ":              reads=" << hbm_pc_reads[pc]
-                    << " writes=" << hbm_pc_writes[pc] << " beats=" << hbm_pc_beats[pc] << "\n";
-            }
+    print_fields(out, *this, {
+        {"Loads dropped (x0 dest):   ", &Stats::loads_dropped_x0},
+        {"MSHR merged loads:         ", &Stats::mshr_merged_loads},
+        {"MSHR merged stores:        ", &Stats::mshr_merged_stores},
+        {"Line pin stall cycles:     ", &Stats::line_pin_stall_cycles},
+        {"Secondary drain cycles:    ", &Stats::secondary_drain_cycles},
+        {"Fill conflict retry cycles:", &Stats::fill_conflict_retry_cycles},
+        {"Write buffer port conflict cycles:", &Stats::write_buffer_port_conflict_cycles},
+        {"Write-around store misses: ", &Stats::write_around_store_misses},
+        {"Resident chained accesses: ", &Stats::resident_chained_accesses},
+        {"Record read hold cycles:   ", &Stats::record_read_hold_cycles},
+        {"Chain close retry cycles:  ", &Stats::chain_close_retry_cycles},
+        {"Read screen hold cycles:   ", &Stats::read_screen_hold_cycles},
+        {"Port order hold cycles:    ", &Stats::external_read_order_hold_cycles},
+    });
+    if (total(hbm_pc_reads) + total(hbm_pc_writes) > 0) {
+        out << "HBM bridge stall cycles:   " << hbm_bridge_stall_cycles
+            << " (RAW hold " << hbm_bridge_raw_hold_cycles << ")\n";
+        out << "HBM non-local accesses:    " << hbm_nonlocal_accesses << "\n";
+        out << "HBM lateral stall ticks:   " << hbm_lateral_stall_ticks << "\n";
+        for (uint32_t pc = 0; pc < 32; ++pc) {
+            if (hbm_pc_reads[pc] == 0 && hbm_pc_writes[pc] == 0) continue;
+            out << "  HBM PC " << std::setw(2) << pc << ":              reads=" << hbm_pc_reads[pc]
+                << " writes=" << hbm_pc_writes[pc] << " beats=" << hbm_pc_beats[pc] << "\n";
         }
     }
-    out << "Line port busy cycles:     " << line_port_busy_cycles << "\n";
-    out << "Line port wait (fill):     " << line_port_wait_fill_cycles << "\n";
-    out << "Line port wait (drain):    " << line_port_wait_drain_cycles << "\n";
-    out << "Line port wait (cmd):      " << line_port_wait_cmd_cycles << "\n";
-    out << "L1 bank beats (quarter):   " << l1_bank_beats_quarter << "\n";
-    out << "L1 bank beats (interleave):" << l1_bank_beats_interleaved << "\n";
-    {
-        auto print_bank_hist = [&out](const char* label,
-                                      const std::array<uint64_t, 8>& hist) {
-            uint64_t total = 0;
-            for (uint64_t c : hist) total += c;
-            if (total == 0) return;
-            out << label << "\n";
-            for (uint32_t n = 0; n < hist.size(); ++n) {
-                if (hist[n] == 0) continue;
-                out << "  " << std::setw(2) << (n + 1) << " beat(s):              "
-                    << hist[n] << "\n";
-            }
-        };
-        print_bank_hist("Bank beats/request (quarter):", l1_bank_beats_histogram_quarter);
-        print_bank_hist("Bank beats/request (interleaved):", l1_bank_beats_histogram_interleaved);
-    }
-    out << "L1 phased beats (quarter): " << l1_fixed_phase_beats_quarter << "\n";
-    out << "L1 phased beats (intrlvd): " << l1_fixed_phase_beats_interleaved << "\n";
-    {
-        auto print_phase_hist = [&out](const char* label,
-                                       const std::array<uint64_t, 13>& hist) {
-            uint64_t total = 0;
-            for (uint64_t c : hist) total += c;
-            if (total == 0) return;
-            out << label << "\n";
-            for (uint32_t n = 0; n < hist.size(); ++n) {
-                if (hist[n] == 0) continue;
-                out << "  " << std::setw(2) << (n + 4) << " beat(s):              "
-                    << hist[n] << "\n";
-            }
-        };
-        print_phase_hist("Phased beats/request (quarter):", l1_fixed_phase_histogram_quarter);
-        print_phase_hist("Phased beats/request (interleaved):", l1_fixed_phase_histogram_interleaved);
-    }
+    print_fields(out, *this, {
+        {"Line port busy cycles:     ", &Stats::line_port_busy_cycles},
+        {"Line port wait (fill):     ", &Stats::line_port_wait_fill_cycles},
+        {"Line port wait (drain):    ", &Stats::line_port_wait_drain_cycles},
+        {"Line port wait (cmd):      ", &Stats::line_port_wait_cmd_cycles},
+        {"L1 bank beats (quarter):   ", &Stats::l1_bank_beats_quarter},
+        {"L1 bank beats (interleave):", &Stats::l1_bank_beats_interleaved},
+    });
+    auto print_beat_hist = [&out](const char* label, const auto& bins, uint32_t base) {
+        if (total(bins) == 0) return;
+        out << label << "\n";
+        print_bins(out, bins, "  ", base, " beat(s):              ");
+    };
+    print_beat_hist("Bank beats/request (quarter):", l1_bank_beats_histogram_quarter, 1);
+    print_beat_hist("Bank beats/request (interleaved):", l1_bank_beats_histogram_interleaved, 1);
+    print_fields(out, *this, {
+        {"L1 phased beats (quarter): ", &Stats::l1_fixed_phase_beats_quarter},
+        {"L1 phased beats (intrlvd): ", &Stats::l1_fixed_phase_beats_interleaved},
+    });
+    print_beat_hist("Phased beats/request (quarter):", l1_fixed_phase_histogram_quarter, 4);
+    print_beat_hist("Phased beats/request (interleaved):", l1_fixed_phase_histogram_interleaved, 4);
     if (total_loads_completed > 0) {
         out << "Avg load latency:          " << std::fixed << std::setprecision(1)
             << static_cast<double>(total_load_latency) / static_cast<double>(total_loads_completed)
@@ -292,23 +354,18 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
     out << "\n";
 
     out << "--- Shared Memory ---\n";
-    out << "Shared mem loads:          " << shared_mem_loads << "\n";
-    out << "Shared mem stores:         " << shared_mem_stores << "\n";
-    out << "Stores during stream:      " << shared_mem_stores_during_stream << "\n";
-    out << "Bank conflict extra cycles:" << shared_mem_bank_conflicts << "\n";
-    out << "Fixed-map fast accesses:   " << shared_mem_fixed_fast_accesses << "\n";
-    out << "Fixed-map slow accesses:   " << shared_mem_fixed_slow_accesses << "\n";
-    out << "Fixed-map slow cycles:     " << shared_mem_fixed_slow_cycles << "\n";
-    {
-        uint64_t total_accesses_hist = 0;
-        for (uint64_t c : shared_mem_conflict_histogram) total_accesses_hist += c;
-        out << "Bank-conflict degree hist: " << total_accesses_hist << " accesses\n";
-        for (uint32_t n = 0; n < WARP_SIZE; ++n) {
-            if (shared_mem_conflict_histogram[n] == 0) continue;
-            out << "  degree " << std::setw(2) << (n + 1) << ":             "
-                << shared_mem_conflict_histogram[n] << "\n";
-        }
-    }
+    print_fields(out, *this, {
+        {"Shared mem loads:          ", &Stats::shared_mem_loads},
+        {"Shared mem stores:         ", &Stats::shared_mem_stores},
+        {"Stores during stream:      ", &Stats::shared_mem_stores_during_stream},
+        {"Bank conflict extra cycles:", &Stats::shared_mem_bank_conflicts},
+        {"Fixed-map fast accesses:   ", &Stats::shared_mem_fixed_fast_accesses},
+        {"Fixed-map slow accesses:   ", &Stats::shared_mem_fixed_slow_accesses},
+        {"Fixed-map slow cycles:     ", &Stats::shared_mem_fixed_slow_cycles},
+    });
+    out << "Bank-conflict degree hist: " << total(shared_mem_conflict_histogram)
+        << " accesses\n";
+    print_bins(out, shared_mem_conflict_histogram, "  degree ", 1, ":             ");
     {
         static const char* const kPatternNames[kNumSmemPatterns] = {
             "identity", "xor-perm", "broadcast", "seg-broadcast",
@@ -327,396 +384,255 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
     out << "\n";
 
     out << "--- Tensor Core ---\n";
-    out << "TMMA completions:          " << tensor_mma_count << "\n";
-    out << "Tile-active cycles:        " << tensor_tile_cycles << "\n";
-    out << "Streamer SMEM-blocked cyc.:" << tensor_stream_smem_blocked_cycles << "\n";
-    {
-        uint64_t total_samples = 0;
-        for (uint64_t c : tensor_fifo_occupancy_histogram) total_samples += c;
-        out << "FIFO occupancy histogram:  " << total_samples << " cycles\n";
-        for (uint32_t n = 0; n < tensor_fifo_occupancy_histogram.size(); ++n) {
-            if (tensor_fifo_occupancy_histogram[n] == 0) continue;
-            out << "  occupancy " << std::setw(2) << n << ":           "
-                << tensor_fifo_occupancy_histogram[n] << "\n";
-        }
-    }
+    print_fields(out, *this, {
+        {"TMMA completions:          ", &Stats::tensor_mma_count},
+        {"Tile-active cycles:        ", &Stats::tensor_tile_cycles},
+        {"Streamer SMEM-blocked cyc.:", &Stats::tensor_stream_smem_blocked_cycles},
+    });
+    out << "FIFO occupancy histogram:  " << total(tensor_fifo_occupancy_histogram)
+        << " cycles\n";
+    print_bins(out, tensor_fifo_occupancy_histogram, "  occupancy ", 0, ":           ");
     out << "Stage fills:               " << tensor_stage_fills
         << " (fetch cyc. " << tensor_stage_fetch_cycles << ")\n";
-    out << "Stage start-stall cycles:  " << tensor_stage_start_stall_cycles << "\n";
+    print_fields(out, *this, {
+        {"Stage start-stall cycles:  ", &Stats::tensor_stage_start_stall_cycles},
+    });
     out << "Stream contract violations:" << tensor_stream_contract_violations
         << " (align " << tensor_stream_align_violations
         << ", inter-stream " << tensor_stream_interstream_violations
         << ", intra-stream " << tensor_stream_intrastream_violations << ")\n";
-    out << "Stream bank-conflict cyc.: " << tensor_stream_bank_conflict_cycles
-        << " (modelled, never charged)\n";
-    {
-        uint64_t total_ops = 0;
-        for (uint64_t c : tensor_stream_conflict_histogram) total_ops += c;
-        out << "Stream degree histogram:   " << total_ops << " ops\n";
-        for (uint32_t n = 0; n < WARP_SIZE; ++n) {
-            if (tensor_stream_conflict_histogram[n] == 0) continue;
-            out << "  degree " << std::setw(2) << (n + 1) << ":             "
-                << tensor_stream_conflict_histogram[n] << "\n";
-        }
-    }
-    out << "TMEMRD at nonzero count:   " << tmemrd_issued_nonzero_count << "\n";
+    print_fields(out, *this, {
+        {"Stream bank-conflict cyc.: ", &Stats::tensor_stream_bank_conflict_cycles,
+         " (modelled, never charged)"},
+    });
+    out << "Stream degree histogram:   " << total(tensor_stream_conflict_histogram)
+        << " ops\n";
+    print_bins(out, tensor_stream_conflict_histogram, "  degree ", 1, ":             ");
+    print_fields(out, *this, {
+        {"TMEMRD at nonzero count:   ", &Stats::tmemrd_issued_nonzero_count},
+    });
     out << "TMEMRD hazard violations:  " << tmemrd_hazard_violations
         << (tmemrd_hazard_violations != 0 ? "  *** SOFTWARE CONTRACT VIOLATION ***" : "")
         << "\n";
-    out << "TMEMRD parity gate cycles: " << tmemrd_parity_gate_cycles
-        << " (issue deferred; TMEM row-parity read port)\n";
-    out << "Outstanding-tensor peak:   " << tensor_outstanding_peak
-        << " (per-warp max; uint8 counter, gated at tensor_fifo_depth)\n";
+    print_fields(out, *this, {
+        {"TMEMRD parity gate cycles: ", &Stats::tmemrd_parity_gate_cycles,
+         " (issue deferred; TMEM row-parity read port)"},
+        {"Outstanding-tensor peak:   ", &Stats::tensor_outstanding_peak,
+         " (per-warp max; uint8 counter, gated at tensor_fifo_depth)"},
+    });
     out << "\n";
 
     out << "--- Copy Engine ---\n";
-    out << "Descriptors completed:     " << copy_descriptors_completed << "\n";
-    out << "Rows written:              " << copy_rows_written << "\n";
-    out << "Line reads:                " << copy_line_reads << "\n";
-    out << "Engine busy cycles:        " << copy_engine_busy_cycles << "\n";
-    out << "Memory-wait cycles:        " << copy_mem_wait_cycles << "\n";
-    out << "FIFO-full stall cycles:    " << copy_fifo_full_stall_cycles << "\n";
-    out << "CPWAIT stall cycles:       " << cpwait_stall_cycles << "\n";
-    out << "SHST write-port blocked:   " << copy_write_port_blocked_shst_cycles << "\n";
+    print_fields(out, *this, {
+        {"Descriptors completed:     ", &Stats::copy_descriptors_completed},
+        {"Rows written:              ", &Stats::copy_rows_written},
+        {"Line reads:                ", &Stats::copy_line_reads},
+        {"Engine busy cycles:        ", &Stats::copy_engine_busy_cycles},
+        {"Memory-wait cycles:        ", &Stats::copy_mem_wait_cycles},
+        {"FIFO-full stall cycles:    ", &Stats::copy_fifo_full_stall_cycles},
+        {"CPWAIT stall cycles:       ", &Stats::cpwait_stall_cycles},
+        {"SHST write-port blocked:   ", &Stats::copy_write_port_blocked_shst_cycles},
+    });
     out << "\n";
 
     out << "--- Writeback ---\n";
-    out << "Fixed WB preempted cycles: " << fixed_writeback_preempted_cycles << "\n";
-    out << "WB frozen cycles:          " << writeback_frozen_cycles << "\n";
-    out << "SMEM WB preempt cycles:    " << smem_writeback_preempt_cycles << "\n";
+    print_fields(out, *this, {
+        {"Fixed WB preempted cycles: ", &Stats::fixed_writeback_preempted_cycles},
+        {"WB frozen cycles:          ", &Stats::writeback_frozen_cycles},
+        {"SMEM WB preempt cycles:    ", &Stats::smem_writeback_preempt_cycles},
+    });
     out << "SHLD reserved WB: " << smem_wb_reserved << " (hits "
         << smem_wb_reserved_hits << ", early " << smem_wb_reserved_early
         << ", late " << smem_wb_reserved_late
         << ", deferral cycles " << smem_wb_reserve_deferral_cycles << ")\n";
-    out << "SMEM store-drain stall:    " << smem_store_drain_stall_cycles << "\n";
-    out << "Barrier SMEM-drain hold:   " << barrier_smem_drain_hold_cycles << "\n";
-    out << "Divide opportunistic drains: " << divide_opportunistic_drain_count << "\n";
-    out << "Divide reserved-slot drains: " << divide_reserved_drain_count << "\n";
+    print_fields(out, *this, {
+        {"SMEM store-drain stall:    ", &Stats::smem_store_drain_stall_cycles},
+        {"Barrier SMEM-drain hold:   ", &Stats::barrier_smem_drain_hold_cycles},
+        {"Divide opportunistic drains: ", &Stats::divide_opportunistic_drain_count},
+        {"Divide reserved-slot drains: ", &Stats::divide_reserved_drain_count},
+    });
 }
 
 void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
-    out << "{\n";
-
-    // Global
-    out << "  \"total_cycles\": " << total_cycles << ",\n";
-    out << "  \"total_instructions_issued\": " << total_instructions_issued << ",\n";
-    out << "  \"panic_drain_timeout\": " << (panic_drain_timeout ? "true" : "false") << ",\n";
+    JsonObject j(out);
+    j.scalars(*this, {STATS_FIELD(total_cycles), STATS_FIELD(total_instructions_issued)});
+    j.key("panic_drain_timeout") << (panic_drain_timeout ? "true" : "false");
     if (total_cycles > 0) {
-        out << "  \"ipc\": " << std::fixed << std::setprecision(6)
-            << static_cast<double>(total_instructions_issued) / static_cast<double>(total_cycles) << ",\n";
+        j.key("ipc") << std::fixed << std::setprecision(6)
+                     << static_cast<double>(total_instructions_issued) /
+                            static_cast<double>(total_cycles);
     }
-
-    // Pipeline
-    out << "  \"fetch_skip_count\": " << fetch_skip_count << ",\n";
-    out << "  \"fetch_skip_backpressure\": " << fetch_skip_backpressure << ",\n";
-    out << "  \"fetch_skip_all_full\": " << fetch_skip_all_full << ",\n";
-    out << "  \"fetch_doomed_words\": " << fetch_doomed_words << ",\n";
-    out << "  \"fetch_squashed_words\": " << fetch_squashed_words << ",\n";
-    out << "  \"scheduler_idle_cycles\": " << scheduler_idle_cycles << ",\n";
-    out << "  \"scheduler_frontend_stall_cycles\": " << scheduler_frontend_stall_cycles << ",\n";
-    out << "  \"scheduler_stall_backend_cycles\": " << scheduler_stall_backend_cycles << ",\n";
-    out << "  \"operand_collector_busy_cycles\": " << operand_collector_busy_cycles << ",\n";
-    out << "  \"branch_predictions\": " << branch_predictions << ",\n";
-    out << "  \"branch_mispredictions\": " << branch_mispredictions << ",\n";
-    out << "  \"branch_flushes\": " << branch_flushes << ",\n";
-    out << "  \"setrpc_issued\": " << setrpc_issued << ",\n";
-    out << "  \"divergent_branches\": " << divergent_branches << ",\n";
-    out << "  \"join_switches\": " << join_switches << ",\n";
-    out << "  \"join_merges\": " << join_merges << ",\n";
-    out << "  \"join_nops\": " << join_nops << ",\n";
-    out << "  \"divergence_stack_peak\": " << divergence_stack_peak << ",\n";
-    {
-        auto emit_unit_array = [&](const char* name,
-                                   const std::array<uint64_t, NUM_REAL_EXEC_UNITS>& arr) {
-            out << "  \"" << name << "\": [";
-            for (size_t u = 0; u < arr.size(); ++u) {
-                if (u > 0) out << ", ";
-                out << arr[u];
-            }
-            out << "],\n";
-        };
-        emit_unit_array("scheduler_unit_busy_stall_cycles",
-                        scheduler_unit_busy_stall_cycles);
-        emit_unit_array("scheduler_writeback_contention_stall_cycles",
-                        scheduler_writeback_contention_stall_cycles);
-        out << "  \"scheduler_ldst_fifo_full_stall_cycles\": "
-            << scheduler_ldst_fifo_full_stall_cycles << ",\n";
-        out << "  \"scheduler_lsu_outstanding_stall_cycles\": "
-            << scheduler_lsu_outstanding_stall_cycles << ",\n";
-        out << "  \"tensor_fifo_full_stall_cycles\": "
-            << tensor_fifo_full_stall_cycles << ",\n";
-        out << "  \"twait_stall_cycles\": " << twait_stall_cycles << ",\n";
-        out << "  \"copy_fifo_full_stall_cycles\": "
-            << copy_fifo_full_stall_cycles << ",\n";
-        out << "  \"cpwait_stall_cycles\": " << cpwait_stall_cycles << ",\n";
-    }
-    out << "  \"barrier_arrivals\": " << barrier_arrivals << ",\n";
-    out << "  \"barrier_releases\": " << barrier_releases << ",\n";
-    out << "  \"gbarrier_arrivals\": " << gbarrier_arrivals << ",\n";
-    out << "  \"gbarrier_releases\": " << gbarrier_releases << ",\n";
-    out << "  \"gbarrier_parked_cycles\": " << gbarrier_parked_cycles << ",\n";
-    out << "  \"gbarrier_ready_wait_cycles\": " << gbarrier_ready_wait_cycles << ",\n";
-
-    // Execution units
-    auto emit_unit = [&](const char* prefix, const UnitStats& s) {
-        out << "  \"" << prefix << "_busy_cycles\": " << s.busy_cycles << ",\n";
-        out << "  \"" << prefix << "_instructions\": " << s.instructions << ",\n";
+    j.scalars(*this, {
+        STATS_FIELD(fetch_skip_count),
+        STATS_FIELD(fetch_skip_backpressure),
+        STATS_FIELD(fetch_skip_all_full),
+        STATS_FIELD(fetch_doomed_words),
+        STATS_FIELD(fetch_squashed_words),
+        STATS_FIELD(scheduler_idle_cycles),
+        STATS_FIELD(scheduler_frontend_stall_cycles),
+        STATS_FIELD(scheduler_stall_backend_cycles),
+        STATS_FIELD(operand_collector_busy_cycles),
+        STATS_FIELD(branch_predictions),
+        STATS_FIELD(branch_mispredictions),
+        STATS_FIELD(branch_flushes),
+        STATS_FIELD(setrpc_issued),
+        STATS_FIELD(divergent_branches),
+        STATS_FIELD(join_switches),
+        STATS_FIELD(join_merges),
+        STATS_FIELD(join_nops),
+        STATS_FIELD(divergence_stack_peak),
+    });
+    j.array("scheduler_unit_busy_stall_cycles", scheduler_unit_busy_stall_cycles);
+    j.array("scheduler_writeback_contention_stall_cycles",
+            scheduler_writeback_contention_stall_cycles);
+    j.scalars(*this, {
+        STATS_FIELD(scheduler_ldst_fifo_full_stall_cycles),
+        STATS_FIELD(scheduler_lsu_outstanding_stall_cycles),
+        STATS_FIELD(tensor_fifo_full_stall_cycles),
+        STATS_FIELD(twait_stall_cycles),
+        STATS_FIELD(copy_fifo_full_stall_cycles),
+        STATS_FIELD(cpwait_stall_cycles),
+        STATS_FIELD(barrier_arrivals),
+        STATS_FIELD(barrier_releases),
+        STATS_FIELD(gbarrier_arrivals),
+        STATS_FIELD(gbarrier_releases),
+        STATS_FIELD(gbarrier_parked_cycles),
+        STATS_FIELD(gbarrier_ready_wait_cycles),
+    });
+    auto unit = [&j](const char* prefix, uint64_t busy, uint64_t instructions) {
+        j.key(prefix, "_busy_cycles") << busy;
+        j.key(prefix, "_instructions") << instructions;
     };
-    emit_unit("alu", alu_stats);
-    emit_unit("mul", mul_stats);
-    emit_unit("div", div_stats);
-    emit_unit("ldst", ldst_stats);
-    out << "  \"sfu_busy_cycles\": " << sfu_stats.busy_cycles << ",\n";
-    out << "  \"sfu_instructions\": " << sfu_stats.instructions << ",\n";
-    out << "  \"sfu_func_instructions\": [";
-    for (uint32_t f = 0; f < sfu_stats.func_instructions.size(); ++f) {
-        if (f > 0) out << ", ";
-        out << sfu_stats.func_instructions[f];
+    unit("alu", alu_stats.busy_cycles, alu_stats.instructions);
+    unit("mul", mul_stats.busy_cycles, mul_stats.instructions);
+    unit("div", div_stats.busy_cycles, div_stats.instructions);
+    unit("ldst", ldst_stats.busy_cycles, ldst_stats.instructions);
+    unit("sfu", sfu_stats.busy_cycles, sfu_stats.instructions);
+    j.array("sfu_func_instructions", sfu_stats.func_instructions);
+    j.scalars(*this, {
+        STATS_FIELD(cache_hits),
+        STATS_FIELD(cache_misses),
+        STATS_FIELD(load_hits),
+        STATS_FIELD(load_misses),
+        STATS_FIELD(store_hits),
+        STATS_FIELD(store_misses),
+        STATS_FIELD(mshr_stall_cycles),
+        STATS_FIELD(write_buffer_stall_cycles),
+        STATS_FIELD(total_line_requests),
+    });
+    j.array("unique_lines_histogram", unique_lines_histogram);
+    j.scalars(*this, {
+        STATS_FIELD(external_memory_reads),
+        STATS_FIELD(external_memory_writes),
+        STATS_FIELD(external_read_latency_total),
+        STATS_FIELD(external_read_latency_count),
+    });
+    j.array("hbm_pc_reads", hbm_pc_reads);
+    j.array("hbm_pc_writes", hbm_pc_writes);
+    j.array("hbm_pc_beats", hbm_pc_beats);
+    j.scalars(*this, {
+        STATS_FIELD(hbm_nonlocal_accesses),
+        STATS_FIELD(hbm_bridge_stall_cycles),
+        STATS_FIELD(hbm_bridge_raw_hold_cycles),
+        STATS_FIELD(hbm_lateral_stall_ticks),
+        STATS_FIELD(total_load_latency),
+        STATS_FIELD(total_loads_completed),
+        STATS_FIELD(gather_buffer_stall_cycles),
+        STATS_FIELD(gather_buffer_port_conflict_cycles),
+        STATS_FIELD(ideal_ldst_ops),
+        STATS_FIELD(ideal_ldst_latency_total),
+        STATS_FIELD(loads_dropped_x0),
+        STATS_FIELD(mshr_merged_loads),
+        STATS_FIELD(mshr_merged_stores),
+        STATS_FIELD(line_pin_stall_cycles),
+        STATS_FIELD(secondary_drain_cycles),
+        STATS_FIELD(fill_conflict_retry_cycles),
+        STATS_FIELD(write_buffer_port_conflict_cycles),
+        STATS_FIELD(write_around_store_misses),
+        STATS_FIELD(resident_chained_accesses),
+        STATS_FIELD(record_read_hold_cycles),
+        STATS_FIELD(chain_close_retry_cycles),
+        STATS_FIELD(read_screen_hold_cycles),
+        STATS_FIELD(external_read_order_hold_cycles),
+        STATS_FIELD(line_port_busy_cycles),
+        STATS_FIELD(line_port_wait_fill_cycles),
+        STATS_FIELD(line_port_wait_drain_cycles),
+        STATS_FIELD(line_port_wait_cmd_cycles),
+        STATS_FIELD(l1_bank_beats_quarter),
+        STATS_FIELD(l1_bank_beats_interleaved),
+    });
+    j.array("l1_bank_beats_histogram_quarter", l1_bank_beats_histogram_quarter);
+    j.array("l1_bank_beats_histogram_interleaved", l1_bank_beats_histogram_interleaved);
+    j.scalars(*this, {
+        STATS_FIELD(l1_fixed_phase_beats_quarter),
+        STATS_FIELD(l1_fixed_phase_beats_interleaved),
+    });
+    j.array("l1_fixed_phase_histogram_quarter", l1_fixed_phase_histogram_quarter);
+    j.array("l1_fixed_phase_histogram_interleaved", l1_fixed_phase_histogram_interleaved);
+    j.scalars(*this, {
+        STATS_FIELD(shared_mem_loads),
+        STATS_FIELD(shared_mem_stores),
+        STATS_FIELD(shared_mem_stores_during_stream),
+        STATS_FIELD(shared_mem_bank_conflicts),
+    });
+    j.array("shared_mem_conflict_histogram", shared_mem_conflict_histogram);
+    j.mix("issued_by_type", issued_by_type.data(), kInstructionTypeNames, kNumInstructionTypes);
+    j.mix("issued_alu_r_ops", issued_alu_r_ops.data(), kAluOpNames, kNumAluOps);
+    j.mix("issued_alu_i_ops", issued_alu_i_ops.data(), kAluOpNames, kNumAluOps);
+    j.mix("issued_mem_ops", issued_mem_ops.data(), kMemOpNames, kNumMemOps);
+    j.mix("issued_muldiv_ops", issued_muldiv_ops.data(), kMulDivOpNames, kNumMulDivOps);
+    j.array("shared_mem_pattern_loads", shared_mem_pattern_loads);
+    j.array("shared_mem_pattern_stores", shared_mem_pattern_stores);
+    j.scalars(*this, {
+        STATS_FIELD(shared_mem_fixed_fast_accesses),
+        STATS_FIELD(shared_mem_fixed_slow_accesses),
+        STATS_FIELD(shared_mem_fixed_slow_cycles),
+        STATS_FIELD(tensor_mma_count),
+        STATS_FIELD(tensor_tile_cycles),
+        STATS_FIELD(tensor_stream_smem_blocked_cycles),
+    });
+    j.array("tensor_fifo_occupancy_histogram", tensor_fifo_occupancy_histogram);
+    j.scalars(*this, {
+        STATS_FIELD(tensor_stage_fills),
+        STATS_FIELD(tensor_stage_fetch_cycles),
+        STATS_FIELD(tensor_stage_start_stall_cycles),
+        STATS_FIELD(tensor_stream_align_violations),
+        STATS_FIELD(tensor_stream_interstream_violations),
+        STATS_FIELD(tensor_stream_intrastream_violations),
+        STATS_FIELD(tensor_stream_contract_violations),
+        STATS_FIELD(tensor_stream_bank_conflict_cycles),
+    });
+    j.array("tensor_stream_conflict_histogram", tensor_stream_conflict_histogram);
+    j.scalars(*this, {
+        STATS_FIELD(tmemrd_issued_nonzero_count),
+        STATS_FIELD(tmemrd_hazard_violations),
+        STATS_FIELD(tmemrd_parity_gate_cycles),
+        STATS_FIELD(tensor_outstanding_peak),
+        STATS_FIELD(copy_descriptors_completed),
+        STATS_FIELD(copy_rows_written),
+        STATS_FIELD(copy_line_reads),
+        STATS_FIELD(copy_engine_busy_cycles),
+        STATS_FIELD(copy_mem_wait_cycles),
+        STATS_FIELD(copy_write_port_blocked_shst_cycles),
+        STATS_FIELD(fixed_writeback_preempted_cycles),
+        STATS_FIELD(writeback_frozen_cycles),
+        STATS_FIELD(smem_writeback_preempt_cycles),
+        STATS_FIELD(smem_wb_reserved),
+        STATS_FIELD(smem_wb_reserved_hits),
+        STATS_FIELD(smem_wb_reserved_early),
+        STATS_FIELD(smem_wb_reserved_late),
+        STATS_FIELD(smem_wb_reserve_deferral_cycles),
+        STATS_FIELD(smem_store_drain_stall_cycles),
+        STATS_FIELD(barrier_smem_drain_hold_cycles),
+        STATS_FIELD(divide_opportunistic_drain_count),
+        STATS_FIELD(divide_reserved_drain_count),
+    });
+    for (const WarpCounter& c : kWarpCounters) {
+        j.array(c.json_key, (this->*c.member).data(), num_warps);
     }
-    out << "],\n";
-
-    // Memory system
-    out << "  \"cache_hits\": " << cache_hits << ",\n";
-    out << "  \"cache_misses\": " << cache_misses << ",\n";
-    out << "  \"load_hits\": " << load_hits << ",\n";
-    out << "  \"load_misses\": " << load_misses << ",\n";
-    out << "  \"store_hits\": " << store_hits << ",\n";
-    out << "  \"store_misses\": " << store_misses << ",\n";
-    out << "  \"mshr_stall_cycles\": " << mshr_stall_cycles << ",\n";
-    out << "  \"write_buffer_stall_cycles\": " << write_buffer_stall_cycles << ",\n";
-    out << "  \"total_line_requests\": " << total_line_requests << ",\n";
-    out << "  \"unique_lines_histogram\": [";
-    for (uint32_t n = 0; n < WARP_SIZE; ++n) {
-        if (n > 0) out << ", ";
-        out << unique_lines_histogram[n];
-    }
-    out << "],\n";
-    out << "  \"external_memory_reads\": " << external_memory_reads << ",\n";
-    out << "  \"external_memory_writes\": " << external_memory_writes << ",\n";
-    out << "  \"external_read_latency_total\": " << external_read_latency_total << ",\n";
-    out << "  \"external_read_latency_count\": " << external_read_latency_count << ",\n";
-    auto emit_pc_array = [&](const char* name, const std::array<uint64_t, 32>& a) {
-        out << "  \"" << name << "\": [";
-        for (uint32_t pc = 0; pc < 32; ++pc) {
-            if (pc > 0) out << ", ";
-            out << a[pc];
-        }
-        out << "],\n";
-    };
-    emit_pc_array("hbm_pc_reads", hbm_pc_reads);
-    emit_pc_array("hbm_pc_writes", hbm_pc_writes);
-    emit_pc_array("hbm_pc_beats", hbm_pc_beats);
-    out << "  \"hbm_nonlocal_accesses\": " << hbm_nonlocal_accesses << ",\n";
-    out << "  \"hbm_bridge_stall_cycles\": " << hbm_bridge_stall_cycles << ",\n";
-    out << "  \"hbm_bridge_raw_hold_cycles\": " << hbm_bridge_raw_hold_cycles << ",\n";
-    out << "  \"hbm_lateral_stall_ticks\": " << hbm_lateral_stall_ticks << ",\n";
-    out << "  \"total_load_latency\": " << total_load_latency << ",\n";
-    out << "  \"total_loads_completed\": " << total_loads_completed << ",\n";
-    out << "  \"gather_buffer_stall_cycles\": " << gather_buffer_stall_cycles << ",\n";
-    out << "  \"gather_buffer_port_conflict_cycles\": " << gather_buffer_port_conflict_cycles << ",\n";
-    out << "  \"ideal_ldst_ops\": " << ideal_ldst_ops << ",\n";
-    out << "  \"ideal_ldst_latency_total\": " << ideal_ldst_latency_total << ",\n";
-    out << "  \"loads_dropped_x0\": " << loads_dropped_x0 << ",\n";
-    out << "  \"mshr_merged_loads\": " << mshr_merged_loads << ",\n";
-    out << "  \"mshr_merged_stores\": " << mshr_merged_stores << ",\n";
-    out << "  \"line_pin_stall_cycles\": " << line_pin_stall_cycles << ",\n";
-    out << "  \"secondary_drain_cycles\": " << secondary_drain_cycles << ",\n";
-    out << "  \"fill_conflict_retry_cycles\": " << fill_conflict_retry_cycles << ",\n";
-    out << "  \"write_buffer_port_conflict_cycles\": " << write_buffer_port_conflict_cycles << ",\n";
-    out << "  \"write_around_store_misses\": " << write_around_store_misses << ",\n";
-    out << "  \"resident_chained_accesses\": " << resident_chained_accesses << ",\n";
-    out << "  \"record_read_hold_cycles\": " << record_read_hold_cycles << ",\n";
-    out << "  \"chain_close_retry_cycles\": " << chain_close_retry_cycles << ",\n";
-    out << "  \"read_screen_hold_cycles\": " << read_screen_hold_cycles << ",\n";
-    out << "  \"external_read_order_hold_cycles\": " << external_read_order_hold_cycles << ",\n";
-    out << "  \"line_port_busy_cycles\": " << line_port_busy_cycles << ",\n";
-    out << "  \"line_port_wait_fill_cycles\": " << line_port_wait_fill_cycles << ",\n";
-    out << "  \"line_port_wait_drain_cycles\": " << line_port_wait_drain_cycles << ",\n";
-    out << "  \"line_port_wait_cmd_cycles\": " << line_port_wait_cmd_cycles << ",\n";
-    out << "  \"l1_bank_beats_quarter\": " << l1_bank_beats_quarter << ",\n";
-    out << "  \"l1_bank_beats_interleaved\": " << l1_bank_beats_interleaved << ",\n";
-    out << "  \"l1_bank_beats_histogram_quarter\": [";
-    for (uint32_t n = 0; n < l1_bank_beats_histogram_quarter.size(); ++n) {
-        if (n > 0) out << ", ";
-        out << l1_bank_beats_histogram_quarter[n];
-    }
-    out << "],\n";
-    out << "  \"l1_bank_beats_histogram_interleaved\": [";
-    for (uint32_t n = 0; n < l1_bank_beats_histogram_interleaved.size(); ++n) {
-        if (n > 0) out << ", ";
-        out << l1_bank_beats_histogram_interleaved[n];
-    }
-    out << "],\n";
-    out << "  \"l1_fixed_phase_beats_quarter\": " << l1_fixed_phase_beats_quarter << ",\n";
-    out << "  \"l1_fixed_phase_beats_interleaved\": " << l1_fixed_phase_beats_interleaved << ",\n";
-    out << "  \"l1_fixed_phase_histogram_quarter\": [";
-    for (uint32_t n = 0; n < l1_fixed_phase_histogram_quarter.size(); ++n) {
-        if (n > 0) out << ", ";
-        out << l1_fixed_phase_histogram_quarter[n];
-    }
-    out << "],\n";
-    out << "  \"l1_fixed_phase_histogram_interleaved\": [";
-    for (uint32_t n = 0; n < l1_fixed_phase_histogram_interleaved.size(); ++n) {
-        if (n > 0) out << ", ";
-        out << l1_fixed_phase_histogram_interleaved[n];
-    }
-    out << "],\n";
-
-    // Shared memory
-    out << "  \"shared_mem_loads\": " << shared_mem_loads << ",\n";
-    out << "  \"shared_mem_stores\": " << shared_mem_stores << ",\n";
-    out << "  \"shared_mem_stores_during_stream\": "
-        << shared_mem_stores_during_stream << ",\n";
-    out << "  \"shared_mem_bank_conflicts\": " << shared_mem_bank_conflicts << ",\n";
-    out << "  \"shared_mem_conflict_histogram\": [";
-    for (uint32_t n = 0; n < WARP_SIZE; ++n) {
-        if (n > 0) out << ", ";
-        out << shared_mem_conflict_histogram[n];
-    }
-    out << "],\n";
-    {
-        auto emit_hist = [&](const char* key, const uint64_t* bins,
-                             const char* const* names, size_t count) {
-            out << "  \"" << key << "\": {";
-            bool first = true;
-            for (size_t i = 0; i < count; ++i) {
-                if (bins[i] == 0) continue;
-                if (!first) out << ", ";
-                first = false;
-                out << "\"" << names[i] << "\": " << bins[i];
-            }
-            out << "},\n";
-        };
-        emit_hist("issued_by_type", issued_by_type.data(),
-                  kInstructionTypeNames, kNumInstructionTypes);
-        emit_hist("issued_alu_r_ops", issued_alu_r_ops.data(), kAluOpNames,
-                  kNumAluOps);
-        emit_hist("issued_alu_i_ops", issued_alu_i_ops.data(), kAluOpNames,
-                  kNumAluOps);
-        emit_hist("issued_mem_ops", issued_mem_ops.data(), kMemOpNames,
-                  kNumMemOps);
-        emit_hist("issued_muldiv_ops", issued_muldiv_ops.data(),
-                  kMulDivOpNames, kNumMulDivOps);
-    }
-    out << "  \"shared_mem_pattern_loads\": [";
-    for (size_t n = 0; n < kNumSmemPatterns; ++n) {
-        if (n > 0) out << ", ";
-        out << shared_mem_pattern_loads[n];
-    }
-    out << "],\n";
-    out << "  \"shared_mem_pattern_stores\": [";
-    for (size_t n = 0; n < kNumSmemPatterns; ++n) {
-        if (n > 0) out << ", ";
-        out << shared_mem_pattern_stores[n];
-    }
-    out << "],\n";
-    out << "  \"shared_mem_fixed_fast_accesses\": "
-        << shared_mem_fixed_fast_accesses << ",\n";
-    out << "  \"shared_mem_fixed_slow_accesses\": "
-        << shared_mem_fixed_slow_accesses << ",\n";
-    out << "  \"shared_mem_fixed_slow_cycles\": "
-        << shared_mem_fixed_slow_cycles << ",\n";
-
-    // Tensor core
-    out << "  \"tensor_mma_count\": " << tensor_mma_count << ",\n";
-    out << "  \"tensor_tile_cycles\": " << tensor_tile_cycles << ",\n";
-    out << "  \"tensor_stream_smem_blocked_cycles\": "
-        << tensor_stream_smem_blocked_cycles << ",\n";
-    out << "  \"tensor_fifo_occupancy_histogram\": [";
-    for (uint32_t n = 0; n < tensor_fifo_occupancy_histogram.size(); ++n) {
-        if (n > 0) out << ", ";
-        out << tensor_fifo_occupancy_histogram[n];
-    }
-    out << "],\n";
-    out << "  \"tensor_stage_fills\": " << tensor_stage_fills << ",\n";
-    out << "  \"tensor_stage_fetch_cycles\": " << tensor_stage_fetch_cycles << ",\n";
-    out << "  \"tensor_stage_start_stall_cycles\": "
-        << tensor_stage_start_stall_cycles << ",\n";
-    out << "  \"tensor_stream_align_violations\": "
-        << tensor_stream_align_violations << ",\n";
-    out << "  \"tensor_stream_interstream_violations\": "
-        << tensor_stream_interstream_violations << ",\n";
-    out << "  \"tensor_stream_intrastream_violations\": "
-        << tensor_stream_intrastream_violations << ",\n";
-    out << "  \"tensor_stream_contract_violations\": "
-        << tensor_stream_contract_violations << ",\n";
-    out << "  \"tensor_stream_bank_conflict_cycles\": "
-        << tensor_stream_bank_conflict_cycles << ",\n";
-    out << "  \"tensor_stream_conflict_histogram\": [";
-    for (uint32_t n = 0; n < WARP_SIZE; ++n) {
-        if (n > 0) out << ", ";
-        out << tensor_stream_conflict_histogram[n];
-    }
-    out << "],\n";
-    out << "  \"tmemrd_issued_nonzero_count\": "
-        << tmemrd_issued_nonzero_count << ",\n";
-    out << "  \"tmemrd_hazard_violations\": "
-        << tmemrd_hazard_violations << ",\n";
-    out << "  \"tmemrd_parity_gate_cycles\": "
-        << tmemrd_parity_gate_cycles << ",\n";
-    out << "  \"tensor_outstanding_peak\": "
-        << tensor_outstanding_peak << ",\n";
-
-    // Copy engine
-    out << "  \"copy_descriptors_completed\": "
-        << copy_descriptors_completed << ",\n";
-    out << "  \"copy_rows_written\": " << copy_rows_written << ",\n";
-    out << "  \"copy_line_reads\": " << copy_line_reads << ",\n";
-    out << "  \"copy_engine_busy_cycles\": " << copy_engine_busy_cycles << ",\n";
-    out << "  \"copy_mem_wait_cycles\": " << copy_mem_wait_cycles << ",\n";
-    out << "  \"copy_write_port_blocked_shst_cycles\": "
-        << copy_write_port_blocked_shst_cycles << ",\n";
-
-    // Writeback
-    out << "  \"fixed_writeback_preempted_cycles\": "
-        << fixed_writeback_preempted_cycles << ",\n";
-    out << "  \"writeback_frozen_cycles\": " << writeback_frozen_cycles
-        << ",\n";
-    out << "  \"smem_writeback_preempt_cycles\": "
-        << smem_writeback_preempt_cycles << ",\n";
-    out << "  \"smem_wb_reserved\": " << smem_wb_reserved << ",\n";
-    out << "  \"smem_wb_reserved_hits\": " << smem_wb_reserved_hits << ",\n";
-    out << "  \"smem_wb_reserved_early\": " << smem_wb_reserved_early << ",\n";
-    out << "  \"smem_wb_reserved_late\": " << smem_wb_reserved_late << ",\n";
-    out << "  \"smem_wb_reserve_deferral_cycles\": "
-        << smem_wb_reserve_deferral_cycles << ",\n";
-    out << "  \"smem_store_drain_stall_cycles\": "
-        << smem_store_drain_stall_cycles << ",\n";
-    out << "  \"barrier_smem_drain_hold_cycles\": "
-        << barrier_smem_drain_hold_cycles << ",\n";
-    out << "  \"divide_opportunistic_drain_count\": "
-        << divide_opportunistic_drain_count << ",\n";
-    out << "  \"divide_reserved_drain_count\": "
-        << divide_reserved_drain_count << ",\n";
-
-    // Per-warp arrays
-    auto emit_warp_array = [&](const char* name,
-                               const std::array<uint64_t, MAX_WARPS>& arr) {
-        out << "  \"" << name << "\": [";
-        for (uint32_t w = 0; w < num_warps; ++w) {
-            if (w > 0) out << ", ";
-            out << arr[w];
-        }
-        out << "],\n";
-    };
-    emit_warp_array("warp_instructions", warp_instructions);
-    emit_warp_array("warp_cycles_active", warp_cycles_active);
-    emit_warp_array("warp_stall_scoreboard", warp_stall_scoreboard);
-    emit_warp_array("warp_stall_buffer_empty", warp_stall_buffer_empty);
-    emit_warp_array("warp_stall_branch_shadow", warp_stall_branch_shadow);
-    emit_warp_array("warp_stall_unit_busy", warp_stall_unit_busy);
-
-    emit_warp_array("warp_stall_barrier", warp_stall_barrier);
-
-    // Last field — no trailing comma
-    out << "  \"warp_stall_gbarrier\": [";
-    for (uint32_t w = 0; w < num_warps; ++w) {
-        if (w > 0) out << ", ";
-        out << warp_stall_gbarrier[w];
-    }
-    out << "]\n";
-
-    out << "}\n";
+    j.close();
 }
+
+#undef STATS_FIELD
 
 } // namespace gpu_sim

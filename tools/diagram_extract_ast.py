@@ -39,9 +39,9 @@ Pass overview:
     end.
   - **Pass C — Edge discovery.** For every module's `evaluate()` and
     `commit()` body, collects cross-module `member_->method()` calls and
-    `member_.field` reads. Same-class private helpers are inlined to
-    depth 2 so e.g. `CoalescingUnit`'s helpers attribute to the right
-    edge.
+    `member_.field` reads. Same-class helpers reachable from those two
+    bodies are inlined at any depth so e.g. `CoalescingUnit`'s helpers
+    attribute to the right edge.
   - **Pass D — Classification.** Under the two-axis model, the cycle
     axis is REGISTERED (default) or COMBINATIONAL (callee name starts
     with `next_`, or carved out by `EDGE_CLASSIFICATION_OVERRIDES`).
@@ -199,10 +199,6 @@ REQUIRED_EDGE_TRIPLES: set[tuple[str, str, str]] = {
 # Names of base classes whose transitive subclasses are diagram modules.
 HIERARCHY_BASES: set[str] = {"PipelineStage", "ExecutionUnit"}
 
-# Intermediate base classes that inherit a HIERARCHY_BASE but are not
-# themselves drawable modules.
-EXCLUDED_FROM_HIERARCHY: set[str] = {"QueuedWritebackSource"}
-
 # `L1Cache` is the diagram name; the C++ class is also `L1Cache`.
 # `ExternalMemoryInterface` is an abstract interface; its concrete
 # subclasses (FixedLatencyMemory, DRAMSim3Memory) are mapped to the
@@ -212,7 +208,6 @@ TYPE_REWRITE: dict[str, str] = {
     "DRAMSim3Memory":          "ExternalMemoryInterface",
     "MemPortSplitter":         "ExternalMemoryInterface",
     "MemPortLink":             "ExternalMemoryInterface",
-    "QueuedWritebackSource":   "LoadGatherBufferFile",
 }
 
 
@@ -457,8 +452,6 @@ def _discover_modules(seen_classes: set[str],
     """
     discovered: set[str] = set()
     for name in seen_classes:
-        if name in EXCLUDED_FROM_HIERARCHY:
-            continue
         if _transitive_bases(name, base_map) & HIERARCHY_BASES:
             discovered.add(name)
 
@@ -776,15 +769,14 @@ def _walk_method_body_for_edges(method_cursor: cindex.Cursor,
                                 self_field_map: dict[str, str],
                                 self_methods: dict[str, cindex.Cursor],
                                 modules: set[str],
-                                depth: int = 0,
-                                max_depth: int = 2,
                                 visited: set[str] | None = None
                                 ) -> list[tuple[str, str, str, str, bool]]:
     """Walk `method_cursor`'s body and return tuples of
     (src, dst, callee_name, label_hint, is_const_call).
 
-    Same-class private helpers are inlined recursively up to
-    `max_depth`. `visited` tracks helper names to break cycles.
+    Same-class helpers are inlined through the whole same-class call
+    graph, however deep, so splitting a helper never hides a read.
+    `visited` walks each helper once and breaks cycles.
     """
     if visited is None:
         visited = set()
@@ -793,14 +785,14 @@ def _walk_method_body_for_edges(method_cursor: cindex.Cursor,
 
     for cursor in method_cursor.walk_preorder():
         # Same-class helper inlining.
-        if cursor.kind == Kind.CALL_EXPR and depth < max_depth:
+        if cursor.kind == Kind.CALL_EXPR:
             callee_name = cursor.spelling
             if callee_name in self_methods and callee_name not in visited:
                 helper = self_methods[callee_name]
                 visited.add(callee_name)
                 out.extend(_walk_method_body_for_edges(
                     helper, self_class, self_field_map, self_methods,
-                    modules, depth + 1, max_depth, visited,
+                    modules, visited,
                 ))
                 continue
 

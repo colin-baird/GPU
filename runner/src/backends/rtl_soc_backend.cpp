@@ -19,7 +19,7 @@ namespace {
 using rtl_harness::SocRunStatus;
 
 // The backend's options: the common RTL set plus the calibration knob.
-struct SocRunOptions : rtl_backend::RtlRunOptions {
+struct SocRunOptions : RunOptions {
     // An explicit channel-0 slave delay in place of the derived one; 0 = derive.
     int mem_delay_override = 0;
 };
@@ -46,11 +46,6 @@ int run_machine(const ProgramImage& image, SimConfig& config,
     rtl_tb::RuntimeMode memory_model;
     memory_model.fixed.delay = fixed_delay;
     if (config.memory_backend == "dramsim3") {
-        if (config.dramsim3_config_path.empty()) {
-            std::cerr << "--memory-backend=dramsim3 requires a non-empty "
-                         "dramsim3_config_path\n";
-            return runner_exit::LOAD_CONFIG;
-        }
         memory_model.dram.config_path = config.dramsim3_config_path;
         memory_model.dram.output_dir = config.dramsim3_output_dir;
         memory_model.dram.dram_clock_mhz = config.dram_clock_mhz;

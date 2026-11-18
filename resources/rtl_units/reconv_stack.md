@@ -34,11 +34,12 @@ model. The drain walk and redirect slot correspond to `ALUUnit`'s per-warp
   `alu_unit` drives its own `rdr_*` this cycle.
 - **Mask** (`mask_q`, REGISTERED forward, §4.3). Read by the scheduler for the
   issued bundle's `active_mask` and §8's fully-inactive-load suppression.
-- **Shadow control** (`rc_hold`, `rc_clear`, COMBINATIONAL backward). The
-  scheduler applies them as `((bs_clear | rdz_clear) & ~rc_hold) | rc_clear`.
-- **Walk redirect** (`rdr_*`, REGISTERED forward, §4.2). A flop bank qualified
-  by one gate: never high with `rdr_busy`, never for two warps, so the
-  composition ORs it with `alu_unit`'s.
+- **Shadow control** (`rc_hold`, `rc_clear`, COMBINATIONAL backward).
+  `sm_outer_cluster` adds the redirecting warp to `rc_hold` and removes it from
+  `rc_clear`; the scheduler applies `((bs_clear | rdz_clear) & ~rc_hold) | rc_clear`.
+- **Walk redirect** (`rdr_*`, §4.2). Slot flops; only `rdr_valid` is gated, by
+  `!rdr_busy`, so it is never high with `rdr_busy` or for two warps. The
+  composition ORs the valids and selects the payload ALU-first.
 - **Panic** (`pn_*`, §4.8.1). Causes 0x6 (divergent branch, no armed `SETRPC`)
   and 0x5 (divergent branch with `sp == DEPTH`); either suppresses the push.
 
@@ -47,10 +48,10 @@ model. The drain walk and redirect slot correspond to `ALUUnit`'s per-warp
 ELIG is the issue stage's ELIG rank; the dispatch face (EX0) stands at ELIG+4
 and EX3 is `ELIG + issue_pkg::WB_OFF_ALU - 1`.
 
-- **EX0 edge.** `s0_*` captures the warp, the PC (a JOIN's address is its PC)
-  and the JOIN / branch class bits.
+- **EX0 edge.** `s_q[0]` (a `shadow_t`) captures the warp, the PC (a JOIN's
+  address is its PC) and the JOIN / branch class bits.
 - **EX2 (rank s1).** Each warp's answers about its own top are selected by
-  `s1_warp_q` and registered into the s2 verdict (`s2_match_q`, `s2_sw0_q`,
+  `s1.warp` and registered into the s2 verdict (`s2_match_q`, `s2_sw0_q`,
   `s2_rpop_q`, `s2_deep_q`, `s2_rps_q`, `s2_switch_q`, `s2_drain_q`,
   `s2_nextpc_q`).
 - **EX3 (rank s2).** `jn_*` is driven off the verdict flops. A push, a switch,
@@ -119,7 +120,8 @@ and EX3 is `ELIG + issue_pkg::WB_OFF_ALU - 1`.
    not it pushed (the functional model clears on every non-`SETRPC`). Exact
    because the branch's shadow keeps the warp ineligible from issue to
    resolve, and the resolve-side clear reads the same shadow pipe as the JOIN
-   answer. Checked by the arm case of `tb_reconv_stack`.
+   answer. The arm case of `tb_reconv_stack` checks the issue-side set, clear
+   and branch exclusion; the resolve-side clear is unchecked.
 8. **The mask update is registered.** It lands at the end of the resolve cycle
    where the functional model updates atomically at execute; the warp is in its
    branch shadow across the gap, so no consumer reads the mask in between.
@@ -136,31 +138,31 @@ and EX3 is `ELIG + issue_pkg::WB_OFF_ALU - 1`.
     the stack, spent ones included (§2.6: every entry, pending or spent, parks
     at least one lane disjoint from the active set and from every other entry's
     parked lanes), so at `DEPTH == 1 << JOIN_N_W` no run reaches `DEPTH`; a
-    deeper stack is refused at elaboration. At the default depth the 0x5
-    overflow is unreachable, but a smaller `DEPTH` can overflow on a ragged loop.
+    deeper stack is refused at elaboration (`g_drain_n_width`); the 31-entry
+    bound is unchecked. At the default depth the 0x5 overflow is unreachable,
+    but a smaller `DEPTH` can overflow on a ragged loop.
 
 ## Why this shape
 
-**A two-deep flop cache.** The entry a merge-then-switch needs is the one
-below the spent run. At run 1, every iteration of §2.6's worked example 3 (the
-ragged loop), that is `nxt_q`; a one-deep cache would put it in RAM and leave
-the common case unanswerable inside the ALU's window. Run 1 resolves in one
-cycle off `nxt_q`; run >= 2 needs a switched-into group to re-diverge at its
-own rpc, and walks.
+**A two-deep flop cache.** The entry a merge-then-switch needs is the one below the
+spent run. At run 1, every iteration of §2.6's worked example 3 (the ragged loop), that
+is `nxt_q`; a one-deep cache would put it in RAM and leave the common case unanswerable
+inside the ALU's window. Run 1 resolves in one cycle off `nxt_q`; run >= 2 needs a
+switched-into group to re-diverge at its own rpc, and walks.
 
 **One RAM per warp.** The stack (`NUM_WARPS x DEPTH x ENTRY_W` bits) is too large for
-flops. One shared RAM would make every warp's refill, spent-mark write and walk
-step contend for a port, and need an arbiter, per-warp staleness bits, a posted
-write buffer with read bypass, and a pending record for each losing resolve.
-Eight arrays, each with its own read and write port, remove the contention:
-warp A's walk and warp B's resolve proceed in the same cycle. There is no
-arbiter, staleness bit or pending record in the unit.
+flops. One shared RAM would make every warp's refill, spent-mark write and walk step
+contend for a port, and need an arbiter, per-warp staleness bits, a posted write buffer
+with read bypass, and a pending record for each losing resolve. Eight arrays, each
+with its own read and write port, remove the contention: warp A's walk and warp B's
+resolve proceed in the same cycle. There is no arbiter, staleness bit or pending record
+in the unit.
 
-**Asynchronous read.** A pop reads the new `nxt` in the cycle it pops, so the
-cache is coherent at every edge with no refill latency. The read address is a
-function of `sp_q` alone (invariant 6), so the read starts at the edge and
-never waits on the step decode. A registered-read RAM would need a bypass
-around a one-cycle refill to sustain one pop per cycle.
+**Asynchronous read.** A pop reads the new `nxt` in the cycle it pops, so the cache is
+coherent at every edge with no refill latency. The read address is a function of `sp_q`
+alone (invariant 6), so the read starts at the edge and never waits on the step decode.
+A registered-read RAM would need a bypass around a one-cycle refill to sustain one pop
+per cycle.
 
 **The run is known without a walk.** `alu_unit` arms its drain countdown from
 `jn_drain_n` once at EX3, with no handshake. The run can be up to 31 entries,
@@ -173,28 +175,26 @@ and address two cycles before its resolve. Asking the warp's own state at s1
 and registering it (invariant 4) makes each EX3 step `jn_fire && warp match &&
 verdict bit`, and the JOIN answer flops plus one level.
 
-**A per-warp registered redirect slot.** §4.2 carries one redirect per cycle.
-A walk is decoupled from the ALU pipe, so a switch-ending final pop can collide
-with the ALU's own redirect (another warp resolving a mispredict or
-`JOIN_SWITCH`) or with another warp's final pop: walks are per warp and
-concurrent, since a second deep JOIN resolves into the ALU's drain-busy
-fallback while this unit still arms its walk. An unarbitrated output would drop
-a flush. So the final pop completes unconditionally and parks its redirect in
-the warp's slot; the ALU has priority (its redirect cannot be deferred), then
-the lowest pending slot. The walk's state moves from this unit's own flops, and
-`rdr_busy` reaches only the slot's present and clear. Deferral is bounded: each
-walking warp claims the channel once, and a warp whose redirect claims a cycle
-is then absent from EX3 for its refill-and-resolve window, so the ALU's claim
-rate stays below one per cycle and a free cycle arrives within a
-warp-count-bounded window. Merge-ending final pops load no slot.
+**A per-warp registered redirect slot.** §4.2 carries one redirect per cycle. A walk
+is decoupled from the ALU pipe, so a switch-ending final pop can collide with the ALU's
+own redirect (another warp resolving a mispredict or `JOIN_SWITCH`) or with another
+warp's final pop: walks are per warp and concurrent, since a second deep JOIN resolves
+into the ALU's drain-busy fallback while this unit still arms its walk. An unarbitrated
+output would drop a flush. So the final pop completes unconditionally and parks its
+redirect in the warp's slot; the ALU has priority (its redirect cannot be deferred),
+then the lowest pending slot. The walk's state moves from this unit's own flops, and
+`rdr_busy` reaches only the slot's present and clear and the grant's `rc_*` terms.
+Deferral is bounded: each walking warp claims the channel once, and a warp whose
+redirect claims a cycle is then absent from EX3 for its refill-and-resolve window, so
+the ALU's claim rate stays below one per cycle and a free cycle arrives within a
+warp-count-bounded window (unchecked). Merge-ending final pops load no slot.
 
-**A veto and a late clear.** `alu_unit` clears the shadow itself at its drain
-counter's final pop, the cycle a merge-ending walk also ends, so the ordinary
-path needs no `rc_*` term. On the drain-busy fallback the ALU clears at the
-resolve cycle and never again: `rc_hold` vetoes that clear and `rc_clear`
-replaces it when the walk finishes. A veto alone would swallow the warp's only
-clear and hang it. On a switch-ending walk the ALU's counter fires its
-final-pop clear while the redirect is still owed, so `rc_hold` stands there
-too. Both terms qualify the clear at the shadow tracker's input, not the §4.3
-pick network. The timing model's per-warp walk keeps the shadow set until its
-final pop and charges a second multi-merge its full run, the same observable.
+**A veto and a late clear.** `alu_unit` clears the shadow itself at its drain counter's
+final pop, the cycle a merge-ending walk also ends, so the ordinary path needs no `rc_*`
+term. On the drain-busy fallback the ALU clears at the resolve cycle and never again:
+`rc_hold` vetoes that clear and `rc_clear` replaces it when the walk finishes. A veto
+alone would swallow the warp's only clear and hang it. On a switch-ending walk the ALU's
+counter fires its final-pop clear while the redirect is still owed, so `rc_hold` stands
+there too. Both terms qualify the clear at the shadow tracker's input, not the §4.3 pick
+network. The timing model's per-warp walk keeps the shadow set until its final pop and
+charges a second multi-merge its full run, the same observable.

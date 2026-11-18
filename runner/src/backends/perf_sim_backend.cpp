@@ -14,6 +14,7 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 #include <cstring>
 
@@ -73,11 +74,6 @@ struct TimingSmContext {
 };
 
 } // namespace
-
-void PerfSimBackend::load_image(FunctionalModel& model,
-                                const ProgramImage& image) {
-    load_image_into_model(model, image);
-}
 
 PerfSimBackend::FunctionalStatus PerfSimBackend::run_functional_slice(
     FunctionalModel& model, const SimConfig& config, uint64_t max_cycles,
@@ -150,51 +146,28 @@ PerfSimBackend::FunctionalStatus PerfSimBackend::run_functional_slice(
 
 int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
                         int argc, char* argv[]) {
-    // Parse backend-specific options from CLI
-    std::string lookup_table_path;
-    std::string trace_file_path;
-    std::string tensor_boundary_trace_path;
-    std::string memory_boundary_trace_path;
-    std::string copy_boundary_trace_path;
-    std::string issue_boundary_trace_path;
+    RunOptions options;
+    // SM 0's trace paths; a traced multi-SM run captures SM 0 only.
+    TimingTraceOptions sm0_trace;
+    const std::pair<const char*, std::string*> trace_flags[] = {
+        {"--trace-file=", &sm0_trace.output_path},
+        {"--tensor-boundary-trace=", &sm0_trace.tensor_boundary_path},
+        {"--memory-boundary-trace=", &sm0_trace.memory_boundary_path},
+        {"--copy-boundary-trace=", &sm0_trace.copy_boundary_path},
+        {"--issue-boundary-trace=", &sm0_trace.issue_boundary_path},
+    };
     bool json_output = false;
-    uint64_t max_cycles = 0;
-    std::vector<MemoryDumpSpec> memory_dumps;
-
-    for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
-        if (arg.substr(0, 11) == "--dump-mem=") {
-            MemoryDumpSpec spec;
-            if (!parse_memory_dump_spec(arg.substr(11),
-                                        config.external_memory_size_bytes,
-                                        spec)) {
-                return runner_exit::LOAD_CONFIG;
-            }
-            memory_dumps.push_back(spec);
-        } else if (arg.substr(0, 15) == "--lookup-table=") {
-            lookup_table_path = arg.substr(15);
-        } else if (arg.substr(0, 13) == "--trace-file=") {
-            trace_file_path = arg.substr(13);
-        } else if (arg.substr(0, 24) == "--tensor-boundary-trace=") {
-            tensor_boundary_trace_path = arg.substr(24);
-        } else if (arg.substr(0, 24) == "--memory-boundary-trace=") {
-            memory_boundary_trace_path = arg.substr(24);
-        } else if (arg.substr(0, 22) == "--copy-boundary-trace=") {
-            copy_boundary_trace_path = arg.substr(22);
-        } else if (arg.substr(0, 23) == "--issue-boundary-trace=") {
-            issue_boundary_trace_path = arg.substr(23);
-        } else if (arg == "--json") {
-            json_output = true;
-        } else if (arg.substr(0, 13) == "--max-cycles=") {
-            try {
-                max_cycles = std::stoull(arg.substr(13));
-            } catch (const std::exception&) {
-                std::cerr << "Error: invalid --max-cycles value: "
-                          << arg.substr(13) << "\n";
-                return runner_exit::LOAD_CONFIG;
-            }
+    const auto extra_flag = [&](const std::string& arg) {
+        if (arg == "--json") json_output = true;
+        for (const auto& [flag, path] : trace_flags) {
+            if (flag_value(arg, flag, *path)) break;
         }
+        return true;
+    };
+    if (!parse_run_options(argc, argv, config, options, extra_flag)) {
+        return runner_exit::LOAD_CONFIG;
     }
+    const uint64_t max_cycles = options.max_cycles;
 
     if (config.start_pc == 0 && image.entry_pc != 0) {
         config.start_pc = image.entry_pc;
@@ -220,36 +193,23 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
         sm_config.sm_id = sm_id;
         out = std::make_unique<FunctionalModel>(sm_config, shared_memory);
         try {
-            load_image(*out, image);
+            load_image_into_model(*out, image);
         } catch (const std::exception& e) {
             std::cerr << "Error loading program image: " << e.what() << "\n";
             return runner_exit::LOAD_CONFIG;
         }
-        if (!lookup_table_path.empty()) {
+        if (!options.lookup_table_path.empty()) {
             try {
-                load_lookup_table(*out, lookup_table_path);
+                load_lookup_table(*out, options.lookup_table_path);
             } catch (const std::exception& e) {
                 std::cerr << "Error loading lookup table: " << e.what() << "\n";
                 return runner_exit::LOAD_CONFIG;
             }
         }
-        for (int i = 1; i < argc; ++i) {
-            std::string arg = argv[i];
-            if (arg.substr(0, 7) != "--data=") continue;
-            std::string spec = arg.substr(7);
-            auto at_pos = spec.find('@');
-            if (at_pos == std::string::npos) {
-                std::cerr << "Error: --data requires format <file>@<addr>\n";
-                return runner_exit::LOAD_CONFIG;
-            }
-            std::string data_path = spec.substr(0, at_pos);
-            uint32_t addr;
-            try {
-                addr = static_cast<uint32_t>(
-                    std::stoul(spec.substr(at_pos + 1), nullptr, 0));
-            } catch (const std::exception&) {
-                std::cerr << "Error: invalid address in --data: "
-                          << spec.substr(at_pos + 1) << "\n";
+        for (const std::string& spec : options.data_preloads) {
+            std::string data_path;
+            uint32_t addr = 0;
+            if (!parse_data_preload(spec, data_path, addr)) {
                 return runner_exit::LOAD_CONFIG;
             }
             try {
@@ -334,7 +294,7 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
             }
         }
 
-        if (!write_memory_dumps(memory_dumps, byte_reader)) {
+        if (!write_memory_dumps(options.memory_dumps, byte_reader)) {
             return runner_exit::LOAD_CONFIG;
         }
         return runner_exit::CLEAN;
@@ -344,8 +304,6 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
     // One SM runs its TimingModel alone. N SMs run in lockstep under MultiSmMachine,
     // whose cycle count is the launch's length; each SM's port (spec §6.8) is
     // built here and handed to its TimingModel so the machine can read the seam's idle.
-    // Trace and boundary-trace paths name one file, so a traced multi-SM run captures
-    // SM 0 only.
     std::vector<std::unique_ptr<TimingSmContext>> contexts;
     contexts.reserve(num_sms);
     // The F2 HBM fabric, shared by every SM's channels and stepped by MultiSmMachine;
@@ -363,14 +321,8 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
         auto ctx = std::make_unique<TimingSmContext>();
         const int status = build_model(sm, ctx->config, ctx->model);
         if (status != runner_exit::CLEAN) return status;
-        TimingTraceOptions trace_options;
-        if (sm == 0) {
-            trace_options.output_path = trace_file_path;
-            trace_options.tensor_boundary_path = tensor_boundary_trace_path;
-            trace_options.memory_boundary_path = memory_boundary_trace_path;
-            trace_options.copy_boundary_path = copy_boundary_trace_path;
-            trace_options.issue_boundary_path = issue_boundary_trace_path;
-        }
+        const TimingTraceOptions trace_options =
+            (sm == 0) ? sm0_trace : TimingTraceOptions{};
         if (num_sms > 1) {
             try {
                 ctx->memory = make_soc_memory_port(ctx->config, ctx->stats, hbm_fabric);
@@ -390,15 +342,10 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
 
     bool panicked = false;
     uint32_t panicked_sm = 0;
-    bool timed_out = false;
     if (num_sms == 1) {
         TimingSmContext& ctx = *contexts[0];
-        const TimingModel::RunStatus status = ctx.timing->run(max_cycles);
-        if (ctx.model->is_panicked()) {
-            panicked = true;
-        } else if (status == TimingModel::RunStatus::CyclesExhausted) {
-            timed_out = true;
-        }
+        ctx.timing->run(max_cycles);
+        panicked = ctx.model->is_panicked();
     } else {
         std::vector<MultiSmSlot> slots(num_sms);
         for (uint32_t sm = 0; sm < num_sms; ++sm) {
@@ -421,7 +368,6 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
             panicked_sm = machine.panicked_sm();
         } else if (status == MultiSmMachine::Status::CyclesExhausted) {
             std::cerr << "Timing model: max cycles reached (" << max_cycles << ")\n";
-            timed_out = true;
         }
         // The machine's cycle count (the launch's length) comes first; the per-SM
         // reports follow, each SM's cycles being the cycles it ran to DONE.
@@ -486,7 +432,7 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
         }
     }
 
-    if (!write_memory_dumps(memory_dumps, byte_reader)) {
+    if (!write_memory_dumps(options.memory_dumps, byte_reader)) {
         return runner_exit::LOAD_CONFIG;
     }
 

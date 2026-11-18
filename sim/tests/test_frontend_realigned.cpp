@@ -539,8 +539,8 @@ TEST_CASE("Reconvergence stack: a switch-ending walk's redirect leaves the per-w
             const RedirectRequest& req = f.alu.next_redirect();
             if (req.valid && req.warp_id == 0 && redirect0 == 0) redirect0 = n;
             if (req.valid && req.warp_id == 2 && redirect2 == 0) redirect2 = n;
-            if (resolve == 0 && f.stats.join_switches == 1) resolve = n;
             f.alu.commit();
+            if (resolve == 0 && f.stats.join_switches == 1) resolve = n;
             f.tracker.commit();
         }
         return std::array<uint64_t, 3>{resolve, redirect0, redirect2};

@@ -27,16 +27,17 @@ REGISTERED head and skid in front of a `prim_ram_sdp` instance at
 ```
 push -----+--> bypass ------------------------------+
           |                                          v
-          +--> prim_ram_sdp --> read bus (rd_s1_q) --+--> [skid] -> [head]
+          +--> prim_ram_sdp --> read bus (rd_s1_q) --+--> first free of [head], [skid]
 ```
 
 Three slots can hold an entry outside the RAM: the head, the skid behind it,
-and the RAM's read-data register (the bus).
+and the RAM's read-data register (the bus). An entry entering the output path
+takes the first slot free after the pop; the skid moves to the head on a pop.
 
 | Event at cycle T | Visible at T+1 |
 |---|---|
 | push into an empty FIFO | the pushed entry at the head, through the bypass; it never makes the RAM round trip |
-| pop at `size_q >= 2` | the next entry at the head, from the skid, the bus, or a bypass |
+| pop at `size_q >= 2` | the next entry at the head, from the skid if it is occupied, else from the bus (invariant 1 rules out the RAM) |
 | `rd_issue` | the read datum on `rd_s1_q`, held there until captured |
 
 A push goes to the RAM unless the RAM is empty and the output path has a slot
@@ -70,7 +71,9 @@ when head and skid are both free after the pop.
    on it. Checked: `p_ram_cnt_bound`, `p_no_rdw_collision`,
    `p_no_read_of_empty_ram`.
 6. **A stalled cycle is a no-op.** Checked: `p_stall_no_ram_access`,
-   `p_stall_holds_state`, `p_stall_holds_head_data`.
+   `p_stall_holds_state`, `p_stall_holds_head_data`; `skid_data_q` has no
+   property and is covered only end to end, by the freeze-twin case in
+   `rtl/tb/fifo_ram`.
 
 ## Why this shape
 
@@ -82,8 +85,10 @@ when head and skid are both free after the pop.
   The head and skid data registers are the enabled registers that capture
   `rd_s1_q` before a later read can overwrite it.
 - **Three slots outside the RAM.** A short queue never touches the RAM, and
-  read-ahead keeps the bus loaded whenever the RAM holds anything, which is
-  what the one-cycle pop-to-next-head promise needs. It is also why `DEPTH`
-  must be at least 4.
+  read-ahead keeps the skid or the bus loaded whenever the RAM holds anything
+  (invariant 1), which is what the one-cycle pop-to-next-head promise needs.
+  It is also the stated reason `DEPTH` must be at least 4; the requirement is
+  unguarded, and that the code depends on it is unchecked.
 - **Power-of-two RAM.** The RAM has `2**$clog2(DEPTH)` rows so its pointers
-  wrap by truncation; a power-of-two `DEPTH` wastes nothing.
+  wrap by truncation; a power-of-two `DEPTH` adds no rounding rows (the RAM
+  still never holds more than `DEPTH - 2` entries, invariant 5).
