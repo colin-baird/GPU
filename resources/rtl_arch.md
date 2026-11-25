@@ -6160,7 +6160,7 @@ silently, which collapsed ~3.9 K flops of banding on the ALU probe's first run.
 | `common/clocks_shell.xdc` | the single-clock companion: `clk` at 4.000 ns alone, for the soc-scope units entirely in the shell domain (`soc_csr`, `load_bridge`, `load_router`). 250 MHz and not 150: these units exist only in the F2 build, so rule 7's Quartus/A6 authority does not reach them and a Cyclone V period would measure nothing |
 | `worker_status.sh` | symlink to `probes/worker_status.sh`, which shows both tools' in-flight flows, every completion marker, and free memory (the Vivado admission gate) |
 | `results_index.tsv` | tracked: one row per job, the latest harvest's verdict, provenance (commit, dirty, constraint file, clock period) and headline numbers (slack, `impl_status`, `lut`/`ff`/`lut_mem`/`bram_tile`/`uram`/`dsp`) |
-| `<probe>/expected.json` (12) | each probe's pre-registered gates as `{checks, note}`, the note at most 200 characters; the reasons behind each number and the round record are the probe's row in `rtl/synth/vivado/README.md` |
+| `<probe>/expected.json` (13) | each probe's pre-registered gates as `{checks, note}`, the note at most 200 characters; the reasons behind each number and the round record are the probe's row in `rtl/synth/vivado/README.md` |
 | `soc_top/fmax.xdc`, `ram_sdp_dc/clocks.xdc`, `hbm_port_mux/clocks.xdc` | probe-specific constraint files: `soc_top`'s campaign 3.2 ns over-constraint; the dual-clock RAM wrapper's `wr_clk`/`rd_clk` both at the fast 2.222 ns (the wrapper sits in both crossing directions); `hbm_port_mux`'s `axi_clk` at 450 MHz alone (the two idle inputs are asynchronous by design) |
 
 ---

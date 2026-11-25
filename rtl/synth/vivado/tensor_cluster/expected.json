@@ -1,0 +1,13 @@
+{
+  "checks": {
+    "impl_status": {"eq": "Successful"},
+    "uram": {"eq": 0},
+    "dsp": {"le": 262},
+    "bram_tile": {"le": 40},
+    "lut_mem": {},
+    "worst_setup_slack_ns": {},
+    "lut": {},
+    "ff": {}
+  },
+  "note": "V13, the tensor cluster at 4.000 ns: the array's multipliers are the only DSP, TMEM and the command queue the only block RAM; the rest is census. Record and reasons: README.md, probe V13."
+}

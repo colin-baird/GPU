@@ -410,6 +410,7 @@ summary lines of the form `N Infos, 0 Warnings, 0 Critical Warnings and
 | Symptom | Cause | Fix |
 |---|---|---|
 | Segfault immediately on launch | Binary run directly, not via the wrapper (rosettad AOT) | Use `~/.local/bin/vivado` |
+| Flow dies in seconds, `.flow.done` `status=126`, `run.log` ends `.../unwrapped/lnx64.o/vivado: cannot execute binary file: Exec format error` (the liveness check still passes: it tests only for the wrappers) | The kernel has no x86-64 handler: `ls /proc/sys/fs/binfmt_misc/` shows no `RosettaLinux`. A restart of `systemd-binfmt.service` (an unattended upgrade of libc or systemd does one; measured 2026-11-24) clears the table and re-registers only the `binfmt.d` entries, and Parallels registers Rosetta through `binfmt-support` instead | `sudo update-binfmts --enable RosettaLinux` on the worker, then `vivado -version` to confirm. A VM reboot also restores it. The Quartus wrappers fail the same way for the same reason |
 | `uname`-related "unsupported architecture" | Shim not on PATH | Use the wrapper; do not hand-roll the env |
 | "output directory does not exist" | `~` in a Tcl path | Absolute paths |
 | WNS `1e+30`; "Timing had been disabled during Placer" | No XDC read, so no clocks | Read an XDC; never quote that slack as a pass |
