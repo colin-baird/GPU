@@ -1,3 +1,7 @@
 job	rev	verdict	commit	dirty	xdc	clock_period_ns	worst_setup_slack_ns	worst_hold_slack_ns	impl_status	lut	ff	lut_mem	bram_tile	uram	dsp	staged
+vv-mult8-s-p3	mult8_s_p3	PASS	d5c28a6c1d5c3eb8eee95007f4f7438ac1592121	0	common/clocks_shell.xdc	4.0	3.068	0.1	Successful	1	0	0	0	0	1	2026-11-25T21:44:13Z
+vv-sm-top-dp	sm_top	PASS	d5c28a6c1d5c3eb8eee95007f4f7438ac1592121	0	common/clocks_shell.xdc	4.0	0.066	0.014	Successful	83948	78741	3901	137	0	276	2026-11-25T21:48:38Z
 vv-sm-top-dp-base	sm_top	PASS	9acecf21d530a704a1f50c16d39556b4acd346fd	0	common/clocks_shell.xdc	4.0	0.148	0.004	Successful	86705	80826	6244	137	0	282	2026-11-25T07:57:08Z
+vv-tensor-array	tensor_array	PASS	d5c28a6c1d5c3eb8eee95007f4f7438ac1592121	0	common/clocks_shell.xdc	4.0	0.699	0.032	Successful	3113	6642	5	0	0	256	2026-11-25T23:20:33Z
+vv-tensor-cluster	tensor_cluster	PASS	d5c28a6c1d5c3eb8eee95007f4f7438ac1592121	0	common/clocks_shell.xdc	4.0	0.447	0.034	Successful	9289	15882	9	33	0	256	2026-11-25T23:26:41Z
 vv-tensor-cluster-base	tensor_cluster	PASS	9acecf21d530a704a1f50c16d39556b4acd346fd	0	common/clocks_shell.xdc	4.0	0.257	0.028	Successful	11974	17613	2384	33	0	262	2026-11-25T07:57:53Z

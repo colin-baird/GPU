@@ -6,6 +6,8 @@ rtl_units(tensor_dpu tensor_array tensor_mem tensor_cmd_fe tensor_stage tensor_s
           tensor_smem_cluster)
 # The dedicated engine-write form, one parameter from the client form.
 rtl_unit_variant(smem_unit_eng_dedicated smem_unit -GENG_WRITE_CLIENT=0)
+# The single-bank activation input stage, one parameter from the four-bank default.
+rtl_unit_variant(tensor_array_one_bank tensor_array -GA_IN_REPL=1)
 
 if(NOT RTL_TBS)
     return()

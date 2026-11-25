@@ -28,7 +28,7 @@
 //   5. DIM is a power of two (the beat counter wraps at DIM); 2 <= SLOTS; A_IN_REPL divides DIM.
 module tensor_array #(
     parameter int unsigned SLOTS     = tensor_pkg::TENSOR_STAGE_PAIR_SLOTS,
-    parameter int unsigned A_IN_REPL = 1
+    parameter int unsigned A_IN_REPL = 4
 ) (
     input  logic                                             clk,
     input  logic                                             rst_n,

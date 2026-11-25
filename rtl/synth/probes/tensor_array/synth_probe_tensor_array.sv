@@ -97,8 +97,7 @@ module synth_probe_tensor_array (
     logic [OUT_W-1:0] out_data_q;
 
     tensor_array #(
-        .SLOTS    (SLOTS),
-        .A_IN_REPL(1)
+        .SLOTS(SLOTS)
     ) u_array (
         .clk            (clk),
         .rst_n          (rst_n),

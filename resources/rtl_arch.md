@@ -805,7 +805,7 @@ The tensor core's datapath (spec §2.2 / §4.6.1): an input stage, `DIM` per-uni
 `tensor_dpu` instances whose output registers ARE the output row, and a reset-qualified valid
 pipeline that is **the** qualifier for every `no-reset` datapath register in the unit and in its
 children. Parameters: `SLOTS` (the staging pair slots, default `TENSOR_STAGE_PAIR_SLOTS` = 2, at
-least 2) and `A_IN_REPL` (activation input-stage banks, default 1, dividing `DIM`).
+least 2) and `A_IN_REPL` (activation input-stage banks, default 4, dividing `DIM`).
 
 - **Ports.** `a_row_valid_q` / `a_row_data_q` / `a_row_slot_q` (REGISTERED forward): runs of exactly
   `DIM` consecutive beats, rows of A in order, byte `k` of beat `i` = `A[i][k]`, runs abutting but
@@ -834,8 +834,8 @@ least 2) and `A_IN_REPL` (activation input-stage banks, default 1, dividing `DIM
   product's operands travel together from there.
 - **Replicas.** Each unit has its own registered `{commit, slot}` replica, `(* dont_touch = "yes" *)`
   on the register (rule 7), because the commit and slot fan out to 2,048 mux bits and 256 enables;
-  the activation input stage is replicated `A_IN_REPL` times under the same attribute (default 1, a
-  fit-round knob). The slot select is combinational fabric in front of the multipliers' `b`.
+  the activation input stage is replicated `A_IN_REPL` times under the same attribute (default 4, one
+  bank per four units, so no bank flop drives more than four DSP columns). The slot select is combinational fabric in front of the multipliers' `b`.
 - **Freeze.** `stall` arrives as `DIM` identical replicas, **one per dot-product unit**: bit `j`
   gates unit `j` (its taps and tree), bit 0 additionally gates the input stage, the commit/slot
   replicas, the beat counter, the valid pipeline and the row-index pipe. `out_row_valid_q` is HELD
