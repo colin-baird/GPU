@@ -1,20 +1,25 @@
 // replay_tensor_array — L2 workload trace replay for rtl/core/tensor_array.sv.
 //
-// DUT boundary driven:   w_row_valid_q / w_row_data_q, a_row_valid_q /
-//                        a_row_data_q, stall.
+// DUT boundary driven:   a_row_valid_q / a_row_data_q / a_row_slot_q,
+//                        w_plane_q, stall.
 // DUT boundary observed:  out_row_valid_q / out_row_idx_q / out_row_last_q /
 //                        out_row_data_q.
 //
 // Where the numbers come from:
-//   * The BEAT SCHEDULE is the trace's. Each TMMA's weight-stream start is
-//     S = C - (array_dim + 2*array_dim + mac_pipeline_depth +
-//     rmw_pipeline_depth) from its completion cycle C, every term read from the
-//     capture's CONFIG line. Weight beats occupy [S, S+array_dim-1] and
-//     activation beats [S+1, S+array_dim], which is tensor_array.sv's
-//     documented stream contract.
+//   * The BEAT SCHEDULE is the trace's. Each TMMA's start is
+//     S = C - (array_dim + L + rmw_pipeline_depth) from its completion cycle C,
+//     L = array_in_stage + mac_pipeline_depth + sum_pipeline_depth, every term
+//     read from the capture's CONFIG line. Activation beats occupy
+//     [S+1, S+array_dim], which is tensor_array.sv's documented stream
+//     contract.
+//   * The WEIGHT PLANES follow the staging buffer's pair slots: TMMAs take the
+//     slots round-robin in start order, and a slot's plane holds its tile from
+//     the cycle after the slot's previous commit through this tile's commit
+//     cycle, S + 1 + array_in_stage -- the only cycle the array may read it --
+//     so a DUT that read the plane on any other cycle sees another tile.
 //   * The OPERAND BYTES are the seeded generator's, un-permuted out of the
-//     section 2.2 swizzled layout exactly as the staging buffer's read-out does
-//     (spec section 4.6.1).
+//     section 2.2 swizzled layout exactly as the staging buffer's fill write
+//     does (spec section 4.6.1).
 //   * The EXPECTED VALUES are execute_tmma_tile()'s raw product tile.
 //   * The EXPECTED CYCLES are the trace's TMEM_WRITE cycles minus
 //     rmw_pipeline_depth: the array commits an output row that far ahead of the
@@ -39,8 +44,8 @@
 #include <sstream>
 #include <vector>
 
-// tensor_array takes the §4.7 freeze as one replica per PE row; every replica
-// carries the same level, and all of them must be driven.
+// tensor_array takes the §4.7 freeze as one replica per dot-product unit; every
+// replica carries the same level, and all of them must be driven.
 template <>
 struct rtl_replay::StallReplicas<Vtensor_array> {
     static constexpr int kBits = rtl_replay::kTensorArrayStallReplicas;
@@ -51,14 +56,23 @@ namespace {
 using namespace rtl_replay;
 
 constexpr int DIM = static_cast<int>(gpu_sim::TENSOR_ARRAY_DIM);
+// tensor_pkg::TENSOR_STAGE_PAIR_SLOTS, the built DUT's SLOTS.
+constexpr int SLOTS = 2;
 
 using Row8 = std::array<int8_t, gpu_sim::TENSOR_ARRAY_DIM>;
 
 struct BeatIn {
-    bool w_valid = false;
-    Row8 w_row{};
     bool a_valid = false;
     Row8 a_row{};
+    int slot = 0;
+};
+
+// One slot's plane over a window of logical cycles: the tile it holds on
+// [from, to].
+struct PlaneSpan {
+    uint64_t from = 0;
+    uint64_t to = 0;
+    Tile8 tile{};
 };
 
 struct RowOut {
@@ -66,6 +80,21 @@ struct RowOut {
     bool last = false;
     std::array<int32_t, gpu_sim::TENSOR_ARRAY_DIM> data{};
 };
+
+template <class Port>
+void pack_plane(const Tile8& tile, int slot, Port& port) {
+    for (int k = 0; k < DIM; k++) {
+        for (int w = 0; w < 4; w++) {
+            uint32_t word = 0;
+            for (int b = 0; b < 4; b++) {
+                word |= static_cast<uint32_t>(
+                            static_cast<uint8_t>(tile[k][w * 4 + b]))
+                        << (8 * b);
+            }
+            port[(slot * DIM + k) * 4 + w] = word;
+        }
+    }
+}
 
 void pack_row(const Row8& row, VlWide<4>& port) {
     for (int w = 0; w < 4; w++) {
@@ -116,6 +145,9 @@ int main(int argc, char** argv) {
     // ---- build the per-logical-cycle stimulus and expectation maps --------
     std::map<uint64_t, BeatIn> inputs;
     std::map<uint64_t, RowOut> expected;
+    std::vector<PlaneSpan> planes[SLOTS];
+    uint64_t next_from[SLOTS] = {};
+    int next_slot = 0;
     bool mutated_operand = false;
     bool shifted_beats = false;
 
@@ -123,34 +155,38 @@ int main(int argc, char** argv) {
         if (op.type != TraceOpType::TMMA) {
             continue;
         }
-        if (op.weight_start < trace.anchor_logical) {
-            std::cerr << "replay_tensor_array: a TMMA's weight stream starts "
-                         "before the trace anchor -- the capture begins mid-op\n";
+        if (op.tmma_start < trace.anchor_logical) {
+            std::cerr << "replay_tensor_array: a TMMA starts before the trace "
+                         "anchor -- the capture begins mid-op\n";
             return 2;
         }
-        uint64_t weight_start = op.weight_start;
+        const int slot = next_slot;
+        next_slot = (next_slot + 1) % SLOTS;
+        uint64_t beat0 = op.tmma_start + 1;
         if (options.mutation == Mutation::BEAT_SHIFT && !shifted_beats) {
-            // One cycle of weight-beat skew, values untouched: the timing half
-            // of the mutation gate.
-            weight_start += 1;
+            // One cycle of activation-beat skew, values untouched: the timing
+            // half of the mutation gate.
+            beat0 += 1;
             shifted_beats = true;
         }
-        for (int k = 0; k < DIM; k++) {
-            BeatIn& beat = inputs[weight_start + static_cast<uint64_t>(k)];
-            beat.w_valid = true;
-            beat.w_row = op.b_tile[k];
+        for (int i = 0; i < DIM; i++) {
+            BeatIn& beat = inputs[beat0 + static_cast<uint64_t>(i)];
+            beat.a_valid = true;
+            beat.a_row = op.a_tile[i];
+            beat.slot = slot;
         }
+        PlaneSpan span;
+        span.from = next_from[slot];
+        span.to = op.tmma_start + 1 + config.array_in_stage;
+        span.tile = op.b_tile;
         if (options.mutation == Mutation::OPERAND_BIT && !mutated_operand) {
             // One flipped bit in one driven weight byte, timing untouched: the
             // value half of the mutation gate.
-            inputs[weight_start].w_row[0] ^= int8_t{1};
+            span.tile[0][0] ^= int8_t{1};
             mutated_operand = true;
         }
-        for (int i = 0; i < DIM; i++) {
-            BeatIn& beat = inputs[op.weight_start + 1 + static_cast<uint64_t>(i)];
-            beat.a_valid = true;
-            beat.a_row = op.a_tile[i];
-        }
+        planes[slot].push_back(span);
+        next_from[slot] = span.to + 1;
         // The array commits an output row rmw_pipeline_depth cycles before the
         // capture's write-present record for that row: the row exits the array,
         // its old value's TMEM read is presented on that same cycle, and the
@@ -194,10 +230,10 @@ int main(int argc, char** argv) {
     Vtensor_array dut;
     dut.rst_n = 0;
     rtl_replay::drive_stall(dut, false);
-    dut.w_row_valid_q = 0;
     dut.a_row_valid_q = 0;
-    pack_row(Row8{}, dut.w_row_data_q);
+    dut.a_row_slot_q = 0;
     pack_row(Row8{}, dut.a_row_data_q);
+    for (int slot = 0; slot < SLOTS; slot++) pack_plane(Tile8{}, slot, dut.w_plane_q);
     for (int i = 0; i < 2; i++) {
         dut.clk = 0;
         dut.eval();
@@ -207,6 +243,7 @@ int main(int argc, char** argv) {
     dut.rst_n = 1;
 
     uint64_t logical = trace.anchor_logical;
+    size_t plane_pos[SLOTS] = {};
     uint8_t held_valid = 0;
     uint8_t held_idx = 0;
     uint8_t held_last = 0;
@@ -219,10 +256,20 @@ int main(int argc, char** argv) {
         // the producer freezes on the same wire the DUT does.
         const auto beat = inputs.find(logical);
         const BeatIn in = beat != inputs.end() ? beat->second : BeatIn{};
-        dut.w_row_valid_q = in.w_valid ? 1 : 0;
         dut.a_row_valid_q = in.a_valid ? 1 : 0;
-        pack_row(in.w_row, dut.w_row_data_q);
+        dut.a_row_slot_q = static_cast<uint8_t>(in.slot);
         pack_row(in.a_row, dut.a_row_data_q);
+        for (int slot = 0; slot < SLOTS; slot++) {
+            std::vector<PlaneSpan>& spans = planes[slot];
+            while (plane_pos[slot] < spans.size() &&
+                   spans[plane_pos[slot]].to < logical) {
+                plane_pos[slot]++;
+            }
+            const bool held = plane_pos[slot] < spans.size() &&
+                              spans[plane_pos[slot]].from <= logical;
+            pack_plane(held ? spans[plane_pos[slot]].tile : Tile8{}, slot,
+                       dut.w_plane_q);
+        }
         rtl_replay::drive_stall(dut, freeze);
 
         dut.clk = 0;

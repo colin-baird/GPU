@@ -20,7 +20,7 @@
  *      alternative when a divergent region's serialization cost matters
  *      (see kernel_cc_programming_model.md, Performance guidance).
  *   2. Weight-stationary TENSOR CORE, not a per-lane accumulator file. A 16x16
- *      systolic array computes 16x16x16 INT8x INT8->INT32 tile matmuls directly
+ *      tensor array computes 16x16x16 INT8x INT8->INT32 tile matmuls directly
  *      out of the shared-memory scratchpad, accumulating into a dedicated
  *      SM-global Tensor Memory (TMEM, spec sec 2.2/7.1) — NOT the GPRs and NOT
  *      per-lane. `gpu_tmma_lo`/`gpu_tmma_hi` enqueue one tile-matmul each
@@ -272,7 +272,7 @@ GPU_INLINE void gpu_barrier(void)   { __syncthreads(); }
 GPU_INLINE void gpu_grid_sync(void) { __asm__ volatile(".insn i 0x5b, 0x7, x0, x0, 0" ::: "memory"); }
 
 /* ---------------------------------------------------------------------------
- * Tensor core (weight-stationary 16x16 systolic array -> TMEM). See the
+ * Tensor core (weight-stationary 16x16 tensor array -> TMEM). See the
  * hardware-truths block above for the async/drain/immediate-row contract.
  * `row` (and, for the TMMA pair, the whole instruction) must be a compile-time
  * literal -2048..2047 (the assembler bounds .insn i immediates to the signed

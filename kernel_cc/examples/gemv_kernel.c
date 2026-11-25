@@ -2,7 +2,7 @@
  * gemv_kernel.c — C port of tests/gemv/gemv_kernel.S (kernel_cc frontend demo).
  *
  * Tensor-core GEMV: y[row] = sum_k W[row][k] * x[k], via the weight-stationary
- * 16x16 systolic array. Each warp produces 32 output rows (one LO/HI TMEM row
+ * 16x16 tensor array. Each warp produces 32 output rows (one LO/HI TMEM row
  * pair) reducing K=256 in sixteen 16-wide tiles. See gemv_kernel.S's header
  * comment for the full A/B-tile derivation (this is a line-for-line port).
  *

@@ -183,12 +183,12 @@ BoundaryTrace parse_boundary_trace(const std::string& path) {
             if (saw_config) {
                 fail(path, line, "duplicate CONFIG line");
             }
-            // Seven fields, plus an OPTIONAL eighth naming the array's
-            // beat-bus input register. A capture that omits it is read at the
-            // schema's pinned kTensorArrayInStage; anything else in that
-            // position is a schema bump and a hard error, as a wrong key
-            // anywhere on this line is.
-            if (line.fields.size() != 8) {
+            // Seven fields, plus an OPTIONAL eighth naming the array's input
+            // register and, only after it, an OPTIONAL ninth naming its adder
+            // tree's depth. A capture that omits one is read at the schema's
+            // pinned value; anything else in either position is a schema bump
+            // and a hard error, as a wrong key anywhere on this line is.
+            if (line.fields.size() != 8 && line.fields.size() != 9) {
                 expect_fields(path, line, 7);
             }
             trace.config.array_dim =
@@ -203,9 +203,13 @@ BoundaryTrace parse_boundary_trace(const std::string& path) {
                 parse_keyed(path, line, line.fields[5], "shared_mem_banks");
             trace.config.num_warps =
                 parse_keyed(path, line, line.fields[6], "num_warps");
-            if (line.fields.size() == 8) {
+            if (line.fields.size() >= 8) {
                 trace.config.array_in_stage =
                     parse_keyed(path, line, line.fields[7], "array_in_stage");
+            }
+            if (line.fields.size() == 9) {
+                trace.config.sum_pipeline_depth =
+                    parse_keyed(path, line, line.fields[8], "sum_pipeline_depth");
             }
             if (trace.config.array_dim == 0 ||
                 trace.config.shared_mem_banks == 0) {

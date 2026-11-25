@@ -23,9 +23,9 @@
 namespace rtl_replay {
 
 // The tensor units' replica counts, mirroring the RTL's own: tensor_array
-// takes one copy per PE ROW, and both cluster nodes take TC_STALL_REPL, whose
-// elaboration guard in tensor_core_cluster.sv pins it to DIM + 5 +
-// TS_STALL_REPL -- the array's row replicas, one for tensor_cmd_fe,
+// takes one copy per dot-product unit, and both cluster nodes take
+// TC_STALL_REPL, whose elaboration guard in tensor_core_cluster.sv pins it to
+// DIM + 5 + TS_STALL_REPL -- the array's replicas, one for tensor_cmd_fe,
 // tensor_stage's own slice, one each for tensor_seq and tensor_drain, and two
 // for tensor_mem's accumulate and move/read halves (the cluster's FREEZE map
 // holds the assignment). Declaring fewer than the RTL has leaves the surplus

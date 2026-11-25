@@ -12,3 +12,5 @@ load_bridge	load_bridge	1800	-	common/clocks_shell.xdc	load_bridge.f
 load_router	load_router	1800	-	common/clocks_shell.xdc	load_router.f
 hbm_port_mux	hbm_port_mux	1800	-	hbm_port_mux/clocks.xdc	hbm_port_mux.f
 tensor_cluster	synth_probe_tensor_cluster	7200	-	common/clocks_shell.xdc	synth_probe_tensor_cluster.f
+mult8_s_p3	prim_mult8_s_p3	1800	-	common/clocks_shell.xdc	prim_mult8_s_p3.f
+tensor_array	synth_probe_tensor_array	7200	-	common/clocks_shell.xdc	synth_probe_tensor_array.f

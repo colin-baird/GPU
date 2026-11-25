@@ -15,9 +15,7 @@
 // single product register INTO the DSP pipeline banks as PARTIAL
 // registers, which leaves the 64-bit fabric partial-combine in the
 // consumer's cycle (~6.9 ns with the consumer's own select and routing).
-// The s_q stage gives that combine its own cycle — the same fabric
-// post-register the 8x8 MAC path needed (tensor_pe's third stage), at the
-// wider width.
+// The s_q stage gives that combine its own cycle.
 //
 // Wrapper artifacts (rtl/CLAUDE.md rule 2):
 //   1. Behavioral model: this file — the inference template below IS the
@@ -40,7 +38,7 @@
 //      (en gates all three stages together — the parent's global freeze).
 //      Exact two's-complement 66-bit product, no rounding, no saturation.
 //      No reset; power-up contents undefined (X) — parents must qualify
-//      consumption exactly as for prim_mult8_s_p2 (reset-qualified valid
+//      consumption exactly as for prim_mult8_s_p3 (reset-qualified valid
 //      pipeline). DSP register banks power up to 0 on real silicon, a
 //      strictly safer value than the model's X.
 //

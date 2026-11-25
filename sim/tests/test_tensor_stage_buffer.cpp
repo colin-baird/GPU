@@ -11,10 +11,9 @@
 //     contiguous 256-B tile is exactly two such reads.
 //   * A and B are fetched on SEPARATE cycles, never concurrently. That is
 //     what makes inter-stream bank contention structurally impossible.
-//   * Start gate, not mid-stream stall. A TMMA's weight stream may only
-//     BEGIN once both operands are fully resident. The array is never
-//     stalled mid-tile -- a systolic array on a fixed cadence has no
-//     backpressure path.
+//   * Start gate, not mid-stream stall. A TMMA's tile may only START once
+//     both operands are fully resident. The array is never stalled mid-tile
+//     -- an array on a fixed cadence has no backpressure path.
 //   * Decide at k, act at k+1. Claiming the slot and latching the fill
 //     descriptor is one cycle; driving the scratchpad address port is the
 //     next. The reads therefore run on k+1..k+4 and the ownership request has
@@ -112,7 +111,7 @@ struct StageFixture {
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// Claim: the weight stream may not begin until BOTH operands are resident --
+// Claim: the tile may not start until BOTH operands are resident --
 // the start gate (spec sec 4.6.1).
 //
 // Closed-form derivation for a lone TMMA accepted on logical cycle 1
@@ -125,22 +124,23 @@ struct StageFixture {
 //                    address is driven (the decide/act split, spec sec 4.6.1).
 //   cycles 4..7:     the fill's reads: 2 bank rows for A plus 2 for B = 4,
 //                    one per cycle, from the cycle after the decision.
-//   cycle 8:         operands resident -> weight_start S = 8.
-//   cycle 8+55=63:   completion (S + array_dim + (input_stage + 2*array_dim +
-//                    mac_pipeline_depth) + tmem_rmw_pipeline_depth, spec sec
-//                    4.6.1 -- completion fires the cycle the final TMEM
-//                    accumulate write is presented).
-// A model that started the stream without waiting for the fill would
-// complete at cycle 58 (S = 3); one that stalled the array mid-tile would
-// complete later than 63. Both are excluded by the exact assertion.
+//   cycle 8:         operands resident -> tile start S = 8.
+//   cycle 8+25=33:   completion (S + array_dim + (input_stage +
+//                    mac_pipeline_depth + sum_pipeline_depth) +
+//                    tmem_rmw_pipeline_depth, spec sec 4.6.1 -- completion
+//                    fires the cycle the final TMEM accumulate write is
+//                    presented).
+// A model that started the tile without waiting for the fill would
+// complete at cycle 28 (S = 3); one that stalled the array mid-tile would
+// complete later than 33. Both are excluded by the exact assertion.
 // ---------------------------------------------------------------------------
-TEST_CASE("TensorStageBuffer: a TMMA's weight stream starts only after its "
+TEST_CASE("TensorStageBuffer: a TMMA's tile starts only after its "
           "4-fetch fill completes",
           "[tensor][stage]") {
     StageFixture f;
     const auto completions = f.run_tmmas({{0x0000, 0x4000}});
     REQUIRE(completions.size() == 1);
-    CHECK(completions[0] == 63);
+    CHECK(completions[0] == 33);
 
     CHECK(f.stats.tensor_stage_fills == 1);
     CHECK(f.stats.tensor_stage_fetch_cycles == kFill);
@@ -156,7 +156,7 @@ TEST_CASE("TensorStageBuffer: a TMMA's weight stream starts only after its "
 //
 // For the lone tile above the grant is held on cycles 2..7 (the acquire
 // cycle, the decide cycle and 4 read cycles) = 6 cycles, while the operand
-// stream itself runs on cycles 8..24 and the op does not complete until 63.
+// stream itself runs on cycles 8..24 and the op does not complete until 33.
 // The window spans the decision as well as the reads it authorizes: the
 // request level has to tile the whole decide-through-last-read span with no
 // hole, or the grant would be released inside a fill.
@@ -231,8 +231,8 @@ TEST_CASE("TensorStageBuffer: a repeated activation base still pays the full fil
 
 // ---------------------------------------------------------------------------
 // Claim: the steady-state cadence is UNCHANGED at array_dim = 16 cycles per
-// tile (spec sec 4.6.1). The array's weight-load bus is one row/cycle and is
-// the binding constraint; the buffer's double buffering hides the fill behind
+// tile (spec sec 4.6.1). The array's activation stream is one row/cycle and
+// is the binding constraint; the buffer's double buffering hides the fill behind
 // the previous tile's stream, so the start gate costs nothing in steady
 // state.
 //

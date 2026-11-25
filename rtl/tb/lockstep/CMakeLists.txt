@@ -59,7 +59,7 @@ endfunction()
 # Tier-1 iteration counts, sized so each arm runs in single-digit seconds and
 # the whole lockstep set stays well inside the per-commit budget. The two units
 # get different counts because their per-iteration cost differs by roughly an
-# order of magnitude (a 256-PE grid versus 64 RAM slices), so a single count
+# order of magnitude (a 256-multiplier array versus 64 RAM slices), so a single count
 # would either starve one or overrun the other. Every executable takes
 # --iterations, and RTL_LOCKSTEP_SCALE multiplies both: a tier-2 or nightly
 # sweep cranks the same binaries rather than building different ones.

@@ -124,7 +124,7 @@ struct SimConfig {
     // sets both the consecutive-MUL issue spacing and the lane-drain tail of
     // the writeback offset. Must divide WARP_SIZE. Default 4 — scalar MUL
     // traffic does not justify a warp-wide bank of 32x32 multipliers (~the
-    // DSP budget of the whole systolic array); the tensor core carries the
+    // DSP budget of the whole tensor array); the tensor core carries the
     // GEMM-heavy math.
     uint32_t num_multiply_lanes = 4;
 
@@ -199,17 +199,19 @@ struct SimConfig {
     // WARP_SIZE. Default 2 (one private segment-table copy + one DSP per lane).
     uint32_t num_sfu_lanes = 2;
 
-    // Tensor core (weight-stationary systolic array, spec sec 2.2/4.6.1/7.1)
+    // Tensor core (array of dot-product units, spec sec 2.2/4.6.1/7.1).
     // K = M = N = tensor_array_dim (fixed 16 in v1: square tiles only).
     uint32_t tensor_array_dim = 16;
-    // Extra MAC stages per PE beyond the psum hop (spec §4.6.1): a rigid shift of every
-    // output-row commit, cadence stays tensor_array_dim cycles. Default 3 matches the RTL
-    // MAC pipeline (rtl/prim/prim_mult8_s_p2.sv plus the fabric product re-register).
+    // In-array latency terms (spec §4.6.1), each a rigid shift of every output row that
+    // leaves the tensor_array_dim-cycle cadence unchanged; defaults match the RTL. validate()
+    // requires their sum L >= 3 and L > tensor_stage_readout_depth, and the input stage
+    // < tensor_array_dim.
+    // Multiplier stages: operand, multiply and product registers.
     uint32_t tensor_mac_pipeline_depth = 3;
-    // Register stages on both operand beat buses at the array's edge (spec §4.6.1): a
-    // rigid shift of every output row, cadence and the activation stream's +1 offset
-    // unchanged. Default 1 matches the RTL array's input stage.
+    // Register stages on the activation beat at the array's edge.
     uint32_t tensor_array_input_stage_depth = 1;
+    // Adder-tree stages per dot-product unit, counting the output-row register.
+    uint32_t tensor_sum_pipeline_depth = 2;
     // Read-out depth of the staging buffer's array-facing ports (spec §4.6.1): a row
     // indexed at cycle X is on the port at X + depth. Default 3 matches the RTL buffer's
     // index-capture -> select -> mux stages. Costs cycles only where a fill is shorter

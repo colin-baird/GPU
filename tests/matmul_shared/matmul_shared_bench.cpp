@@ -5,7 +5,7 @@
 // generation / verify path keeps it a clean A/B partner for the baseline
 // matmul under tools/bench_compare.py.
 //
-// The kernel computes C via the weight-stationary 16x16 systolic array
+// The kernel computes C via the weight-stationary 16x16 tensor array
 // (TMMA): each warp owns a 16-row band of M (striding by num_warps*16 across
 // M for shapes with more than one band per warp), walks N in 32-wide
 // super-tiles, and reduces K in 16-wide tiles, staging A/B tiles through its
@@ -34,7 +34,7 @@ namespace {
 // Tensor-core geometry constants; must match matmul_shared_kernel.S. Each warp
 // owns a 16-row M-band and computes 16x32 output super-tiles (two N-adjacent
 // 16x16 TMMA tiles, LO+HI) reducing K in 16-wide tiles.
-constexpr uint32_t kTensorTileM = 16;  // systolic array dimension (tensor_array_dim)
+constexpr uint32_t kTensorTileM = 16;  // tensor array dimension (tensor_array_dim)
 constexpr uint32_t kSuperTileN = 32;   // LO+HI super-tile width
 constexpr uint32_t kKStrip = 64;       // cooperative K-strip round (4 k-tiles)
 constexpr uint32_t kABaseDefault = 0x00002000;

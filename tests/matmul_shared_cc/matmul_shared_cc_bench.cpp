@@ -6,7 +6,7 @@
 // assembly bench are the kernel ELF macro, the "matmul_shared_cc" JSON label,
 // and the error-prefix string.
 //
-// The kernel computes C via the weight-stationary 16x16 systolic array
+// The kernel computes C via the weight-stationary 16x16 tensor array
 // (TMMA) on a 64x128 SM output tile (at the default 8 warps): the warps form a
 // 2x4 grid (n_blocks = min(num_warps,4) columns x m_bands = num_warps/n_blocks
 // rows), each warp owning a 32(M)x32(N) sub-tile and reducing K in K_s=64

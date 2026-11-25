@@ -1,5 +1,5 @@
 // synth_probe_dsp_pressure3 — the three-consumer DSP-pressure fit probe: the
-// shipped tensor_array (256 prim_mult8_s_p2 lanes, fit-alone at 112/112
+// shipped tensor_array (256 8x8 multiplier lanes, fit-alone at 112/112
 // variable-precision DSP blocks, proven floor 86), the multiply_unit (4
 // prim_mult33_s_p3 lanes, fit-measured 12 blocks) and the sfu_unit (2
 // prim_mult18x2_s_p2 interpolators, fit-measured 2 blocks) side by side on
@@ -73,7 +73,7 @@ module synth_probe_dsp_pressure3 (
     logic                     tl_wen_q;
     logic                     w_v_q;
     logic                     a_v_q;
-    // tensor_array takes the §4.7 freeze as one replica per PE row. The bank
+    // tensor_array takes the §4.7 freeze as one replica per dot-product unit. The bank
     // is replicated here too, and kept unmerged, so the array's clock-enable
     // structure under this probe is the one the SM builds.
     localparam int T_STALL_REPL = tensor_pkg::TENSOR_ARRAY_DIM;
@@ -198,13 +198,16 @@ module synth_probe_dsp_pressure3 (
     logic                 out_row_last_q;
     logic [OUT_ROW_W-1:0] out_row_data_q;
 
+    // The weight planes: the one stimulus row replicated, and w_v_q as the
+    // run's pair slot.
     tensor_array u_array (
         .clk             (clk),
         .rst_n           (rst_n),
-        .w_row_valid_q   (w_v_q),
-        .w_row_data_q    (data_r_q[D_WROW +: ROW_W]),
         .a_row_valid_q   (a_v_q),
         .a_row_data_q    (data_r_q[D_AROW +: ROW_W]),
+        .a_row_slot_q    (w_v_q),
+        .w_plane_q       ({(tensor_pkg::TENSOR_STAGE_PAIR_SLOTS * tensor_pkg::TENSOR_ARRAY_DIM)
+                           {data_r_q[D_WROW +: ROW_W]}}),
         .out_row_valid_q (out_row_valid_q),
         .out_row_idx_q   (out_row_idx_q),
         .out_row_last_q  (out_row_last_q),

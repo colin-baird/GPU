@@ -1,6 +1,6 @@
 # The tensor core (spec 4.6.1) and the shared-memory scratchpad (spec 5.7).
 
-rtl_units(tensor_array tensor_mem tensor_cmd_fe tensor_stage tensor_seq
+rtl_units(tensor_dpu tensor_array tensor_mem tensor_cmd_fe tensor_stage tensor_seq
           tensor_drain tensor_core_cluster
           smem_bank_array smem_route_detect smem_serial_drain smem_unit
           tensor_smem_cluster)

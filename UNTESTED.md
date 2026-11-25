@@ -17,6 +17,20 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 > **Reading `SYNTH-PENDING` entries.** The RTL fit gate is Vivado on the synthesis worker (`rtl/CLAUDE.md` tier 2); a new entry names the Vivado probe that will clear it. Entries written before 2026-11-16 name Quartus jobs on the Cyclone V, a flow that is now shelved: **those jobs are not owed.** Read such an entry as "this change has no fit result on the F2 gate yet"; the next harvested Vivado probe that contains the changed unit (its own, or the whole-SM / `soc_top` / `cl_core` probe) clears it, and the entry's targeted-test half stands as written.
 
+### The tensor cluster after the dot-product-array conversion is in an exploration window: no new directed tests, SVA or mutation arms — SYNTH-PENDING
+
+- **Date:** 2026-11-25
+- **Commit:** (this change)
+- **What changed:** the tensor core's systolic array is replaced by 16 dot-product units on a broadcast activation row and a weight tile committed once per tile from a parallel plane (`tensor_array`, new `tensor_dpu`, new wrapper `prim_mult8_s_p3`; `tensor_pe` deleted; in-array latency `L` 36 → 6, `TENSOR_TMMA_LAT` 55 → 25). `tensor_stage` loses its weight read-out port and its index/select/mux pipeline and exports the weight stores as `w_plane_q`; `tensor_seq` loses the weight index run and gains `a_row_slot_q`; one `str_slot` replaces `str_w_slot`/`str_a_slot`; `tensor_drain` gains an elaboration guard `TENSOR_ARRAY_LAT > TENSOR_RD_LEAD`; the simulator validates the same latency floor and `tensor_array_input_stage_depth < tensor_array_dim`.
+- **Covered now:** tier 1 as adapted — the array oracle TB and wrapper TB, the stage/sequencer/drain unit suites and mutation gates (weight read-out properties and scenarios removed or moved to the plane), replay and lockstep of every tensor unit and both clusters against the updated timing model, the SM/SoC/CL harness smokes, the end-to-end differentials and the synthetic-weight GPT-2 `--rtl`/`--rtl-cl` chains.
+- **Why untested:** the cluster is in its exploration window (`rtl/CLAUDE.md` § Test-authoring timing): the fit campaign may still change the array's shape (sum pipe depth, in-DSP cascade, slot select inside the DSP), so no directed suite, SVA or mutation arm was authored for the dot-product array, the plane commit or `a_row_slot_q`. The ladder rebuild is owed at adoption. SYNTH-PENDING on the `tensor_cluster` (V13), `tensor_array` (V15), `mult8_s_p3` (V14) and whole-SM Vivado fits.
+- **Coverage that changed:**
+  1. The staging buffer's lockstep no longer observes the weight store: it compared the weight read-out, and `w_plane_q` is not compared. The store stays covered by the staging buffer's directed freeze scenario, the replay's full-plane compare on every commit cycle, and the cluster lockstep's TMEM image.
+  2. The array replay and lockstep hold each slot's plane correct from the previous commit + 1 through the commit cycle, so an early plane read is caught only through the previous tile's last row when tiles abut. The array's directed testbench drives garbage on every non-commit cycle.
+  3. No property guards the row-counter phase (`tensor_core_cluster` design note, invariant 7), plane stability on the commit cycle, or `a_row_slot_q` being constant within a run at the array port.
+  4. Nothing pins which DSP-internal registers carry the multiplier ranks beyond the `ff` bounds in the `tensor_array` and `tensor_cluster` probes' `expected.json`.
+- **Test priority:** high at adoption (the commit alignment across a freeze and the plane residency at the commit are argued, not gated).
+
 ### Shared RTL blocks, the AXI3 bus structs and the stall-bank view (2026-11-18) have no Vivado fit, and the single fit-submit script has not run a real fit — SYNTH-PENDING
 
 - **Date:** 2026-11-18
@@ -817,15 +831,6 @@ Changes that passed regression but have not yet received targeted test coverage.
 - **Why the entry stays open (the ladder rebuild, the standing owed work — same posture as ALU/multiply/divide):** the unit's verification is smoke-scope only (15 scenarios × both X modes × 2/4 lanes). Owed at the rebuild: directed L1 suite + SVA on the enumerated contract points + mutation arms; L2 replay — which first requires extending the §4.8 issue-boundary capture to SFU issue (the committed golden covers ALU/LDST/COPY/SYSTEM only); L3 lockstep vs the sim's SFU value+occupancy models. Specific coverage gaps logged for the L1 author: (1) a **positive wrap assertion** for ledger D4 (index 1024 reads the word written at 0 — the surviving OOB tests pass under both wrap and return-0); (2) the **`s0_ibig` true arm** with a non-clipped operand at i ≥ 19 (currently pinned only by the implementer's exhaustive machine checks, never by a TB vector); (3) the RSQRT/CLZ_NORM_EVEN `rs1 == 0` out-of-domain divergence (documented in the unit header; decide assert-nothing vs pin-the-RTL at authoring); (4) load-face +1 landing timing (a load immediately followed by an op — the TB currently always idles a tick).
 - **Test priority:** high (the four exec-unit ladder rebuilds are the tree's standing verification debt; the timing-claims enumeration for the test-author dispatch is written against the final offset-26 shape).
 
-### RTL tensor_array: DSP-headroom re-check owed when multiply unit/SFU land
-
-**RESOLVED 2026-08-15:** P42 (`rtl-dsp-pressure3`) harvested — dsp == 112 exact with all three consumers present (array + multiply 12 + SFU 2), ALM deflated vs the standalone sum, informational slack +0.078. The re-check this entry owed is done; the entry is closed (retained below for the record until the next UNTESTED sweep).
-- **Date:** 2026-07-30 (150 MHz waiver RESOLVED by MAC-pipeline adoption — closes the 2026-07-30 "150 MHz waived" item)
-- **Commit:** (this change)
-- **What changed:** The fit-proven 3-stage MAC pipeline (`prim_mult8_s_p2` DSP in/out registers + a fabric product re-register, `tensor_pe.sv`'s `prod_r_q`) is now the shipped mainline (`rtl/core/tensor_pe.sv`/`tensor_array.sv`; the former synthesis-only `array_pipe` probe is retired — P4 now fits the real unit directly). L4 fit confirmed on the shipped `tensor_array`: 112/112 DSP, 0 M10K, 8,576 ALMs, 26,138 registers, worst setup slack **+0.338 ns — 150 MHz CLOSED** at all four corners. `tensor_array/expected.json` now asserts `worst_setup_slack_ns >= 0`. Latency shifted to entry→commit 35 / tile completion S+51, matching spec §4.6.1 and the sim's `TensorUnit::compute_completion()` (both already realigned by commit ad56208); dataflow correctness re-verified by the same oracle TB (`rtl_tb_tensor_array_x0`/`xunique`) now driving the pipelined mainline directly.
-- **Why untested:** one accepted-open item, user-owned: the fit is 112/112 — zero DSP headroom until the scalar multiply unit + SFU exist to pressure the fitter toward the proven 86-block floor; a combined fit must re-confirm then.
-- **Test priority:** medium (re-check at multiply-unit/SFU bring-up)
-
 ### A-operand reuse removed from the SMEM streamer — fit re-confirmed; RTL directed coverage deferred
 - **Date:** 2026-07-31 (re-fit harvested 2026-08-01: −0.666 ns at the 150 MHz overconstraint, gate assertion green with 0.167 ns margin, resources exactly as pinned — the SYNTH-PENDING half of this entry is resolved)
 - **Commit:** `b202585`
@@ -859,26 +864,10 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 ### RTL tensor_array: 20-bit in-array partial sum — fit confirmed; realignment deferred
 
-**Update 2026-07-31:** clause (a) is resolved — the cluster refit measured 36,027 regs / 15,559 ALM (−3,600 / −1,237 vs the pre-narrowing fit) at unchanged 54 M10K / 112 DSP. Clause (b) remains.
 - **Date:** 2026-07-31
 - **Commit:** (this change)
-- **What changed:** the array's partial-sum datapath narrows from 32 to `TENSOR_ARRAY_PSUM_W = 2*ACT_W + clog2(DIM) = 20` bits, sign-extended to INT32 at the array exit. `rtl/core/tensor_pkg.sv` adds `TENSOR_ARRAY_PSUM_W` / `TENSOR_ARRAY_OUT_ROW_BITS` (320) with the bound derivation; `tensor_pe.sv` narrows the psum ports and the accumulate adder (the product stays 16 bits and is sign-extended into it); `tensor_array.sv` narrows the north injection, the 256 PE psum columns, the de-skew triangle, the output capture and `out_row_data_q`; `tensor_core_cluster.sv` sign-extends each of the 16 lanes to INT32 as pure wiring at the array -> `tensor_mem` edge. `tensor_mem` and the INT32 TMEM contract are untouched. The narrowing is bit-exact: the array emits the raw tile, so every psum is bounded by `DIM * 16384 = 2^18`.
-- **Why untested:** two open items. **(a) SYNTH-PENDING:** the expected ~4.7 K fewer registers, ~1.5 K fewer carry-chain ALMs and the slack the shorter carry chain should return are geometry arithmetic (`fpga_resource_budget.md`); only the owed `rtl-tensor-cluster` / P4 refit makes them physically true. DSP and M10K are predicted unchanged, so `tensor_array/expected.json` stands as written. **(b) Verification realignment deferred:** the array's harnesses read the output row as 16 INT32 words and the bound SVA declared `out_row_data_q` at 512 bits. The width has since been carried through — the SVA takes `TENSOR_ARRAY_OUT_ROW_BITS`, and the three array harnesses unpack 20-bit lanes and sign-extend (the shared `rtl_replay::unpack_array_out_row()`, duplicated locally in the standalone unit TB) — so the whole tree builds again and the three `rtl_replay_tensor_array_*` scenarios are green, confirming the values end to end. This joins the same single realignment pass already deferred above.
-
-  **The realignment pass's red set is empty** as of the mutant-regeneration
-  round: the whole `^rtl_` sweep is 229/229 green (the three stale mutant
-  baselines that were its last red entries are regenerated — see the tensor
-  realignment entry above), no build or link failure, no crash, no
-  `--x-assign 0` vs `unique` behavioural difference, L0 40/40. Interim evidence that the
-  array's values are unchanged by the 20-bit narrowing: a standalone Verilator
-  probe drives whole tiles through the array, sign-extends the 20-bit lanes and
-  compares all 256 outputs against the sim oracle `execute_tmma_tile()` — four
-  random tile pairs, the all-(−128)·(−128) corner (every lane +262,144, the value
-  signed 19 bits cannot hold), the all-(−128)·(+127) corner (every lane −260,096)
-  and an alternating-extreme tile that puts both saturating ends in adjacent
-  packed lanes — all bit-exact, 0 mismatches. The three
-  `rtl_replay_tensor_array_*` scenarios and both `rtl_lockstep_tensor_array_*`
-  arms now confirm the same end to end over the workload corpus.
+- **What changed:** the array's partial-sum datapath is `TENSOR_ARRAY_PSUM_W = 2*ACT_W + clog2(DIM) = 20` bits, sign-extended to INT32 at the array exit. `rtl/core/tensor_pkg.sv` carries `TENSOR_ARRAY_PSUM_W` / `TENSOR_ARRAY_OUT_ROW_BITS` (320) with the bound derivation; `out_row_data_q` carries 16 20-bit lanes; `tensor_core_cluster.sv` sign-extends each of the 16 lanes to INT32 as pure wiring at the array -> `tensor_mem` edge. `tensor_mem` and the INT32 TMEM contract are untouched. The narrowing is bit-exact: the array emits the raw tile, so every sum is bounded by `DIM * 16384 = 2^18`.
+- **Why untested:** **verification realignment deferred:** the array's harnesses read the output row as 16 INT32 words and the bound SVA declared `out_row_data_q` at 512 bits. The width has since been carried through — the SVA takes `TENSOR_ARRAY_OUT_ROW_BITS`, and the three array harnesses unpack 20-bit lanes and sign-extend (the shared `rtl_replay::unpack_array_out_row()`, duplicated locally in the standalone unit TB) — so the whole tree builds and the three `rtl_replay_tensor_array_*` scenarios and both `rtl_lockstep_tensor_array_*` arms confirm the 20-bit lanes end to end over the workload corpus. This joins the same single realignment pass already deferred above.
 - **Test priority:** high (the cluster refit is the gate; the harness realignment follows it)
 
 ### RTL scheduler-face pin exports (lsu_cluster `st_fifo_pushes_q`, smem_unit `completions_q`): SYNTH-PENDING

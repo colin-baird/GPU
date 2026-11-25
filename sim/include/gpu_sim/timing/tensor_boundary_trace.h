@@ -27,6 +27,8 @@ struct TensorBoundaryTraceConfig {
     uint32_t tensor_fifo_depth = 0;
     uint32_t shared_mem_banks = 0;
     uint32_t num_warps = 0;
+    uint32_t array_in_stage = 0;
+    uint32_t sum_pipeline_depth = 0;
 };
 
 // SMEM ownership-handshake record kinds (spec sec 5.7). GRANT_REQUEST /

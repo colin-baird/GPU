@@ -51,19 +51,14 @@ module tensor_stage_sva #(
 
     input logic                                    str_valid,
     input tensor_pkg::tensor_cmd_t                 str_cmd,
-    input logic [$clog2(SLOTS)-1:0]                str_w_slot,
-    input logic [$clog2(SLOTS)-1:0]                str_a_slot,
+    input logic [$clog2(SLOTS)-1:0]                str_slot,
     input logic                                    str_uses_slot,
     input logic                                    str_ready,
     input logic                                    str_ready_next3,
 
-    input logic                                    w_rd_en,
-    input logic [$clog2(SLOTS)-1:0]                w_rd_slot,
-    input logic [$clog2(DIM)-1:0]                  w_rd_row,
     input logic                                    a_rd_en,
     input logic [$clog2(SLOTS)-1:0]                a_rd_slot,
     input logic [$clog2(DIM)-1:0]                  a_rd_row,
-    input logic                                    w_rd_valid_q,
     input logic                                    a_rd_valid_q,
 
     input logic                                    smem_rd_en,
@@ -281,19 +276,18 @@ module tensor_stage_sva #(
     logic        sh_gate_known;
     logic [31:0] sh_gate_left;
     always_comb begin
-        if (fill_decide_now && (str_w_slot == sh_w_alloc_q)) begin
+        if (fill_decide_now && (str_slot == sh_w_alloc_q)) begin
             sh_gate_known = 1'b1;
             sh_gate_left  = FILL_LEN_W + 32'd1;
         end else begin
-            sh_gate_known = sh_filling_q[str_w_slot];
-            sh_gate_left  = {{(32-CNT_W){1'b0}}, sh_left_q[str_w_slot]};
+            sh_gate_known = sh_filling_q[str_slot];
+            sh_gate_left  = {{(32-CNT_W){1'b0}}, sh_left_q[str_slot]};
         end
     end
 
     // ---- the read-out latency shadow ---------------------------------------
     // Three stages: INDEX CAPTURE, SELECT, MUX. An index driven at X puts its
     // row on the port during X + RD_LEAD.
-    logic [RD_LEAD-1:0] sh_w_en_q;
     logic [RD_LEAD-1:0] sh_a_en_q;
     // burst_data_valid_q marks the cycle the WHOLE TMEM row exists: the beats
     // before the last are in the streamer's assembly register and the last one
@@ -302,11 +296,9 @@ module tensor_stage_sva #(
     logic               sh_burst_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            sh_w_en_q  <= '0;
             sh_a_en_q  <= '0;
             sh_burst_q <= 1'b0;
         end else if (tick) begin
-            sh_w_en_q  <= {sh_w_en_q[RD_LEAD-2:0], w_rd_en};
             sh_a_en_q  <= {sh_a_en_q[RD_LEAD-2:0], a_rd_en};
             sh_burst_q <= sh_burst_last;
         end
@@ -416,8 +408,6 @@ module tensor_stage_sva #(
         seq_take |-> str_valid);
 
     // ---- read-out latency ---------------------------------------------------
-    p_w_rd_latency: assert property (@(posedge clk) disable iff (!rst_n)
-        w_rd_valid_q == sh_w_en_q[RD_LEAD-1]);
     p_a_rd_latency: assert property (@(posedge clk) disable iff (!rst_n)
         a_rd_valid_q == sh_a_en_q[RD_LEAD-1]);
     p_burst_data_valid: assert property (@(posedge clk) disable iff (!rst_n)
@@ -427,18 +417,18 @@ module tensor_stage_sva #(
     p_frozen_no_pulses: assert property (@(posedge clk) disable iff (!rst_n)
         stall_level |-> (!seq_take && !smem_rd_en && !smem_acquire));
     p_frozen_holds_state: assert property (@(posedge clk) disable iff (!rst_n)
-        stall_level |=> ($stable(smem_owned_q) && $stable(w_rd_valid_q) &&
-                   $stable(a_rd_valid_q) && $stable(burst_data_valid_q)));
+        stall_level |=> ($stable(smem_owned_q) && $stable(a_rd_valid_q) &&
+                   $stable(burst_data_valid_q)));
 
     // ---- X discipline --------------------------------------------------------
     p_ctrl_no_x: assert property (@(posedge clk) disable iff (!rst_n)
         !$isunknown({str_valid, smem_rd_en, smem_req, smem_owned_q, seq_take,
-                     smem_acquire, w_rd_valid_q, a_rd_valid_q,
+                     smem_acquire, a_rd_valid_q,
                      burst_data_valid_q}));
     p_addr_no_x: assert property (@(posedge clk) disable iff (!rst_n)
         smem_rd_en |-> !$isunknown(smem_rd_addr));
     p_view_no_x: assert property (@(posedge clk) disable iff (!rst_n)
-        str_valid |-> !$isunknown({str_cmd, str_w_slot, str_uses_slot, str_ready,
+        str_valid |-> !$isunknown({str_cmd, str_slot, str_uses_slot, str_ready,
                                    str_ready_next3}));
 
     // ---- reachability covers -------------------------------------------------
@@ -462,8 +452,7 @@ module tensor_stage_sva #(
     // the UNUSEDSIGNAL lint.
     /* verilator lint_off UNUSEDSIGNAL */
     logic unused_sva;
-    assign unused_sva = is_tmemld_arr | (|{str_a_slot, a_rd_slot, a_rd_row,
-                                           w_rd_slot, w_rd_row}) |
+    assign unused_sva = is_tmemld_arr | (|{a_rd_slot, a_rd_row}) |
                         (|seq_cmd_q) | (ADMIT_DEPTH != 0);
     /* verilator lint_on UNUSEDSIGNAL */
 

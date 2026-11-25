@@ -30,11 +30,12 @@ the committed grant, because beat 0 of its burst is read on the take cycle.
 `start_gap` comes from `tensor_seq`: high while a taken op has not passed its
 start cycle, with a per-class shape.
 
-**Read-out ports.** `{w,a}_rd_en/_slot/_row` are taken combinationally and
-captured on arrival; `{w,a}_rd_data_q` is the logical tile row
-`TENSOR_RD_LEAD` cycles later. To put array beat B on the port at cycle C, the
-sequencer drives B's index at C - `TENSOR_RD_LEAD`. The W port serves weight
-tiles only and the A port activation tiles only; both use the pair slot.
+**Read-out port and weight planes.** `a_rd_en/_slot/_row` are captured on arrival;
+`a_rd_data_q` is the logical activation row `TENSOR_RD_LEAD` cycles later, so the sequencer
+drives beat B's index `TENSOR_RD_LEAD` cycles before B. The weight tiles have no read-out:
+`w_plane_q` is every slot's weight store, the flops themselves in logical row order (plane s
+at `[s*DIM*128 +: DIM*128]`, row k at `[k*128 +: 128]`), read by `tensor_array` on the
+tile's commit cycle alone. `str_slot` is the op's pair slot, which addresses both stores.
 
 **Scratchpad.** `smem_rd_en` / `smem_rd_addr` are combinational out of
 registered fill and burst state, and of `str_take` for a burst's beat 0;
@@ -68,10 +69,9 @@ for a `TMMA` or `TMEMLD`; `LEAD_IDX = max(FILL_READS - TENSOR_RD_LEAD, 0)`.
 | S ≥ F+1+max(`FILL_READS`, `TENSOR_RD_LEAD`) | earliest residency-bound start (spec §4.6.1) |
 | S+`DIM` | the slot's operand stream ends and it is released |
 
-Read-out of an index presented at X: capture at X, select decode into
-`{w,a}_rd_sel_q` at X+1, mux into `{w,a}_rd_data_q` at X+2, data on the port at
-X+3. Weight beat r is on the port at S+r and muxed at S+r-1; activation beat i
-is on the port at S+1+i and muxed at S+i.
+Read-out of an index presented at X: capture at X, select decode at X+1, mux at X+2, data
+on the port at X+3. Activation beat i is on the port at S+1+i and muxed at S+i; the plane
+is read at S+1+`TENSOR_ARRAY_IN_STAGE` (S+2 at the default).
 
 TMEMLD burst, B = `BURST_BEATS`:
 
@@ -108,21 +108,20 @@ Named properties are in `rtl/formal/tensor_stage_sva.sv`.
    on `admit_fire`, not on the queue push, because a `TMEMLD` taken through the
    head bypass is never pushed; the clear has priority so a one-read burst
    arms nothing. Checked by `p_fill_burst_exclusive`.
-3. **No read-out bypass is needed.** Logical group g of a tile is first muxed
-   by its lowest row, g·`CH_PER_FILL`, so a group's margin grows by
-   `CH_PER_FILL`-1 per group and group 0 is the worst case in each phase. The
-   §2.2 group remap (below) can deliver logical group 0 on the fill read of
-   physical row K, up to `GRD_SWZ` = 2^`GRP_W` - 1 reads late. At the default geometry (S = F+9):
+3. **No read-out bypass is needed.** Logical group g of the activation tile is first muxed
+   by its lowest row, g·`CH_PER_FILL`, so group 0 is the worst case; the §2.2 group remap
+   (below) can deliver it up to `GRD_SWZ` = 2^`GRP_W` - 1 reads late. The plane is read
+   whole, so its worst case is the last weight read. At the default geometry (S = F+9):
 
-   | Row | Worst read | In buffer | First mux | Margin |
+   | Row | Worst read | In buffer | Read | Margin |
    |---|---|---|---|---|
-   | weight group 0 | F+2 | F+4 | S-1 = F+8 | 4 |
-   | activation group 0 | F+6 | F+8 | S = F+9 | 1 |
+   | weight tile (plane) | F+4 | F+6 | commit S+2 = F+11 | 5 |
+   | activation group 0 | F+6 | F+8 | first mux S = F+9 | 1 |
 
-   The fill length, not the read-out depth, sets these margins: with the
-   lookahead clamp inactive the activation margin is
-   `FETCH_PER_TILE` - 2 - `GRD_SWZ`. Checked at elaboration by `g_rdw_guard`,
-   which recomputes both margins from the parameters.
+   The fill length, not the read-out depth, sets these margins: with the lookahead clamp
+   inactive the activation margin is `FETCH_PER_TILE` - 2 - `GRD_SWZ`. The plane must also
+   be read before the release at S+`DIM`, a margin of `DIM` - 1 - `TENSOR_ARRAY_IN_STAGE`.
+   Checked at elaboration by `g_rdw_guard`, which recomputes all three from the parameters.
 4. **The request has no hole.** The decide cycle is covered by clause (d), the
    first-read cycle and every run cycle by clause (c), a burst's take cycle by
    clause (a) and its later beats by clause (b), so the grant is never released
@@ -150,7 +149,7 @@ Named properties are in `rtl/formal/tensor_stage_sva.sv`.
    no freeze" and "a frozen data return keeps its capture pending" the rest. The replicas
    carry one level (`a_stall_uniform`); `g_ts_stall_repl_guard` fixes their count.
 9. **Read-out latency equals `TENSOR_RD_LEAD`.** The three read-out ranks are
-   written out, not generated from the constant. Checked by `p_w_rd_latency`, `p_a_rd_latency`.
+   written out, not generated from the constant. Checked by `p_a_rd_latency`.
 10. **`DIM` = 16.** The crossbar's key split is written for a 4-bit row index. Unchecked
     in RTL; the simulator's config rejects any other `tensor_array_dim`.
 
@@ -171,7 +170,7 @@ the admission cone out of both; admission timing does not move. For the same
 reason the lookahead clamps at read 0: index -1 would be the decide cycle.
 
 **Three read-out ranks.** Capture registers terminate the cross-module leg
-from `tensor_seq`'s beat counters and slot mux, so the select decode starts
+from `tensor_seq`'s beat counter and slot register, so the select decode starts
 from registers on both sides. The extra rank is paid for by one more cycle of
 sequencer lead, which `str_ready_next3` provides.
 
@@ -191,9 +190,8 @@ side carries no key at all.
 One register copy per output chunk, kept distinct by attribute, gives each
 copy one mux and one set of group compares.
 
-**Specialized read ports.** A weight beat and an activation beat are consumed
-in the same cycle; one port per tile kind halves each one-hot from
-`SLOTS`·2·`DIM` to `SLOTS`·`DIM`.
+**Planes instead of a weight read-out.** The array commits a whole weight tile on one edge,
+so the store is the port; the read-out mux serves the activation tile alone.
 
 **Freeze replicas.** The buffer is the densest clock-enable load in the SM
 (unchecked). The freeze is split along the buffer's own generate loop, one

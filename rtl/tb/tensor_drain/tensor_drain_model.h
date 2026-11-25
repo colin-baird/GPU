@@ -81,19 +81,19 @@ inline bool is_move(Op op) { return op != Op::TMMA; }
 constexpr unsigned kRdLead = 3;
 
 struct Params {
-    // Systolic array dimension (spec 4.6.1 tensor_array_dim), fixed at 16 in
+    // Tensor array dimension (spec 4.6.1 tensor_array_dim), fixed at 16 in
     // v1: the accumulate run length and the back-to-back tile cadence.
     unsigned dim = 16;
     // tensor_pkg::TENSOR_ARRAY_LAT -- L, the in-array latency measured at the
-    // array's PORT: 2*DIM hops + the 3-stage MAC pipe + the beat-bus input
-    // register.
-    unsigned array_lat = 36;
+    // array's PORT: the activation input register + the 3-stage MAC pipe +
+    // the 2 adder-tree ranks.
+    unsigned array_lat = 6;
     // tensor_pkg::TMEM_RMW_PIPE -- R, the accumulate read-modify-write depth.
     unsigned rmw = 3;
     // tensor_pkg::TENSOR_TMMA_LAT -- the completion offset from a tile's start
     // cycle S. Carried separately from the drive offsets above precisely so the
     // two derivations can be cross-checked rather than sharing an arithmetic.
-    unsigned tmma_lat = 55;
+    unsigned tmma_lat = 25;
     // Spec 4.3's gate-rank-to-read distance for the consumer this unit feeds:
     // the scheduler evaluates the row-parity gate LIVE in its SELECT rank, and
     // a TMEMRD selected there presents its row query three REGISTERED forward

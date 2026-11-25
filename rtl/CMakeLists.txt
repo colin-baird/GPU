@@ -41,15 +41,16 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/memory.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/sm_core.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/soc_f2.cmake)
 
-# Probe tops for the fit flows under synth/: L0 only. synth_probe_alu_unit
-# feeds the Vivado flow; the others are the shelved Quartus flow's, labeled
-# shelved.
+# Probe tops for the fit flows under synth/: L0 only. synth_probe_alu_unit,
+# synth_probe_tensor_array and synth_probe_tensor_cluster feed the Vivado
+# flow; the others are the shelved Quartus flow's, labeled shelved.
 set(_probe_tops
     synth_probe_mult_pack synth_probe_pe_pack synth_probe_mult18x2
     synth_probe_mul_dsp_pressure synth_probe_dsp_pressure3
     synth_probe_ram_sdp synth_probe_ram_sdp_be synth_probe_ram_mlab
     synth_probe_fifo_ram synth_probe_avalon_attach
-    synth_probe_tensor_cmd_fe synth_probe_tensor_stage synth_probe_tensor_cluster
+    synth_probe_tensor_array synth_probe_tensor_cmd_fe synth_probe_tensor_stage
+    synth_probe_tensor_cluster
     synth_probe_smem synth_probe_tensor_smem_cluster
     synth_probe_l1_data_array synth_probe_l1_tag_array synth_probe_l1_mshr
     synth_probe_l1_fill_skid synth_probe_mem_cluster synth_probe_lsu_l1
@@ -63,7 +64,8 @@ set(_probe_tops
     synth_probe_frontend_cluster)
 rtl_units(${_probe_tops})
 rtl_unit_variant(synth_probe_smem_eng_dedicated synth_probe_smem -GENG_WRITE_CLIENT=0)
-list(REMOVE_ITEM _probe_tops synth_probe_alu_unit)
+list(REMOVE_ITEM _probe_tops synth_probe_alu_unit synth_probe_tensor_array
+                             synth_probe_tensor_cluster)
 foreach(_probe IN LISTS _probe_tops ITEMS synth_probe_smem_eng_dedicated)
     foreach(_test IN ITEMS rtl_lint_${_probe} rtl_yosys_smoke_${_probe} rtl_slang_${_probe})
         if(TEST ${_test})

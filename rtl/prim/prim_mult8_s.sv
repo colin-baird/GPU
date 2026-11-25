@@ -15,8 +15,8 @@
 //      tensor_array probe (P4) pins the in-context cost.
 //   4. Semantics: p = a * b, exact two's-complement product. Purely
 //      combinational — no registers, no power-up state, no rounding, no
-//      saturation. Combinational is load-bearing: the systolic PE consumes
-//      operands and registers the psum in the same cycle (spec 4.6.1 cadence).
+//      saturation. Combinational is load-bearing: a consumer registers the
+//      product, or a sum of it, in the cycle its operands arrive.
 //
 // Verified behaviorally by the exhaustive 65536-product TB
 // (rtl/tb/prim_mult8_s/).

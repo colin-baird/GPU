@@ -19,7 +19,7 @@ namespace {
 // Tensor-core geometry constants; must match matmul_kernel.S. Each warp owns a
 // 16-row M-band and computes 16x32 output super-tiles (two N-adjacent 16x16
 // TMMA tiles, LO+HI) reducing K in 16-wide tiles.
-constexpr uint32_t kTensorTileM = 16;  // systolic array dimension (tensor_array_dim)
+constexpr uint32_t kTensorTileM = 16;  // tensor array dimension (tensor_array_dim)
 constexpr uint32_t kSuperTileN = 32;   // LO+HI super-tile width
 constexpr uint32_t kKStrip = 64;       // cooperative K-strip round (4 k-tiles)
 constexpr uint32_t kABaseDefault = 0x00002000;

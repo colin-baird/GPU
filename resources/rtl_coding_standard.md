@@ -268,10 +268,10 @@ import syntax is in the frontend-intersection subset. The original rule
 here mandated header imports; the subset check refuted it on day one.)
 
 ```systemverilog
-module tensor_pe (
-    input  logic                                       clk,
-    input  logic                                       rst_n,
-    input  logic signed [tensor_pkg::TENSOR_ACT_W-1:0] act_in,
+module tensor_dpu (
+    input  logic                                   clk,
+    input  logic                                   tick_en,
+    input  logic [tensor_pkg::TENSOR_ROW_BITS-1:0] a_row,
     ...
 );
 

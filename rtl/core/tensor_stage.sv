@@ -1,6 +1,6 @@
 // tensor_stage: the tensor orchestrator's operand staging buffer and SMEM streamer, which admits
 // ops in arrival order, fills tile-pair slots, runs TMEMLD bursts, holds the scratchpad read-port
-// grant and serves the array's weight and activation read-out ports.
+// grant, and serves the array's activation read-out port and weight planes.
 //
 // Spec: §2.2 (intra-tile row swizzle), §2.2.1 (TMEMLD), §4.6.1 (operand staging buffer, fill
 // order, decide/act split, read-out depth, move timing), §4.7 (freeze), §5.7 (ownership).
@@ -17,8 +17,9 @@
 //   str_* out           the oldest admitted, unstarted op, show-ahead: the admit-queue head flops,
 //                       or the admission cone's head bypass. str_take, start_gap: COMBINATIONAL
 //                       backward in from tensor_seq.
-//   {w,a}_rd_* in       COMBINATIONAL index, captured on arrival; {w,a}_rd_data_q REGISTERED out,
+//   a_rd_* in           COMBINATIONAL index, captured on arrival; a_rd_data_q REGISTERED out,
 //                       TENSOR_RD_LEAD cycles after the index.
+//   w_plane_q           REGISTERED out: every slot's weight store, the flops themselves.
 //   smem_rd_en/_addr    COMBINATIONAL out of registered fill/burst state, and of str_take for a
 //                       TMEMLD's beat 0; smem_rd_data_q REGISTERED in, one cycle after its address.
 //   smem_req/_owned_q/_port_busy_q/_acquire   the §5.7 ownership handshake,
@@ -34,7 +35,7 @@
 //   1. Every fill is FILL_READS aligned bank-row reads, weight tile then activation tile, on the
 //      cycles after its decide cycle (spec §4.6.1).
 //   2. A fill read and a TMEMLD burst read never share a cycle; smem_rd_en has no arbiter.
-//   3. No operand row is muxed while it is only on smem_rd_data_q; the read-out has no bypass.
+//   3. No activation row is muxed, nor a plane committed, while only on smem_rd_data_q.
 //   4. The buffer holds tile rows in logical order; the §2.2 key is used only on the fill write.
 //   5. smem_rd_en is asserted only under the committed grant smem_owned_q.
 //   6. A frozen cycle asserts no seq_take, smem_rd_en or smem_acquire and changes no register.
@@ -42,12 +43,11 @@
 //
 // Design note: resources/rtl_units/tensor_stage.md
 //
-// Package references are fully qualified in the port list and aliased via localparam in the body
-// (rtl_coding_standard.md § Imports).
+// Package references: rtl_coding_standard.md § Imports.
 module tensor_stage #(
     // Tile-pair slots: spec §4.6.1's tensor_stage_pair_slots. Must be >= 2.
     parameter int unsigned SLOTS       = tensor_pkg::TENSOR_STAGE_PAIR_SLOTS,
-    // Systolic array dimension: spec §4.6.1's tensor_array_dim.
+    // Tensor array dimension: spec §4.6.1's tensor_array_dim.
     parameter int unsigned DIM         = tensor_pkg::TENSOR_ARRAY_DIM,
     // Scratchpad banks: spec §5.7's shared_mem_banks.
     parameter int unsigned BANKS       = tensor_pkg::SMEM_BANKS,
@@ -67,34 +67,32 @@ module tensor_stage #(
     input  logic                                    inflight_full_q,
 
     // Admitted-op view out (show-ahead: the admit-queue head flops, or the combinational head
-    // bypass). str_ready is the start gate; str_ready_next3 is the same gate TENSOR_RD_LEAD
-    // cycles early, which the sequencer's start decision leads on.
+    // bypass). str_slot is the op's pair slot; str_ready is the start gate; str_ready_next3 is
+    // the same gate TENSOR_RD_LEAD cycles early, which the sequencer's start decision leads on.
     output logic                                    str_valid,
     // The admit queue's head-valid flop alone, without the head bypass; tensor_seq's start_gap
     // reads it so the SMEM request stays a function of committed state.
     output logic                                    str_queued,
     output tensor_pkg::tensor_cmd_t                 str_cmd,
-    output logic [$clog2(SLOTS)-1:0]                str_w_slot,
-    output logic [$clog2(SLOTS)-1:0]                str_a_slot,
+    output logic [$clog2(SLOTS)-1:0]                str_slot,
     output logic                                    str_uses_slot,
     output logic                                    str_ready,
     output logic                                    str_ready_next3,
 
-    // Array-facing read-out index in (COMBINATIONAL: captured into the INDEX CAPTURE registers at
+    // Activation read-out index in (COMBINATIONAL: captured into the INDEX CAPTURE registers at
     // the end of this cycle and read by nothing else).
-    input  logic                                    w_rd_en,
-    input  logic [$clog2(SLOTS)-1:0]                w_rd_slot,
-    input  logic [$clog2(DIM)-1:0]                  w_rd_row,
     input  logic                                    a_rd_en,
     input  logic [$clog2(SLOTS)-1:0]                a_rd_slot,
     input  logic [$clog2(DIM)-1:0]                  a_rd_row,
 
-    // Array-facing read-out data out (REGISTERED forward, TENSOR_RD_LEAD-cycle
-    // read latency): the 128-bit LOGICAL tile row, §2.2 row swizzle undone.
-    output logic                                    w_rd_valid_q,
-    output logic [DIM*tensor_pkg::TENSOR_ACT_W-1:0] w_rd_data_q,
+    // Activation read-out data out (REGISTERED forward, TENSOR_RD_LEAD-cycle read latency): the
+    // 128-bit LOGICAL tile row, §2.2 row swizzle undone.
     output logic                                    a_rd_valid_q,
     output logic [DIM*tensor_pkg::TENSOR_ACT_W-1:0] a_rd_data_q,
+
+    // Weight planes out (REGISTERED forward, the weight stores' flops): plane s, logical row k at
+    // [(s*DIM + k)*ROW +: ROW], ROW = DIM*TENSOR_ACT_W.
+    output logic [SLOTS*DIM*DIM*tensor_pkg::TENSOR_ACT_W-1:0] w_plane_q,
 
     // Scratchpad read port out (COMBINATIONAL out of registered fill/burst state, plus str_take
     // on a TMEMLD's take cycle — the RAM address-port shape; the banks register them). One
@@ -243,10 +241,20 @@ module tensor_stage #(
     logic [CHUNK_W-1:0] wbuf_q [SLOTS][DIM];
     logic [CHUNK_W-1:0] abuf_q [SLOTS][DIM];
 
+    genvar gp;
+    genvar gr;
+    generate
+    for (gp = 0; gp < SLOTS_I; gp++) begin : g_plane
+        for (gr = 0; gr < DIM_I; gr++) begin : g_row
+            assign w_plane_q[(gp*DIM_I + gr)*CHUNK_W +: CHUNK_W] = wbuf_q[gp][gr];
+        end
+    end
+    endgenerate
+
     // The incoming bank row, split into the CH_PER_FILL tile rows it carries.
     // Byte i of a bank row is smem_rd_data_q[8*i +: 8], and byte j of tile row
     // c is byte c*DIM + j of the row — the same little-endian byte order the
-    // array's w_row_data_q / a_row_data_q use.
+    // array's a_row_data_q and w_plane_q rows use.
     logic [CHUNK_W-1:0] fill_chunk [CH_PER_FILL];
     genvar gf;
     generate
@@ -344,12 +352,9 @@ module tensor_stage #(
     assign str_valid     = aq_head_valid_q || admit_bypass;
     assign str_queued    = aq_head_valid_q;
     assign str_cmd       = aq_head_valid_q ? aq_cmd       : seq_cmd_q;
-    assign str_w_slot    = aq_head_valid_q ? aq_slot      : w_alloc_q;
-    // The pair slot addresses both stores; the port stays distinct because the
-    // two read ports are independently addressed by the sequencer.
-    assign str_a_slot    = str_w_slot;
+    assign str_slot      = aq_head_valid_q ? aq_slot      : w_alloc_q;
     assign str_uses_slot = aq_head_valid_q ? aq_uses_slot : is_tmma;
-    assign str_ready     = !str_uses_slot || slot_ready_q[str_w_slot];
+    assign str_ready     = !str_uses_slot || slot_ready_q[str_slot];
 
     logic [ENTRY_W-1:0] aq_push_data;
     assign aq_push_data = {is_tmma, w_alloc_q, seq_cmd_q};
@@ -689,8 +694,8 @@ module tensor_stage #(
             // gc is the LOGICAL row: CHALF its group, CSUB its position within the group. Each
             // store is enabled by its own freeze replica, never the control one.
             //
-            // no-reset: a tile row is only read out of a slot whose fill has
-            // written it, which slot_ready_q (reset) gates.
+            // no-reset: a tile row is only read out, or committed from the plane, for a tile
+            // whose start slot_ready_q (reset) gated on its fill.
             always_ff @(posedge clk) begin
                 if (tick_en_w[gs] && w_wr_en) begin
                     wbuf_q[gs][gc] <= xbar_chunk[CSUB];
@@ -742,8 +747,8 @@ module tensor_stage #(
                 slot_ready_q[fill_slot_q] <= 1'b1;
             end
             if (str_take_fire && str_uses_slot) begin
-                slot_streaming_q[str_w_slot] <= 1'b1;
-                stream_cnt_q[str_w_slot]     <= STRM_LAST;
+                slot_streaming_q[str_slot] <= 1'b1;
+                stream_cnt_q[str_slot]     <= STRM_LAST;
             end
         end
     end
@@ -752,50 +757,40 @@ module tensor_stage #(
     // resident within RD_LEAD cycles.
     assign str_ready_next3 = str_ready
                           || (str_uses_slot && fill_run &&
-                              (fill_slot_q == str_w_slot) &&
+                              (fill_slot_q == str_slot) &&
                               (fill_idx >= LEAD_IDX));
 
     // ---- read-out window guard (elaboration time) --------------------------
-    // Fails elaboration if an operand row could be muxed while it is only on the SMEM return bus.
-    // From a fill's decide cycle F, read g is in the buffer from F+g+GRD_FLOP_LAG and the
-    // earliest start is S = F+GRD_S. Weight row 0 muxes at S-1, activation row 0 at S; group 0
-    // is each tile's worst case, delayed up to GRD_SWZ reads by the §2.2 group remap.
+    // The three margins of the design note's invariant 3. From decide cycle F, read g is in the
+    // buffer from F+g+GRD_FLOP_LAG; the earliest start is S = F+GRD_S.
     localparam int GRD_FLOP_LAG = 3;
     localparam int GRD_S        = 1 + LEAD_IDX_I + RD_LEAD;
     localparam int GRD_SWZ      = (1 << GRP_W) - 1;
+    localparam int GRD_IN_STAGE = tensor_pkg::TENSOR_ARRAY_IN_STAGE;
 
-    localparam int GRD_M_B     = GRD_S - 1 - GRD_FLOP_LAG - GRD_SWZ;
+    localparam int GRD_M_W     = GRD_S + 1 + GRD_IN_STAGE
+                               - (GRD_FLOP_LAG + FETCH_PER_TILE - 1);
     localparam int GRD_M_A     = GRD_S - (GRD_FLOP_LAG + FETCH_PER_TILE
                                           + GRD_SWZ);
+    localparam int GRD_M_HOLD  = DIM_I - 1 - GRD_IN_STAGE;
 
-    localparam int GRD_MARGIN  = (GRD_M_B < GRD_M_A) ? GRD_M_B : GRD_M_A;
+    localparam int GRD_MARGIN  = (GRD_M_W < GRD_M_A) ? GRD_M_W : GRD_M_A;
 
     // House static-assert idiom: a violated guard instantiates a module that does not exist.
     generate
-    if (GRD_MARGIN < 0) begin : g_rdw_guard
+    if (GRD_MARGIN < 0 || GRD_M_HOLD < 0) begin : g_rdw_guard
         tensor_stage_read_out_window_requires_bypass u_static_assert ();
     end
     endgenerate
 
     // ---- read-out INDEX CAPTURE (cycle X) ----------------------------------
-    // The port's address registers: w_rd_* / a_rd_* feed nothing else, so the leg from
-    // tensor_seq ends in a flop.
-    logic              w_rd_en0_q;
+    // The port's address registers: the leg from tensor_seq ends in a flop.
     logic              a_rd_en0_q;
-    logic [SLOT_W-1:0] w_rd_slot_q;
-    logic [ROW_W-1:0]  w_rd_row_q;
     logic [SLOT_W-1:0] a_rd_slot_q;
     logic [ROW_W-1:0]  a_rd_row_q;
 
-    // no-reset: the captured index is only consumed while the matching
-    // *_rd_en0_q (reset, below) is set, and that bit is set only by the cycle
-    // that loaded it.
-    always_ff @(posedge clk) begin
-        if (tick_en && w_rd_en) begin
-            w_rd_slot_q <= w_rd_slot;
-            w_rd_row_q  <= w_rd_row;
-        end
-    end
+    // no-reset: the captured index is only consumed while a_rd_en0_q (reset, below) is set, and
+    // that bit is set only by the cycle that loaded it.
     always_ff @(posedge clk) begin
         if (tick_en && a_rd_en) begin
             a_rd_slot_q <= a_rd_slot;
@@ -804,39 +799,26 @@ module tensor_stage #(
     end
 
     // ---- read-out SELECT (cycle X+1) ---------------------------------------
-    // One-hot decode of the two captured registers only: no key, no forwarding compare.
-    logic [SLOTS*DIM-1:0]   w_rd_sel_q;
+    // One-hot decode of the captured register only: no key, no forwarding compare.
     logic [SLOTS*DIM-1:0]   a_rd_sel_q;
-    logic                   w_rd_en1_q;
     logic                   a_rd_en1_q;
 
-    logic [SLOTS*DIM-1:0]   w_sel_oh;
     logic [SLOTS*DIM-1:0]   a_sel_oh;
     always_comb begin
-        w_sel_oh = '0;
         a_sel_oh = '0;
-        w_sel_oh[{w_rd_slot_q, w_rd_row_q}] = 1'b1;
         a_sel_oh[{a_rd_slot_q, a_rd_row_q}] = 1'b1;
     end
 
-    // The read-out's three enable stages: *_rd_en0_q qualifies the captured
-    // index during SELECT, *_rd_en1_q qualifies the select vectors during MUX,
-    // and *_rd_valid_q qualifies the data on the port.
+    // Three enable stages: a_rd_en0_q qualifies SELECT, a_rd_en1_q MUX, a_rd_valid_q the port.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            w_rd_en0_q         <= 1'b0;
             a_rd_en0_q         <= 1'b0;
-            w_rd_en1_q         <= 1'b0;
             a_rd_en1_q         <= 1'b0;
-            w_rd_valid_q       <= 1'b0;
             a_rd_valid_q       <= 1'b0;
             burst_data_valid_q <= 1'b0;
         end else if (tick_en) begin
-            w_rd_en0_q         <= w_rd_en;
             a_rd_en0_q         <= a_rd_en;
-            w_rd_en1_q         <= w_rd_en0_q;
             a_rd_en1_q         <= a_rd_en0_q;
-            w_rd_valid_q       <= w_rd_en1_q;
             a_rd_valid_q       <= a_rd_en1_q;
             // The burst's LAST bank row is on the return bus the cycle after
             // its read; every earlier beat is already in the assembly register
@@ -846,14 +828,8 @@ module tensor_stage #(
         end
     end
 
-    // no-reset: the select vectors are only consumed while the matching
-    // *_rd_en1_q (reset) is set, and that bit is set only by the cycle that
-    // loaded them.
-    always_ff @(posedge clk) begin
-        if (tick_en && w_rd_en0_q) begin
-            w_rd_sel_q <= w_sel_oh;
-        end
-    end
+    // no-reset: the select vector is only consumed while a_rd_en1_q (reset) is set, and that bit
+    // is set only by the cycle that loaded it.
     always_ff @(posedge clk) begin
         if (tick_en && a_rd_en0_q) begin
             a_rd_sel_q <= a_sel_oh;
@@ -861,29 +837,19 @@ module tensor_stage #(
     end
 
     // ---- read-out MUX (cycle X+2) ------------------------------------------
-    // One-hot AND-OR over the buffer; the SMEM return bus is not a source (invariant 3).
-    logic [CHUNK_W-1:0] w_rd_mux;
+    // One-hot AND-OR over the activation stores alone (invariant 3).
     logic [CHUNK_W-1:0] a_rd_mux;
     always_comb begin
-        w_rd_mux = '0;
         a_rd_mux = '0;
         for (int unsigned s = 0; s < SLOTS_I; s++) begin
             for (int unsigned c = 0; c < DIM_I; c++) begin
-                w_rd_mux = w_rd_mux |
-                    ({CHUNK_W{w_rd_sel_q[s*DIM_I + c]}} & wbuf_q[s][c]);
                 a_rd_mux = a_rd_mux |
                     ({CHUNK_W{a_rd_sel_q[s*DIM_I + c]}} & abuf_q[s][c]);
             end
         end
     end
 
-    // no-reset: w_rd_data_q / a_rd_data_q are only consumed when the matching
-    // *_rd_valid_q (reset) is set.
-    always_ff @(posedge clk) begin
-        if (tick_en && w_rd_en1_q) begin
-            w_rd_data_q <= w_rd_mux;
-        end
-    end
+    // no-reset: a_rd_data_q is only consumed when a_rd_valid_q (reset) is set.
     always_ff @(posedge clk) begin
         if (tick_en && a_rd_en1_q) begin
             a_rd_data_q <= a_rd_mux;

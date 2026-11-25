@@ -76,9 +76,11 @@ public:
                uint32_t mac_pipeline_depth = 3,
                uint32_t rmw_pipeline_depth = 3,
                uint32_t array_input_stage_depth = 1,
-               uint32_t stage_readout_depth = 3)
+               uint32_t stage_readout_depth = 3,
+               uint32_t sum_pipeline_depth = 2)
         : array_dim_(array_dim), mac_pipeline_depth_(mac_pipeline_depth),
           array_input_stage_depth_(array_input_stage_depth),
+          sum_pipeline_depth_(sum_pipeline_depth),
           rmw_pipeline_depth_(rmw_pipeline_depth),
           stage_readout_depth_(stage_readout_depth),
           fifo_depth_(fifo_depth), stats_(stats),
@@ -171,7 +173,7 @@ private:
         uint64_t fill_end_cycle = 0;
         // Bank-row fetch cycles this fill consumed (0 for TMEMLD/TMEMZ).
         uint32_t fetch_cycles = 0;
-        // TMMA only: holds a staging pair slot from the fill decision to its stream's end.
+        // TMMA only: holds a staging pair slot from fill decision to activation stream end.
         bool occupies_slot = false;
     };
 
@@ -209,7 +211,7 @@ private:
         return type == InstructionType::TMMA;
     }
 
-    // Earliest cycle `type` may start (TMMA weight-stream start, TMEMLD/TMEMZ execute)
+    // Earliest cycle `type` may start (TMMA tile start, TMEMLD/TMEMZ execute)
     // behind the last scheduled entry: the ordering rule of spec sec 4.6.1.
     uint64_t compute_pipeline_earliest(InstructionType type, uint64_t now) const;
     // Completion cycle for an op of `type` whose start event is `start`.
@@ -219,7 +221,7 @@ private:
     uint32_t tmemld_burst_cycles() const;
     // In-array latency, input to output row, at the array's port (spec sec 4.6.1).
     uint64_t array_latency() const;
-    // TMMA completion offset from its weight-stream start S; every back-derivation of S
+    // TMMA completion offset from its tile start S; every back-derivation of S
     // from a completion cycle uses it.
     uint64_t tmma_completion_offset() const;
     // Row parity of the TMEM accumulate read active at cycle `t`, or nullopt if none.
@@ -244,12 +246,12 @@ private:
     // The read the fill engine presents at cycle `t`, or an invalid record. Committed state
     // suffices because a fill's first read follows its decision; fills never overlap.
     FillReadEvent compute_fill_read(uint64_t t) const;
-    // Staging pair slots occupied at cycle `now`: fill decided, operand stream not ended.
+    // Staging pair slots occupied at cycle `now`: fill decided, activation stream not ended.
     uint32_t compute_stage_slots_in_use(uint64_t now) const;
     // True if the next unfilled entry's fill may be decided at `now`, ignoring the SMEM
     // grant (the caller applies it to fetching entries only).
     bool compute_stage_fill_startable(uint64_t now) const;
-    // Earliest weight-stream start of a TMMA whose fill is decided at `decide`.
+    // Earliest tile start S of a TMMA whose fill is decided at `decide`.
     uint64_t compute_stage_fill_ready(uint64_t decide,
                                       uint32_t fetch_cycles) const;
 
@@ -265,6 +267,7 @@ private:
     uint32_t array_dim_;   // config (tensor_array_dim)
     uint32_t mac_pipeline_depth_;  // config (tensor_mac_pipeline_depth)
     uint32_t array_input_stage_depth_;  // config (tensor_array_input_stage_depth)
+    uint32_t sum_pipeline_depth_;  // config (tensor_sum_pipeline_depth)
     uint32_t rmw_pipeline_depth_;  // config (tmem_rmw_pipeline_depth)
     uint32_t stage_readout_depth_;  // config (tensor_stage_readout_depth)
     uint32_t fifo_depth_;  // config (tensor_fifo_depth)

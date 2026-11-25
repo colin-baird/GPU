@@ -8,11 +8,10 @@
 // of claims that are INVARIANTS rather than equalities, the ones a bounded
 // model check covers over input spaces no directed stimulus reaches:
 //
-//   * the operand beat runs are exactly DIM consecutive index cycles carrying
-//     rows 0..DIM-1, with the activation run trailing the weight run by exactly
-//     one cycle, and consecutive runs abutting rather than overlapping;
-//   * a TMMA's take lands exactly TENSOR_RD_LEAD cycles after its run started,
-//     and no op is ever taken twice;
+//   * the activation beat run is exactly DIM consecutive index cycles carrying
+//     rows 0..DIM-1, and consecutive runs abut rather than overlap;
+//   * a TMMA's take lands exactly TENSOR_RD_LEAD cycles after its commit, the
+//     cycle before its run's first index, and no op is ever taken twice;
 //   * a TMEMLD is never taken without the committed scratchpad grant — the
 //     GRANT OBLIGATION. tensor_stage carries this as an ASSUMPTION on its
 //     `str_take` driver (a_tmemld_take_owns_port); the driver is this unit, so
@@ -44,22 +43,16 @@ module tensor_seq_sva #(
 
     input logic                                    str_valid,
     input tensor_pkg::tensor_cmd_t                 str_cmd,
-    input logic [$clog2(SLOTS)-1:0]                str_w_slot,
-    input logic [$clog2(SLOTS)-1:0]                str_a_slot,
+    input logic [$clog2(SLOTS)-1:0]                str_slot,
     input logic                                    str_ready_next3,
     input logic                                    smem_owned_q,
 
-    input logic                                    w_rd_valid_q,
     input logic                                    a_rd_valid_q,
 
-    input logic                                    w_rd_en,
-    input logic [$clog2(SLOTS)-1:0]                w_rd_slot,
-    input logic [$clog2(DIM)-1:0]                  w_rd_row,
     input logic                                    a_rd_en,
     input logic [$clog2(SLOTS)-1:0]                a_rd_slot,
     input logic [$clog2(DIM)-1:0]                  a_rd_row,
 
-    input logic                                    w_row_valid_q,
     input logic                                    a_row_valid_q,
 
     input logic                                    desc_valid_q,
@@ -92,44 +85,33 @@ module tensor_seq_sva #(
     assign is_tmemld = str_valid && (str_cmd.op == tensor_pkg::TENSOR_OP_TMEMLD);
     assign is_move   = str_valid && !is_tmma;
 
-    // ---- shadow beat counters ---------------------------------------------
+    // ---- shadow beat counter -----------------------------------------------
     // The run's position, derived from the index port alone: it advances on
     // every driven index cycle and wraps at the run's last row, so a run of the
     // wrong LENGTH shows up as a row that does not match the shadow.
-    logic [ROW_W-1:0] sh_w_cnt_q;
     logic [ROW_W-1:0] sh_a_cnt_q;
-    logic             sh_a_expect_q;  // an activation run must start this tick
 
-    logic w_run_start;
     logic a_run_start;
-    assign w_run_start = w_rd_en && (sh_w_cnt_q == '0);
     assign a_run_start = a_rd_en && (sh_a_cnt_q == '0);
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            sh_w_cnt_q    <= '0;
-            sh_a_cnt_q    <= '0;
-            sh_a_expect_q <= 1'b0;
+            sh_a_cnt_q <= '0;
         end else if (tick) begin
-            if (w_rd_en) begin
-                sh_w_cnt_q <= (sh_w_cnt_q == ROW_LAST) ? '0
-                                                       : (sh_w_cnt_q + ROW_ONE);
-            end
             if (a_rd_en) begin
                 sh_a_cnt_q <= (sh_a_cnt_q == ROW_LAST) ? '0
                                                        : (sh_a_cnt_q + ROW_ONE);
             end
-            sh_a_expect_q <= w_run_start;
         end
     end
 
     // ---- shadow take pipe --------------------------------------------------
     // A TMMA's take is its commit delayed by the read-out lead, and the commit
-    // is the cycle its weight run started. The countdown is loaded at the END
-    // of the run's first cycle, so it is loaded one short of the lead and
-    // reaches zero on the take cycle itself.
+    // is the tick before its activation run's first index. The countdown is
+    // loaded at the END of that first index tick, so it is loaded two short of
+    // the lead and reaches zero on the take cycle itself.
     localparam int LEAD_W      = $clog2(RD_LEAD + 2);
-    localparam int LEAD_LOAD_I = RD_LEAD - 1;
+    localparam int LEAD_LOAD_I = RD_LEAD - 2;
     localparam logic [LEAD_W-1:0] LEAD_ONE  = {{(LEAD_W-1){1'b0}}, 1'b1};
     localparam logic [LEAD_W-1:0] LEAD_LOAD = LEAD_LOAD_I[LEAD_W-1:0];
 
@@ -144,7 +126,7 @@ module tensor_seq_sva #(
             sh_take_armed_q <= 1'b0;
             sh_take_cnt_q   <= '0;
         end else if (tick) begin
-            if (w_run_start) begin
+            if (a_run_start) begin
                 sh_take_armed_q <= 1'b1;
                 sh_take_cnt_q   <= LEAD_LOAD;
             end else if (sh_take_armed_q) begin
@@ -181,12 +163,10 @@ module tensor_seq_sva #(
     end
 
     // ---- the commit stream, and the descriptor it owes ---------------------
-    logic tmma_commit_now;
+    // A TMMA's commit shows at the port one tick late, as its run's first
+    // index, which is also its descriptor tick; a move's commit IS its take.
     logic move_commit_now;
-    logic commit_now;
-    assign tmma_commit_now = w_run_start;
     assign move_commit_now = str_take && is_move;
-    assign commit_now      = tmma_commit_now || move_commit_now;
 
     // UNUSEDSIGNAL waiver: the descriptor stream publishes four of the
     // command's fields; the operand bases the checker latches alongside them
@@ -194,22 +174,24 @@ module tensor_seq_sva #(
     logic                    sh_commit_q;
     /* verilator lint_off UNUSEDSIGNAL */
     tensor_pkg::tensor_cmd_t sh_commit_cmd_q;
+    tensor_pkg::tensor_cmd_t sh_desc_cmd;
     /* verilator lint_on UNUSEDSIGNAL */
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             sh_commit_q <= 1'b0;
         end else if (tick) begin
-            sh_commit_q <= commit_now;
+            sh_commit_q <= move_commit_now;
         end
     end
     always_ff @(posedge clk) begin
-        if (tick && commit_now) begin
-            // A TMMA's commit reads the admitted head, which is still the op
-            // whose run just started; a move's commit IS its take.
+        if (tick && move_commit_now) begin
             sh_commit_cmd_q <= str_cmd;
         end
     end
+    // A TMMA is not taken until RD_LEAD - 1 ticks after its first index, so the
+    // admitted head still holds it on its descriptor tick.
+    assign sh_desc_cmd = a_run_start ? str_cmd : sh_commit_cmd_q;
 
     // ---- the done stream a move is owed ------------------------------------
     // How many moves have committed without their completion pulse, and how
@@ -250,8 +232,7 @@ module tensor_seq_sva #(
     // is taken (tensor_stage's admit queue does not pop before str_take).
     a_view_held: assert property (@(posedge clk) disable iff (!rst_n)
         (tick && str_valid && !str_take) |=>
-            (str_valid && $stable(str_cmd) && $stable(str_w_slot) &&
-             $stable(str_a_slot)) || stall);
+            (str_valid && $stable(str_cmd) && $stable(str_slot)) || stall);
 
     // Residency does not un-happen: once tensor_stage says the head's operands
     // land in TENSOR_RD_LEAD cycles, they land.
@@ -260,11 +241,10 @@ module tensor_seq_sva #(
             str_ready_next3 || stall || !str_valid);
 
     // The read-out returns are qualified data, not free-running wires: the
-    // consumer of w_row_valid_q / a_row_valid_q is the array, which counts
-    // beats.
+    // consumer of a_row_valid_q is the array, which counts beats.
     a_no_x_view: assert property (@(posedge clk) disable iff (!rst_n)
-        !$isunknown({str_valid, str_ready_next3, smem_owned_q, w_rd_valid_q,
-                     a_rd_valid_q, stall}));
+        !$isunknown({str_valid, str_ready_next3, smem_owned_q, a_rd_valid_q,
+                     stall}));
     a_no_x_cmd: assert property (@(posedge clk) disable iff (!rst_n)
         str_valid |-> !$isunknown(str_cmd));
 
@@ -303,49 +283,35 @@ module tensor_seq_sva #(
     p_tmma_take_is_due: assert property (@(posedge clk) disable iff (!rst_n)
         (tick && sh_tmma_take_due) |-> (str_take && is_tmma));
 
-    // ---- the beat runs -----------------------------------------------------
+    // ---- the beat run ------------------------------------------------------
     // A run is exactly DIM consecutive index cycles carrying rows 0..DIM-1 in
     // order: the index must equal the shadow position, and the shadow may not
     // be mid-run on a cycle with no index (a run has no gap in it).
-    p_w_row_in_order: assert property (@(posedge clk) disable iff (!rst_n)
-        (tick && w_rd_en) |-> (w_rd_row == sh_w_cnt_q));
-    p_w_run_unbroken: assert property (@(posedge clk) disable iff (!rst_n)
-        (tick && !w_rd_en) |-> (sh_w_cnt_q == '0));
     p_a_row_in_order: assert property (@(posedge clk) disable iff (!rst_n)
         (tick && a_rd_en) |-> (a_rd_row == sh_a_cnt_q));
     p_a_run_unbroken: assert property (@(posedge clk) disable iff (!rst_n)
         (tick && !a_rd_en) |-> (sh_a_cnt_q == '0));
 
-    // The activation run is the weight run delayed by EXACTLY one cycle, which
-    // is tensor_array's "+1" boundary rule satisfied by construction.
-    p_a_follows_w: assert property (@(posedge clk) disable iff (!rst_n)
-        (tick && sh_a_expect_q) |-> a_run_start);
-    p_a_only_after_w: assert property (@(posedge clk) disable iff (!rst_n)
-        (tick && a_run_start) |-> sh_a_expect_q);
-
     // A run starts only for an admitted TMMA whose operands the start gate says
-    // are resident -- never speculatively, and never for a move.
+    // are resident -- never speculatively, and never for a move. The head and
+    // the gate hold from the commit to the run's first index.
     p_run_needs_gate: assert property (@(posedge clk) disable iff (!rst_n)
-        (tick && w_run_start) |-> (is_tmma && str_ready_next3));
+        (tick && a_run_start) |-> (is_tmma && str_ready_next3));
 
-    // The slot legs hold still for the length of a run: a run reads one tile,
+    // The slot leg holds still for the length of a run: a run reads one tile,
     // and the slot it reads is fixed at the commit.
-    p_w_slot_stable: assert property (@(posedge clk) disable iff (!rst_n)
-        (tick && w_rd_en && !w_run_start) |-> $stable(w_rd_slot));
     p_a_slot_stable: assert property (@(posedge clk) disable iff (!rst_n)
         (tick && a_rd_en && !a_run_start) |-> $stable(a_rd_slot));
 
     // A frozen cycle drives no index: the read ports are pulses, and the banks
     // behind them are frozen by the same wire.
     p_no_index_when_frozen: assert property (@(posedge clk) disable iff (!rst_n)
-        stall |-> (!w_rd_en && !a_rd_en));
+        stall |-> !a_rd_en);
 
-    // ---- the array-facing streams -----------------------------------------
-    // The read-port returns are the array beats, wired through: a second valid
-    // pipeline here could only ever disagree with the one that qualifies the
-    // data.
-    p_w_stream_passthrough: assert property (@(posedge clk) disable iff (!rst_n)
-        w_row_valid_q == w_rd_valid_q);
+    // ---- the array-facing stream ------------------------------------------
+    // The read-port return is the array beat stream, wired through: a second
+    // valid pipeline here could only ever disagree with the one that qualifies
+    // the data.
     p_a_stream_passthrough: assert property (@(posedge clk) disable iff (!rst_n)
         a_row_valid_q == a_rd_valid_q);
 
@@ -354,13 +320,13 @@ module tensor_seq_sva #(
     // an equality so a descriptor with no commit and a commit with no
     // descriptor are the same property.
     p_desc_tracks_commit: assert property (@(posedge clk) disable iff (!rst_n)
-        tick |-> (desc_valid_q == sh_commit_q));
+        tick |-> (desc_valid_q == (sh_commit_q || a_run_start)));
     p_desc_payload: assert property (@(posedge clk) disable iff (!rst_n)
         (tick && desc_valid_q) |->
-            (desc_op_q == sh_commit_cmd_q.op &&
-             desc_warp_q == sh_commit_cmd_q.warp &&
-             desc_row_q == sh_commit_cmd_q.effective_row &&
-             desc_hi_q == sh_commit_cmd_q.tmma_hi));
+            (desc_op_q == sh_desc_cmd.op &&
+             desc_warp_q == sh_desc_cmd.warp &&
+             desc_row_q == sh_desc_cmd.effective_row &&
+             desc_hi_q == sh_desc_cmd.tmma_hi));
 
     // ---- the done stream ---------------------------------------------------
     // desc_done_q is owed to a MOVE commit and to nothing else: a TMMA's
@@ -385,10 +351,8 @@ module tensor_seq_sva #(
 
     // ---- X-discipline ------------------------------------------------------
     p_ctrl_no_x: assert property (@(posedge clk) disable iff (!rst_n)
-        !$isunknown({str_take, w_rd_en, a_rd_en, desc_valid_q, desc_done_q,
-                     w_row_valid_q, a_row_valid_q}));
-    p_w_index_no_x: assert property (@(posedge clk) disable iff (!rst_n)
-        w_rd_en |-> !$isunknown({w_rd_slot, w_rd_row}));
+        !$isunknown({str_take, a_rd_en, desc_valid_q, desc_done_q,
+                     a_row_valid_q}));
     p_a_index_no_x: assert property (@(posedge clk) disable iff (!rst_n)
         a_rd_en |-> !$isunknown({a_rd_slot, a_rd_row}));
     p_desc_no_x: assert property (@(posedge clk) disable iff (!rst_n)
@@ -399,11 +363,11 @@ module tensor_seq_sva #(
     // Reachability covers -- what the stimulus that ran actually visited
     // -----------------------------------------------------------------------
     c_tmma_run: cover property (@(posedge clk) disable iff (!rst_n)
-        tick && w_run_start);
+        tick && a_run_start);
     // The DIM-cycle cadence: a run starting on the cycle after the previous
     // run's last index, with no gap between them.
     c_runs_abut: cover property (@(posedge clk) disable iff (!rst_n)
-        (tick && w_rd_en && (w_rd_row == ROW_LAST)) ##1 (tick && w_run_start));
+        (tick && a_rd_en && (a_rd_row == ROW_LAST)) ##1 (tick && a_run_start));
     c_tmemz_take: cover property (@(posedge clk) disable iff (!rst_n)
         tick && str_take && str_valid &&
         (str_cmd.op == tensor_pkg::TENSOR_OP_TMEMZ));
@@ -419,7 +383,7 @@ module tensor_seq_sva #(
     c_done_and_desc_same_cycle: cover property (@(posedge clk) disable iff (!rst_n)
         tick && desc_done_q && desc_valid_q);
     c_freeze_mid_run: cover property (@(posedge clk) disable iff (!rst_n)
-        stall && (sh_w_cnt_q != '0));
+        stall && (sh_a_cnt_q != '0));
     c_two_moves_owed: cover property (@(posedge clk) disable iff (!rst_n)
         tick && (sh_owed_q > OWE_ONE));
 

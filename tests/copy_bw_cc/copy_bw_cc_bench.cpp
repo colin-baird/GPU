@@ -4,7 +4,7 @@
 //
 // Runs kernel_cc/examples/copy_bw_kernel.c, which streams global memory into
 // the scratchpad through the async copy engine and has NO consumer: no tensor
-// array, no SIMT loads, no epilog. That is the point. In a matmul the systolic
+// array, no SIMT loads, no epilog. That is the point. In a matmul the tensor
 // array paces the fetcher, so the bandwidth measured there is demand-limited
 // and reveals little about memory; here the only constraints are the engine's
 // line-buffer budget (--copy-engine-inflight, which bounds resident lines --

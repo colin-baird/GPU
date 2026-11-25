@@ -1,0 +1,12 @@
+{
+  "checks": {
+    "impl_status": {"eq": "Successful"},
+    "dsp": {"eq": 1},
+    "bram_tile": {"eq": 0},
+    "uram": {"eq": 0},
+    "lut_mem": {"eq": 0},
+    "ff": {},
+    "lut": {}
+  },
+  "note": "V14, the 3-stage 8x8 wrapper alone: one DSP48E2 with A/B/M/P registers inside; ff predicted 0, lut 1 (the en && b_en enable). Record and reasons: README.md, probe V14."
+}

@@ -552,15 +552,19 @@ Two header lines precede all records:
 
 ```
 # tensor-boundary-trace v1
-CONFIG array_dim=<n> mac_pipeline_depth=<n> rmw_pipeline_depth=<n> tensor_fifo_depth=<n> shared_mem_banks=<n> num_warps=<n>
+CONFIG array_dim=<n> mac_pipeline_depth=<n> rmw_pipeline_depth=<n> tensor_fifo_depth=<n> shared_mem_banks=<n> num_warps=<n> array_in_stage=<n> sum_pipeline_depth=<n>
 ANCHOR real=<r> logical=<l>
 ```
 
 `CONFIG` echoes the machine geometry a replay harness needs to size its DUT.
-The replay parser additionally accepts an **optional trailing token**
-`array_in_stage=<n>` (default 1 when absent — the array's beat-bus input-stage
-depth); a trailing token with any other key is a parse error, so the field can
-be added to the emitter without a schema version bump.
+The first six fields are mandatory. The last two are **optional trailing
+tokens**, in this order: `array_in_stage=<n>` (`tensor_array_input_stage_depth`,
+the array's activation input stage; default 1 when absent) and
+`sum_pipeline_depth=<n>` (`tensor_sum_pipeline_depth`, the dot-product units'
+adder-tree depth; default 2 when absent, and present only after
+`array_in_stage`). A trailing token with any other key, or out of that order,
+is a parse error, so optional fields are added without a schema version bump.
+The simulator emits both.
 `ANCHOR` pins the logical↔real correspondence at instrumentation start (the
 first evaluated cycle).
 
@@ -677,9 +681,10 @@ is hardcoded. From a `TMMA`'s completion cycle `C`:
 
 | Quantity | Derivation |
 |----------|------------|
-| weight-stream start `S` | `C − (array_dim + 2·array_dim + mac_pipeline_depth + rmw_pipeline_depth)` |
-| weight beats | `[S, S + array_dim − 1]` |
-| activation beats | `[S + 1, S + array_dim]` |
+| in-array latency `L` | `array_in_stage + mac_pipeline_depth + sum_pipeline_depth` |
+| tile start `S` | `C − (array_dim + L + rmw_pipeline_depth)` |
+| activation beats at the array port | `[S + 1, S + array_dim]` |
+| weight commit (the weight tile captured with activation row 0) | the edge closing cycle `S + 1 + array_in_stage` |
 | array output-row commits | each `TMEM_WRITE` cycle minus `rmw_pipeline_depth` |
 | accumulate-beat entry at the TMEM port | each `TMEM_WRITE` cycle minus `rmw_pipeline_depth` |
 | overwrite entry at the TMEM port | the `TMEM_OVW` cycle minus 1 (the overwrite port is depth 1) |

@@ -71,11 +71,6 @@ constexpr unsigned DIM = gpu_sim::TENSOR_ARRAY_DIM;
 // point across a documented pipeline, not a timing disagreement.
 constexpr uint64_t kAccWritePipe = 3;
 
-// tensor_pkg::TENSOR_ARRAY_LAT: how long a tile's descriptor occupies the
-// unit's queue entry, from publication at P to the cycle its walk is armed at
-// P + L (the module header's DESC_DEPTH sizing note). Used only to check that
-// the descriptor stream this replay builds is one the single cursor can serve.
-constexpr uint64_t kTileQueueHold = 36;
 
 // Spec 4.3's published lookahead: the distance from the cycle the consuming
 // scheduler evaluates its row-parity gate (its SELECT rank) to the cycle the
@@ -194,13 +189,13 @@ int main(int argc, char** argv) {
         entry.warp = op.warp;
         entry.row = op.effective_row;
         entry.hi = op.tmma_hi;
-        // A TMMA's start is its weight-stream start; a move's is its single
+        // A TMMA's start is its own start cycle S; a move's is its single
         // execute cycle, kMoveCompletion before the row write the uniform
         // completion rule puts its completion on. `completion` here is the
         // SEQUENCER's -- the cycle desc_done_q pulses and the overwrite port is
         // driven -- which is one cycle before the capture's record.
         entry.start = op.type == TraceOpType::TMMA
-                          ? op.weight_start
+                          ? op.tmma_start
                           : op.completion_cycle - kMoveCompletion;
         entry.completion = op.type == TraceOpType::TMMA
                                ? op.completion_cycle
@@ -240,7 +235,11 @@ int main(int argc, char** argv) {
                 }
                 op.desc = op.start - kTileDescLead;
                 op.residual = 0;
-                op.consumed = op.desc + kTileQueueHold;
+                // The queue entry is consumed when the walk is armed, at
+                // P + L - 1 (the unit's pre_start). Used only to check that the
+                // descriptor stream this replay builds is one the single cursor
+                // can serve.
+                op.consumed = op.desc + trace.config.array_latency() - 1;
             } else if (op.type == TraceOpType::TMEMLD) {
                 op.desc = op.completion;
                 op.residual = 0;

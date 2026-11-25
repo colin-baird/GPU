@@ -1,6 +1,6 @@
 # Primitive wrappers (rtl/prim/) and generic building blocks (rtl/common/).
 
-rtl_units(prim_mult8_s prim_mult8_s_p2 prim_mult33_s_p3 prim_mult18x2_s_p2
+rtl_units(prim_mult8_s prim_mult8_s_p3 prim_mult33_s_p3 prim_mult18x2_s_p2
           prim_ram_sdp prim_ram_sdp_be prim_ram_sdp_dc prim_ram_mlab
           pipe_delay fifo_reg fifo_ram fifo_mlab fifo_async sync_2ff
           butterfly_net prio_lowest_oh ctrl_pipe skid_reg wrap_counter rr_ptr)
@@ -24,10 +24,10 @@ if(NOT RTL_TBS)
 endif()
 
 # Wrappers: artifact 1 (the behavioral model) against artifact 4 (the
-# documented semantics). These three multipliers are built once, without
-# X-mode flags (ONE_BUILD); the RAM wrappers and prim_mult18x2_s_p2 are built
-# in both X modes.
-foreach(_prim IN ITEMS prim_mult8_s prim_mult8_s_p2 prim_mult33_s_p3)
+# documented semantics). These two multipliers are built once, without
+# X-mode flags (ONE_BUILD); the RAM wrappers, prim_mult8_s_p3 and
+# prim_mult18x2_s_p2 are built in both X modes.
+foreach(_prim IN ITEMS prim_mult8_s prim_mult33_s_p3)
     add_rtl_tb(${_prim} ONE_BUILD VSRC prim/${_prim}.sv)
 endforeach()
 # The read latency is a parameter, so each OUTPUT_REG arm is its own build.
@@ -39,6 +39,7 @@ foreach(_oreg IN ITEMS 0 1)
     endforeach()
 endforeach()
 add_rtl_tb(prim_ram_mlab VSRC prim/prim_ram_mlab.sv ARGS -GWIDTH=32 -GDEPTH=8)
+add_rtl_tb(prim_mult8_s_p3)
 add_rtl_tb(prim_mult18x2_s_p2)
 
 add_rtl_tb(pipe_delay ONE_BUILD VSRC common/pipe_delay.sv ARGS -GWIDTH=8 -GDEPTH=4)

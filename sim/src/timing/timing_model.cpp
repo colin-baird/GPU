@@ -285,7 +285,8 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
                                            config.tensor_mac_pipeline_depth,
                                            config.tmem_rmw_pipeline_depth,
                                            config.tensor_array_input_stage_depth,
-                                           config.tensor_stage_readout_depth);
+                                           config.tensor_stage_readout_depth,
+                                           config.tensor_sum_pipeline_depth);
     copy_engine_ = std::make_unique<CopyEngine>(
         config.copy_fifo_depth, config.copy_engine_max_inflight,
         config.num_mshrs, config.cache_line_size_bytes,
@@ -474,6 +475,8 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
         boundary_config.tensor_fifo_depth = config.tensor_fifo_depth;
         boundary_config.shared_mem_banks = config.shared_mem_banks;
         boundary_config.num_warps = config.num_warps;
+        boundary_config.array_in_stage = config.tensor_array_input_stage_depth;
+        boundary_config.sum_pipeline_depth = config.tensor_sum_pipeline_depth;
         tensor_boundary_trace_ = std::make_unique<TensorBoundaryTraceWriter>(
             trace_options_.tensor_boundary_path, boundary_config);
         tensor_->set_boundary_trace(tensor_boundary_trace_.get());

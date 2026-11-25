@@ -1,6 +1,6 @@
 // tensor_seq_model — rtl/core/tensor_seq.sv's contract restated as an
 // independent cycle model: the two order bounds, the commit lead each op class
-// physically earns, the operand beat runs, and the descriptor/done stream.
+// physically earns, the activation beat run, and the descriptor/done stream.
 //
 // WRITTEN FROM THE CONTRACT, NOT THE RTL. The unit carries its schedule in two
 // saturating countdowns; this model carries the same schedule in ABSOLUTE cycle
@@ -34,11 +34,9 @@
 //
 // THE INDEX/DATA TABLE (module header; tensor_stage's RD_LEAD-cycle read-out
 // is what obliges it). For a TMMA committed at X, i.e. starting at S = X+RD_LEAD:
-//   W index cycles [X, X+DIM-1] carrying rows 0..DIM-1  -> beats [S, S+DIM-1]
 //   A index cycles [X+1, X+DIM]  carrying rows 0..DIM-1 -> beats [S+1, S+DIM]
-// so the activation run is the weight run delayed by exactly one, and two
-// consecutive tiles at the DIM-cycle cadence abut on both ports with no gap and
-// no overlap.
+// so two consecutive tiles at the DIM-cycle cadence abut with no gap and no
+// overlap.
 //
 // The model refuses illegal stimulus rather than absorbing it: a view that
 // changes under the unit without a take, a residency flag that retracts, or a
@@ -71,7 +69,7 @@ struct Params {
     // Tile-pair slots the index port selects between (spec 4.6.1
     // tensor_stage_pair_slots). Only the port width depends on it here.
     unsigned slots = 2;
-    // Systolic array dimension (spec 4.6.1 tensor_array_dim), fixed at 16 in
+    // Tensor array dimension (spec 4.6.1 tensor_array_dim), fixed at 16 in
     // v1: it is the beat-run length and the back-to-back TMMA cadence.
     unsigned dim = 16;
     // tensor_stage's read-out depth, tensor_pkg::TENSOR_RD_LEAD: an index
@@ -82,8 +80,8 @@ struct Params {
     // the op's start cycle. These are PACKAGE constants, derived from
     // tensor_pkg's own TENSOR_ARRAY_DIM rather than from the module's DIM
     // parameter, so they do not move when `dim` above does. TMMA_LAT is
-    // DIM + TENSOR_ARRAY_LAT + TMEM_RMW_PIPE = 16 + 36 + 3.
-    unsigned tmma_lat = 55;
+    // DIM + TENSOR_ARRAY_LAT + TMEM_RMW_PIPE = 16 + 6 + 3.
+    unsigned tmma_lat = 25;
     unsigned move_lat = 1;
     // tensor_pkg::TENSOR_TMEMLD_BURST -- a TMEMLD's SMEM window is its whole
     // burst, so its chain point is BURST_BEATS past its start rather than
@@ -106,32 +104,24 @@ struct Params {
 struct Inputs {
     bool str_valid = false;
     Cmd str_cmd;
-    unsigned str_w_slot = 0;
-    unsigned str_a_slot = 0;
+    unsigned str_slot = 0;
     bool str_ready_next3 = false;
     bool smem_owned = false;
-    // tensor_stage's read-out returns, RD_LEAD cycles behind the index.
-    bool w_rd_valid = false;
-    Row w_rd_data{};
+    // tensor_stage's read-out return, RD_LEAD cycles behind the index.
     bool a_rd_valid = false;
     Row a_rd_data{};
 };
 
 // What the unit presents DURING a cycle (the combinational group). The
-// array-facing streams are here rather than in the registered group because
-// this unit wires tensor_stage's already-registered read-port outputs straight
+// array-facing stream is here rather than in the registered group because this
+// unit wires tensor_stage's already-registered read-port outputs straight
 // through: within this module they are combinational.
 struct Comb {
-    bool w_rd_en = false;
-    unsigned w_rd_slot = 0;
-    unsigned w_rd_row = 0;
     bool a_rd_en = false;
     unsigned a_rd_slot = 0;
     unsigned a_rd_row = 0;
     bool str_take = false;
 
-    bool w_row_valid = false;
-    Row w_row_data{};
     bool a_row_valid = false;
     Row a_row_data{};
 
@@ -188,10 +178,6 @@ class Model {
         prev_completion_ = 0;
         tmma_commit_at_ = 0;
         tmma_commit_pending_ = false;
-        w_run_ = false;
-        w_beat_ = 0;
-        w_slot_ = 0;
-        w_slot_known_ = false;
         a_start_ = false;
         a_run_ = false;
         a_beat_ = 0;
@@ -220,8 +206,6 @@ class Model {
     // What the unit presents during this cycle, given `in` and the freeze.
     Comb comb(const Inputs& in, bool stall) const {
         Comb c;
-        c.w_row_valid = in.w_rd_valid;
-        c.w_row_data = in.w_rd_data;
         c.a_row_valid = in.a_rd_valid;
         c.a_row_data = in.a_rd_data;
 
@@ -234,9 +218,6 @@ class Model {
         c.move_commit = move_go && !stall;
         c.str_take = !stall && (move_go || tmma_take);
 
-        c.w_rd_en = !stall && (c.tmma_commit || w_run_);
-        c.w_rd_slot = c.tmma_commit ? in.str_w_slot : w_slot_;
-        c.w_rd_row = c.tmma_commit ? 0u : w_beat_;
         c.a_rd_en = !stall && (a_start_ || a_run_);
         c.a_rd_slot = a_slot_;
         c.a_rd_row = a_beat_;
@@ -305,31 +286,13 @@ class Model {
             tmma_commit_pending_ = false;
         }
 
-        // ---- the beat runs --------------------------------------------------
+        // ---- the beat run ---------------------------------------------------
         const bool a_start_next = c.tmma_commit;
-        if (c.tmma_commit) {
-            if (w_run_) {
-                throw ModelError(
-                    "a weight run started while the previous one was still in "
-                    "progress -- consecutive runs abut, they never overlap");
-            }
-            w_run_ = true;
-            w_beat_ = 1;
-            w_slot_ = in.str_w_slot;
-            w_slot_known_ = true;
-        } else if (w_run_) {
-            if (w_beat_ == p_.dim - 1) {
-                w_run_ = false;
-                w_beat_ = 0;
-            } else {
-                w_beat_++;
-            }
-        }
         if (a_start_) {
             if (a_run_) {
                 throw ModelError(
                     "an activation run started while the previous one was still "
-                    "in progress");
+                    "in progress -- consecutive runs abut, they never overlap");
             }
             a_run_ = true;
             a_beat_ = 1;
@@ -342,7 +305,7 @@ class Model {
             }
         }
         if (c.tmma_commit) {
-            a_slot_ = in.str_a_slot;
+            a_slot_ = in.str_slot;
             a_slot_known_ = true;
         }
         a_start_ = a_start_next;
@@ -388,9 +351,8 @@ class Model {
         now_++;
     }
 
-    // The slot legs are only meaningful once a commit has loaded them; the
-    // registers carry no reset.
-    bool w_slot_known() const { return w_slot_known_; }
+    // The slot leg is only meaningful once a commit has loaded it; the
+    // register carries no reset.
     bool a_slot_known() const { return a_slot_known_; }
 
  private:
@@ -398,7 +360,8 @@ class Model {
         if (!in.str_valid || in.str_cmd.op != Op::TMMA) return false;
         if (!in.str_ready_next3) return false;
         // The lead a TMMA earns: it may commit up to RD_LEAD cycles before its
-        // order bound, because its first weight index is driven there.
+        // order bound, because its take is due exactly RD_LEAD cycles after the
+        // commit, on S.
         if (now_ + p_.rd_lead < earliest_start(Op::TMMA)) return false;
         // One commit per op: the head does not advance until the take, so a
         // TMMA in its lead must not commit again.
@@ -438,12 +401,11 @@ class Model {
                     "show-ahead contract holds the head until str_take");
             }
             if (in.str_cmd.packed() != view_cmd_.packed() ||
-                in.str_w_slot != view_w_slot_ || in.str_a_slot != view_a_slot_) {
+                in.str_slot != view_slot_) {
                 std::ostringstream os;
                 os << "the admitted view changed without a take: was "
-                   << view_cmd_.str() << " slots " << view_w_slot_ << "/"
-                   << view_a_slot_ << ", now " << in.str_cmd.str() << " slots "
-                   << in.str_w_slot << "/" << in.str_a_slot;
+                   << view_cmd_.str() << " slot " << view_slot_ << ", now "
+                   << in.str_cmd.str() << " slot " << in.str_slot;
                 throw ModelError(os.str());
             }
             if (view_ready_next_ && !in.str_ready_next3) {
@@ -457,8 +419,7 @@ class Model {
     void record_view(const Inputs& in, bool taken) {
         view_valid_ = in.str_valid;
         view_cmd_ = in.str_cmd;
-        view_w_slot_ = in.str_w_slot;
-        view_a_slot_ = in.str_a_slot;
+        view_slot_ = in.str_slot;
         view_ready_next_ = in.str_ready_next3;
         view_taken_ = taken;
     }
@@ -474,10 +435,6 @@ class Model {
     uint64_t tmma_commit_at_ = 0;
     bool tmma_commit_pending_ = false;
 
-    bool w_run_ = false;
-    unsigned w_beat_ = 0;
-    unsigned w_slot_ = 0;
-    bool w_slot_known_ = false;
     bool a_start_ = false;
     bool a_run_ = false;
     unsigned a_beat_ = 0;
@@ -490,8 +447,7 @@ class Model {
 
     bool view_valid_ = false;
     Cmd view_cmd_;
-    unsigned view_w_slot_ = 0;
-    unsigned view_a_slot_ = 0;
+    unsigned view_slot_ = 0;
     bool view_ready_next_ = false;
     bool view_taken_ = false;
 };

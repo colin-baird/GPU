@@ -3,8 +3,8 @@
 //
 // The unit drives an index port and consumes the rows that port answers with
 // TENSOR_RD_LEAD cycles later, wiring them straight through to the array. Every
-// harness in this round therefore has to stand in for tensor_stage's two-cycle
-// read-out, and all three want the same thing from it: a pipe of the DUT's OWN
+// harness therefore has to stand in for tensor_stage's TENSOR_RD_LEAD-cycle
+// read-out, and every one wants the same thing from it: a pipe of the DUT's OWN
 // index port, answered with a slot/row-keyed byte pattern so what is driven in
 // and what a checker expects agree by construction rather than by a side
 // channel — the same address-keyed discipline the L2 replays' operand generator
@@ -27,9 +27,9 @@ namespace tensor_seq_tb {
 // sequence number, so two consumers of the same index agree with no
 // coordination.
 inline uint8_t echo_byte(uint32_t seed, unsigned slot, unsigned row,
-                         unsigned lane, bool weight) {
+                         unsigned lane) {
     uint32_t h = (slot * 0x9E3779B9u) ^ (row * 0x85EBCA6Bu) ^
-                 (lane * 0xC2B2AE35u) ^ seed ^ (weight ? 0x5A5A5A5Au : 0u);
+                 (lane * 0xC2B2AE35u) ^ seed;
     h ^= h >> 15;
     h *= 0x2545F491u;
     h ^= h >> 13;
@@ -38,11 +38,10 @@ inline uint8_t echo_byte(uint32_t seed, unsigned slot, unsigned row,
     return static_cast<uint8_t>((h & 0xFFu) | 0x01u);
 }
 
-inline Row echo_row(uint32_t seed, unsigned slot, unsigned row, unsigned dim,
-                    bool weight) {
+inline Row echo_row(uint32_t seed, unsigned slot, unsigned row, unsigned dim) {
     Row out{};
     for (unsigned lane = 0; lane < dim; lane++) {
-        out[lane] = echo_byte(seed, slot, row, lane, weight);
+        out[lane] = echo_byte(seed, slot, row, lane);
     }
     return out;
 }
@@ -80,24 +79,20 @@ class EchoPipe {
     // Fills the read-out return half of an input vector for this cycle.
     void present(Inputs& in) const {
         const Slot& slot = slots_.front();
-        in.w_rd_valid = slot.w_valid;
-        in.w_rd_data = slot.w_data;
         in.a_rd_valid = slot.a_valid;
         in.a_rd_data = slot.a_data;
     }
 
+    // The pair slot of the index the returning beat answers.
+    unsigned returning_slot() const { return slots_.front().a_slot; }
+
     // Records the index this cycle drove. Called once per LOGICAL cycle.
     void push(const Comb& comb, uint32_t seed) {
         Slot slot;
-        slot.w_valid = comb.w_rd_en;
-        if (comb.w_rd_en) {
-            slot.w_data =
-                echo_row(seed, comb.w_rd_slot, comb.w_rd_row, p_.dim, true);
-        }
         slot.a_valid = comb.a_rd_en;
         if (comb.a_rd_en) {
-            slot.a_data =
-                echo_row(seed, comb.a_rd_slot, comb.a_rd_row, p_.dim, false);
+            slot.a_slot = comb.a_rd_slot;
+            slot.a_data = echo_row(seed, comb.a_rd_slot, comb.a_rd_row, p_.dim);
         }
         slots_.pop_front();
         slots_.push_back(slot);
@@ -105,9 +100,8 @@ class EchoPipe {
 
  private:
     struct Slot {
-        bool w_valid = false;
-        Row w_data{};
         bool a_valid = false;
+        unsigned a_slot = 0;
         Row a_data{};
     };
 

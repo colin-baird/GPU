@@ -110,7 +110,7 @@ module synth_probe_tensor_cluster (
     localparam int RD_PARTS  = 8;
     localparam int RD_PART_W = FULL_W / RD_PARTS;                     // 128
     // The §4.7 freeze replica bank the SM drives this node from: one copy per
-    // freeze-domain consumer, the array's PE rows and tensor_stage's own
+    // freeze-domain consumer, the array's dot-product units and tensor_stage's own
     // per-tile-store slice included (the cluster's FREEZE map holds the
     // assignment, and tensor_stage's holds the map inside it).
     localparam int STALL_REPL = tensor_pkg::TENSOR_ARRAY_DIM + 5

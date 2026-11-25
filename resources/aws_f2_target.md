@@ -425,18 +425,20 @@ MACs/cycle; one 256-bit memory port at one beat per cycle) at the shell's
     the Kᵀ mirror (~2.1 GB without) and 15.4 GB in total, which does not fit
     the 16 GB. The highest B = 16 context at 8B is ≈ 2.4K positions with the
     mirror and ~3.6K without. 4B at B = 16, T = 4K fits.
-- **The wider-array lever is a faster weight load with a variable-N `TMMA`
-  plus a wider port, not DSPs alone.** A 32×32 array draws ~37 B/cycle of
+- **The wider-array lever is a variable-length `TMMA` activation run, shorter
+  than 16 rows, plus a wider port, not DSPs alone.** A 32×32 array draws ~37 B/cycle of
   operands at decode, past the 32 B/cycle face, so more MACs per SM without a
   wider port buy nothing at batch 1. At batch 1 the array's time is its
-  weight-load cadence — one tile row per cycle, with a fixed 16-row
+  tile cadence — one weight tile per 16 cycles, set by the fixed 16-row
   activation stream even for one useful row (spec §10, *Variable tile
-  height*). The batch-1 lever therefore has three parts:
-  - a weight load that ingests faster than one row per cycle;
+  height*); the weight tile itself commits into the array in one cycle
+  (spec §4.6.1). The batch-1 lever therefore has three parts:
   - a `TMMA` whose activation stream is as short as its useful rows;
+  - a staging fill that delivers the weight tile within that shorter
+    period;
   - a port and an outstanding-read budget that can feed it.
   DSP count prices only the MAC side. The same lever raises the KV feed that
-  bounds batched decode, because KV rides the same stream.
+  bounds batched decode, because KV rides the same weight path.
 - **These are peak ceilings.** The machine measures issue-bound at 0.66 IPC
   on prefill, so achieved numbers sit a utilization factor below them. The
   450 MHz CDC lets each pseudo-channel port run at its own rate, so the

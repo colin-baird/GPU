@@ -1,14 +1,15 @@
 // replay_tensor_seq — L2 workload trace replay for rtl/core/tensor_seq.sv.
 //
-// DUT boundary driven:   the ADMITTED-OP VIEW (str_valid / str_cmd / the two
-//                        slot legs / str_ready_next3) reconstructed from the
+// DUT boundary driven:   the ADMITTED-OP VIEW (str_valid / str_cmd / the
+//                        slot leg / str_ready_next3) reconstructed from the
 //                        capture's OP_ACCEPT and SMEM_EVENT streams per
 //                        tensor_stage's own admit and start-gate rules, the
 //                        scratchpad grant from the capture's ownership stream,
 //                        and the read-out returns from the seeded index-keyed
 //                        generator.
 // DUT boundary observed: the whole schedule — every index cycle of every beat
-//                        run, every str_take, and the descriptor/done stream —
+//                        run with its slot as the beats carry it to the array,
+//                        every str_take, and the descriptor/done stream —
 //                        compared against the START and COMPLETION cycles the
 //                        capture itself recorded, mapped through spec section
 //                        4.6.1's fixed offsets.
@@ -16,10 +17,10 @@
 // THE EQUALITY THIS PROVES. The capture's TMEM_WRITE windows and COMPLETION
 // records were produced by the timing model's OWN scheduler
 // (compute_pipeline_earliest / compute_completion) over real workloads. A
-// TMMA's weight-stream start is its completion minus the pinned tile latency
-// and a move's execute cycle is its completion minus one, so the capture states
-// every op's start cycle exactly. Requiring the unit's beat runs to begin at
-// `S - TENSOR_RD_LEAD` and its descriptors to ride the commits those starts
+// TMMA's start is its completion minus the pinned tile latency and a move's
+// execute cycle is its completion minus one, so the capture states every op's
+// start cycle exactly. Requiring the unit's beat runs to begin at
+// `S + 1 - TENSOR_RD_LEAD` and its descriptors to ride the commits those starts
 // imply is therefore the sim-mirror claim proved at the wire over the whole
 // captured corpus — not "the unit produced a legal schedule" but "the unit
 // produced THIS schedule".
@@ -128,10 +129,9 @@ uint64_t pack_cmd(uint32_t op, uint32_t warp, uint32_t row, bool hi,
            static_cast<uint64_t>(b_base & 0x7FFFu);
 }
 
-uint8_t echo_byte(uint32_t seed, unsigned slot, unsigned row, unsigned lane,
-                  bool weight) {
+uint8_t echo_byte(uint32_t seed, unsigned slot, unsigned row, unsigned lane) {
     uint32_t h = (slot * 0x9E3779B9u) ^ (row * 0x85EBCA6Bu) ^
-                 (lane * 0xC2B2AE35u) ^ seed ^ (weight ? 0x5A5A5A5Au : 0u);
+                 (lane * 0xC2B2AE35u) ^ seed;
     h ^= h >> 15;
     h *= 0x2545F491u;
     h ^= h >> 13;
@@ -153,14 +153,13 @@ struct Driven {
     bool hi = false;
 
     uint64_t accept = 0;      // OP_ACCEPT cycle
-    uint64_t start = 0;       // S: weight-stream start, or the move's execute
+    uint64_t start = 0;       // S: the TMMA's start, or the move's execute
     uint64_t completion = 0;  // C, from the capture's COMPLETION record
 
     // Reconstructed from tensor_stage's admit rules.
     uint64_t admit = 0;       // earliest cycle it can be the admitted head
     uint64_t ready2 = 0;      // TMMA only: str_ready_next3 rises here
-    unsigned w_slot = 0;
-    unsigned a_slot = 0;
+    unsigned slot = 0;
 
     // The census: how far the commit leads the start, per the header's rule.
     uint64_t head_visible = 0;
@@ -168,11 +167,8 @@ struct Driven {
     unsigned residual = 0;
 };
 
-// One driven read-out index, for the two-cycle echo.
+// One driven read-out index, for the RD_LEAD-deep echo.
 struct EchoSlot {
-    bool w_valid = false;
-    unsigned w_slot = 0;
-    unsigned w_row = 0;
     bool a_valid = false;
     unsigned a_slot = 0;
     unsigned a_row = 0;
@@ -181,34 +177,24 @@ struct EchoSlot {
 struct Dut {
     Vtensor_seq core;
 
-    void drive_view(bool valid, uint64_t cmd, unsigned w_slot, unsigned a_slot,
-                    bool ready2) {
+    void drive_view(bool valid, uint64_t cmd, unsigned slot, bool ready2) {
         core.str_valid = valid ? 1 : 0;
         core.str_queued = valid ? 1 : 0;   // the trace's admitted view is the queued view
         core.str_cmd = cmd;
-        core.str_w_slot = static_cast<uint8_t>(w_slot);
-        core.str_a_slot = static_cast<uint8_t>(a_slot);
+        core.str_slot = static_cast<uint8_t>(slot);
         core.str_ready_next3 = ready2 ? 1 : 0;
     }
 
     void drive_return(const EchoSlot& slot, uint32_t seed) {
-        core.w_rd_valid_q = slot.w_valid ? 1 : 0;
         core.a_rd_valid_q = slot.a_valid ? 1 : 0;
         for (unsigned w = 0; w < (DIM + 3) / 4; w++) {
-            uint32_t wword = 0;
             uint32_t aword = 0;
             for (unsigned b = 0; b < 4 && (w * 4 + b) < DIM; b++) {
                 const unsigned lane = w * 4 + b;
-                wword |= static_cast<uint32_t>(
-                             echo_byte(seed, slot.w_slot, slot.w_row, lane,
-                                       true))
-                         << (8 * b);
                 aword |= static_cast<uint32_t>(
-                             echo_byte(seed, slot.a_slot, slot.a_row, lane,
-                                       false))
+                             echo_byte(seed, slot.a_slot, slot.a_row, lane))
                          << (8 * b);
             }
-            core.w_rd_data_q[w] = wword;
             core.a_rd_data_q[w] = aword;
         }
     }
@@ -272,7 +258,7 @@ int main(int argc, char** argv) {
         entry.row = op.effective_row;
         entry.hi = op.tmma_hi;
         entry.accept = accept.cycle;
-        // A TMMA's start is its weight-stream start; a move's is its single
+        // A TMMA's start is its own start cycle S; a move's is its single
         // execute cycle, MOVE_COMPLETION before the row write the uniform
         // completion rule puts its completion on. `completion` is what THIS
         // unit publishes -- a TMMA's is the drain's and a move's is its own
@@ -281,7 +267,7 @@ int main(int argc, char** argv) {
         // tile latency they chain on is the same one the capture was produced
         // under.
         entry.start = op.type == TraceOpType::TMMA
-                          ? op.weight_start
+                          ? op.tmma_start
                           : op.completion_cycle - MOVE_COMPLETION;
         entry.completion = op.type == TraceOpType::TMMA
                                ? op.completion_cycle
@@ -346,8 +332,7 @@ int main(int argc, char** argv) {
             if (driven[i].type != TraceOpType::TMMA) continue;
             const uint32_t a_base = ops[i].a_base;
             const uint32_t b_base = ops[i].b_base;
-            driven[i].w_slot = alloc;
-            driven[i].a_slot = alloc;
+            driven[i].slot = alloc;
             alloc = (alloc + 1u) % slots;
 
             const unsigned per_tile = (DIM * DIM) / row_bytes;
@@ -501,19 +486,15 @@ int main(int argc, char** argv) {
     }
 
     // ---- expectations, as whole-run cycle maps ------------------------------
-    std::map<uint64_t, std::pair<unsigned, unsigned>> expect_w;  // row, slot
-    std::map<uint64_t, std::pair<unsigned, unsigned>> expect_a;
+    std::map<uint64_t, std::pair<unsigned, unsigned>> expect_a;  // row, slot
     std::map<uint64_t, size_t> expect_take;      // cycle -> op index
     std::map<uint64_t, size_t> expect_desc;      // cycle -> op index
     std::set<uint64_t> expect_done;
     for (size_t i = 0; i < driven.size(); i++) {
         const Driven& op = driven[i];
         if (op.type == TraceOpType::TMMA) {
-            for (unsigned r = 0; r < DIM; r++) {
-                expect_w[op.start + r - RD_LEAD] = {r, op.w_slot};
-            }
             for (unsigned k = 0; k < DIM; k++) {
-                expect_a[op.start + k - RD_LEAD + 1] = {k, op.a_slot};
+                expect_a[op.start + k - RD_LEAD + 1] = {k, op.slot};
             }
             expect_take[op.start] = i;
         } else {
@@ -591,7 +572,7 @@ int main(int argc, char** argv) {
     dut.core.rst_n = 0;
     dut.core.stall = 0;
     dut.core.smem_owned_q = 0;
-    dut.drive_view(false, 0, 0, 0, false);
+    dut.drive_view(false, 0, 0, false);
     dut.drive_return(EchoSlot{}, options.seed);
     for (int i = 0; i < 2; i++) {
         dut.core.clk = 0;
@@ -624,9 +605,9 @@ int main(int argc, char** argv) {
             const Driven& op = driven[head];
             const bool ready2 = op.type != TraceOpType::TMMA ||
                                 logical >= op.ready2;
-            dut.drive_view(true, op.packed, op.w_slot, op.a_slot, ready2);
+            dut.drive_view(true, op.packed, op.slot, ready2);
         } else {
-            dut.drive_view(false, 0, 0, 0, false);
+            dut.drive_view(false, 0, 0, false);
         }
         dut.core.smem_owned_q = grant_at(logical) ? 1 : 0;
         dut.drive_return(echo.front(), options.seed);
@@ -639,10 +620,7 @@ int main(int argc, char** argv) {
         // carries DURING this cycle.
         const bool desc_valid = dut.core.desc_valid_q != 0;
         const bool desc_done = dut.core.desc_done_q != 0;
-        const bool w_en = dut.core.w_rd_en != 0;
         const bool a_en = dut.core.a_rd_en != 0;
-        const unsigned w_row = static_cast<unsigned>(dut.core.w_rd_row);
-        const unsigned w_slot = static_cast<unsigned>(dut.core.w_rd_slot);
         const unsigned a_row = static_cast<unsigned>(dut.core.a_rd_row);
         const unsigned a_slot = static_cast<unsigned>(dut.core.a_rd_slot);
         const bool take = dut.core.str_take != 0;
@@ -660,7 +638,7 @@ int main(int argc, char** argv) {
         if (freeze) {
             // A frozen cycle emits no pulse and moves no flop: the whole
             // schedule is logical time (module header, FREEZE).
-            if (w_en || a_en || take) {
+            if (a_en || take) {
                 census_line();
                 return report_divergence(
                     {real, logical, "a frozen cycle emitted a pulse",
@@ -679,29 +657,7 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        // ---- the beat runs, against the capture's start cycles -------------
-        {
-            const auto want = expect_w.find(logical);
-            const bool want_w = want != expect_w.end();
-            if (w_en != want_w) {
-                census_line();
-                residual_note(logical);
-                return report_divergence({real, logical, "w_rd_en",
-                                          want_w ? "1" : "0", w_en ? "1" : "0"});
-            }
-            if (want_w) {
-                if (w_row != want->second.first ||
-                    w_slot != want->second.second) {
-                    census_line();
-                    return report_divergence(
-                        {real, logical, "weight index (row/slot)",
-                         std::to_string(want->second.first) + "/" +
-                             std::to_string(want->second.second),
-                         std::to_string(w_row) + "/" + std::to_string(w_slot)});
-                }
-                index_cycles++;
-            }
-        }
+        // ---- the beat run, against the capture's start cycles --------------
         {
             const auto want = expect_a.find(logical);
             const bool want_a = want != expect_a.end();
@@ -720,6 +676,7 @@ int main(int argc, char** argv) {
                          std::to_string(want->second.second),
                      std::to_string(a_row) + "/" + std::to_string(a_slot)});
             }
+            if (want_a) index_cycles++;
         }
 
         // ---- the takes -----------------------------------------------------
@@ -802,14 +759,22 @@ int main(int argc, char** argv) {
             if (want_done) dones++;
         }
 
-        // The array-facing streams are the read-out returns wired through.
-        if ((dut.core.w_row_valid_q != 0) != echo.front().w_valid ||
-            (dut.core.a_row_valid_q != 0) != echo.front().a_valid) {
+        // The array-facing stream is the read-out return wired through, each
+        // beat carrying the slot of the index it answers.
+        if ((dut.core.a_row_valid_q != 0) != echo.front().a_valid) {
             census_line();
             return report_divergence(
                 {real, logical, "array-facing stream valid (pass-through)",
-                 echo.front().w_valid ? "1" : "0",
-                 dut.core.w_row_valid_q ? "1" : "0"});
+                 echo.front().a_valid ? "1" : "0",
+                 dut.core.a_row_valid_q ? "1" : "0"});
+        }
+        if (echo.front().a_valid &&
+            static_cast<unsigned>(dut.core.a_row_slot_q) != echo.front().a_slot) {
+            census_line();
+            return report_divergence(
+                {real, logical, "a_row_slot_q",
+                 std::to_string(echo.front().a_slot),
+                 std::to_string(static_cast<unsigned>(dut.core.a_row_slot_q))});
         }
 
         dut.core.clk = 1;
@@ -818,9 +783,6 @@ int main(int argc, char** argv) {
         held_desc_done = dut.core.desc_done_q != 0;
 
         EchoSlot slot;
-        slot.w_valid = w_en;
-        slot.w_slot = w_slot;
-        slot.w_row = w_row;
         slot.a_valid = a_en;
         slot.a_slot = a_slot;
         slot.a_row = a_row;

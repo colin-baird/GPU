@@ -76,8 +76,8 @@ std::vector<ReplayOp> build_replay_ops(const BoundaryTrace& trace,
 
         if (accept.type == TraceOpType::TMMA) {
             require(completion.cycle >= completion_offset + trace.anchor_logical,
-                    "a TMMA completes before its own weight stream could start");
-            op.weight_start = completion.cycle - completion_offset;
+                    "a TMMA completes before it could have started");
+            op.tmma_start = completion.cycle - completion_offset;
 
             op.a_tile = generated_tile(seed, accept.a_base);
             op.b_tile = generated_tile(seed, accept.b_base);

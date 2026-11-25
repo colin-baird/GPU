@@ -1,7 +1,7 @@
 /* ============================================================================
  * mm_common.h — the shared contracts of the kernel_cc tensor-core matmul
  * family. Computes C[M x N] = A[M x K] . B[K x N], all row-major INT8, INT32
- * accumulate, via the weight-stationary 16x16 systolic array (TMMA); see spec
+ * accumulate, via the weight-stationary 16x16 tensor array (TMMA); see spec
  * 9.1 and resources/kernel_cc_programming_model.md for the full rationale.
  *
  * Three execution shapes include this header: the warp-specialized

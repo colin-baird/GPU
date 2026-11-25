@@ -16,7 +16,7 @@ BENCH = os.path.join(REPO_ROOT, "build/tests/matmul/matmul_bench")
 DRAMSIM3_INI = os.path.join(REPO_ROOT, "sim/configs/dram/DDR3_4Gb_x16_800.ini")
 OUT_SVG = os.path.join(REPO_ROOT, "tools/roofline_matmul_shapes.svg")
 
-PEAK_COMPUTE = 256.0  # systolic array steady state: one 4096-MAC tile / 16 cycles
+PEAK_COMPUTE = 256.0  # tensor array steady state: one 4096-MAC tile / 16 cycles
 PEAK_DRAM_OPT = 21.33
 PEAK_DRAM_SUST = 12.4
 CACHE_LINE = 128

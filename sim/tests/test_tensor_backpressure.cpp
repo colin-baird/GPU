@@ -199,7 +199,7 @@ TEST_CASE("TensorBackpressure: 4 chained TMMAs stall at issue starting with the 
 TEST_CASE("TensorBackpressure: tensor_fifo_depth is pooled across warps, not "
           "per-warp",
           "[integration][tensor]") {
-    constexpr int kDelayInstrs = 6;
+    constexpr int kDelayInstrs = 3;
     TensorFixture f(2, /*fifo_depth=*/2);
 
     std::vector<uint32_t> prog;

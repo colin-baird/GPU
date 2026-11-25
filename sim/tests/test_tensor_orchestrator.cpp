@@ -9,11 +9,11 @@
 //   * gpu_architectural_spec.md sec 4.3 (tensor-FIFO occupancy accounting,
 //     TWAIT / TMEMRD scoreboard gates).
 //   * gpu_architectural_spec.md sec 4.6.1 (Tensor Orchestrator
-//     Microarchitecture -- the pinned timing constants: weight_start,
-//     a_start = weight_start+1, completion = weight_start + array_dim +
-//     (array_input_stage_depth + 2*array_dim + mac_pipeline_depth) +
-//     tmem_rmw_pipeline_depth = weight_start + 55 for array_dim=16,
-//     mac_pipeline_depth=3, array_input_stage_depth=1,
+//     Microarchitecture -- the pinned timing constants: tile start S,
+//     a_start = S+1, completion = S + array_dim +
+//     (array_input_stage_depth + mac_pipeline_depth + sum_pipeline_depth) +
+//     tmem_rmw_pipeline_depth = S + 25 for array_dim=16,
+//     array_input_stage_depth=1, mac_pipeline_depth=3, sum_pipeline_depth=2,
 //     tmem_rmw_pipeline_depth=3 (completion fires the cycle the op's final
 //     TMEM write is presented); a TMEMLD/TMEMZ completes at start + 2;
 //     steady-state back-to-back spacing = array_dim = 16 cycles;
@@ -202,7 +202,7 @@ uint64_t count_cycles_with_reason(const RunResult& r, uint32_t warp, WarpRestRea
 // ---------------------------------------------------------------------------
 // Claim: FIFO arrival order across warps -- completions are strictly
 // serialized in the order ops were pushed, and in steady state (both TMMAs'
-// weight streams chain back-to-back) consecutive completions are exactly
+// tiles start back-to-back) consecutive completions are exactly
 // array_dim=16 cycles apart (spec sec 4.6.1).
 //
 // Both warps run an IDENTICAL single-TMMA program. With a fresh scheduler RR
@@ -398,9 +398,8 @@ TEST_CASE("TensorOrchestrator: TMEMZ immediately after a TMMA completes exactly 
 // Derivation (array_dim = 16, C1 = first TMMA's completion cycle):
 //   * Back-to-back (no interleaved op): the second TMMA's operands are
 //     prefetched into the staging buffer while the first tile streams, so
-//     the start gate is already satisfied and its weight_start =
-//     S1 + array_dim (bubble-free double-buffered chaining) -> its
-//     completion = C1 + 16.
+//     the start gate is already satisfied and its start S2 =
+//     S1 + array_dim (bubble-free chaining) -> its completion = C1 + 16.
 //   * With a TMEMLD interleaved: by the ordering rule established in the
 //     TMEMZ test above, TMEMLD executes AT C1, its burst of
 //     B = 128 / (shared_mem_banks * 4) bank-row reads (2 at the default
@@ -414,33 +413,29 @@ TEST_CASE("TensorOrchestrator: TMEMZ immediately after a TMMA completes exactly 
 //     with the first TMMA (both use a_base = x0 = 0) buys nothing -- and
 //     the residency lookahead puts the earliest start one cycle past the
 //     last read, at C1 + B + F + 1. That dominates the pipeline-ordering
-//     bound (TMEMLD.completion = C1 + B + 1), so weight_start = C1 + B + F
-//     + 1 and completion = C1 + B + F + 56.
-//   => the bubble case's second-TMMA completion is B + F + 40 cycles later
-//      than the back-to-back case: 50 at the default 16-bank geometry
-//      (2 + 8 + 40); the 32-bank derivation gives 45 (1 + 4 + 40).
+//     bound (TMEMLD.completion - 1 = C1 + B), so S2 = C1 + B + F + 1 and
+//     completion = C1 + B + F + 26.
+//   => the bubble case's second-TMMA completion is B + F + 10 cycles later
+//      than the back-to-back case: 20 at the default 16-bank geometry
+//      (2 + 8 + 10); the 32-bank derivation gives 15 (1 + 4 + 10).
 //
 // NOTE the gap is NOT invariant to the tile-completion latency
-// L_tile = array_dim + (array_input_stage_depth + 2*array_dim +
-//          mac_pipeline_depth) + tmem_rmw_pipeline_depth = 55, even though
+// L_tile = array_dim + (array_input_stage_depth + mac_pipeline_depth +
+//          sum_pipeline_depth) + tmem_rmw_pipeline_depth = 25, even though
 // L_tile is a pure additive shift on any SINGLE TMMA. The two arms scale
 // differently: the back-to-back arm's second tile is chained to the first
-// tile's weight_start (the cadence, which is latency-independent), whereas
-// the bubble arm's is chained to the first tile's COMPLETION -- sec 4.6.1's
+// tile's start (the cadence, which is latency-independent), whereas the
+// bubble arm's is chained to the first tile's COMPLETION -- sec 4.6.1's
 // strict-ordering rule makes the TMEMLD wait for the full drain -- and then
 // pays L_tile again itself. So the gap is
-// 2 + fill_fetch_cycles + L_tile - array_dim and grows one-for-one with
+// B + 1 + fill_fetch_cycles + L_tile - array_dim and grows one-for-one with
 // L_tile, with the fill terms tracking the decide/act split and the fill
-// length.
-//
-// This is the sharpest workload-visible consequence of the S+33 -> S+51 ->
-// S+54 -> S+55 realignments: interleaving a TMEMLD/TMEMZ between TMMAs is
-// proportionally more expensive at every step, which is why short per-unit
-// TMMA runs that end in a drain (the batched decode attention arm) absorb a
-// larger relative cost than prefill's long bubble-free runs.
+// length. Interleaving a TMEMLD/TMEMZ between TMMAs therefore costs short
+// per-unit TMMA runs that end in a drain (the batched decode attention arm)
+// a larger relative share than prefill's long bubble-free runs.
 // ---------------------------------------------------------------------------
 TEST_CASE("TensorOrchestrator: a TMEMLD between two TMMAs delays the second TMMA's "
-          "completion by 50 cycles versus back-to-back",
+          "completion by 20 cycles versus back-to-back",
           "[integration][tensor]") {
     TensorFixture fC(1);  // back-to-back baseline
     fC.load_program({
@@ -469,7 +464,7 @@ TEST_CASE("TensorOrchestrator: a TMEMLD between two TMMAs delays the second TMMA
     REQUIRE(releaseD.has_value());
     REQUIRE(tmma_completion_cycles(rD).size() == 2);
 
-    REQUIRE(*releaseD - *releaseC == 50);
+    REQUIRE(*releaseD - *releaseC == 20);
 }
 
 // ---------------------------------------------------------------------------
@@ -732,13 +727,13 @@ TEST_CASE("TensorOrchestrator: consecutive TMEMLDs space by the burst length",
 //     TMMA's completion, §4.6.1's strict-ordering rule), so its last burst
 //     read is C1 + B - 1;
 //   * the second TMMA's fill is first decidable at C1 + B, reads over
-//     C1+B+1 .. C1+B+F, and the residency lookahead puts its weight start at
+//     C1+B+1 .. C1+B+F, and the residency lookahead puts its start at
 //     C1 + B + 1 + max(F, stage_readout_depth) = C1 + B + 1 + F (F >= 3 at
-//     every geometry here), so its completion is C1 + B + F + 1 + 55;
+//     every geometry here), so its completion is C1 + B + F + 1 + 25;
 //   * the bubble-free baseline (TMMA, TMMA) chains the second tile on the
-//     first tile's weight START, completing at C1 + array_dim = C1 + 16.
-//   => gap = B + F + 40: 1+4+40 = 45 at 32 banks, 2+8+40 = 50 at the 16-bank
-//      default, 4+16+40 = 60 at 8 banks.
+//     first tile's START, completing at C1 + array_dim = C1 + 16.
+//   => gap = B + F + 10: 1+4+10 = 15 at 32 banks, 2+8+10 = 20 at the 16-bank
+//      default, 4+16+10 = 30 at 8 banks.
 //
 // Both terms that carry the claim are geometry-scaled, so a fill decision
 // that ignored the burst (decide at C1 instead of C1+B) would read B cycles
@@ -760,15 +755,15 @@ TEST_CASE("TensorOrchestrator: a staging fill behind a TMEMLD is decided after "
         TWAIT(),
         ECALL(),
     };
-    struct Case { uint32_t banks; uint64_t gap; };  // gap = B + F + 40
-    const std::array<Case, 3> cases = {Case{32, 45}, Case{16, 50}, Case{8, 60}};
+    struct Case { uint32_t banks; uint64_t gap; };  // gap = B + F + 10
+    const std::array<Case, 3> cases = {Case{32, 15}, Case{16, 20}, Case{8, 30}};
     for (const auto& c : cases) {
         SECTION(std::string("banks=") + std::to_string(c.banks)) {
             const auto base = tmma_completions_at_banks(c.banks, back_to_back);
             const auto bubble = tmma_completions_at_banks(c.banks, interleaved);
             REQUIRE(base.size() == 2);
             REQUIRE(bubble.size() == 2);
-            // Baseline second tile chains on the first tile's weight start:
+            // Baseline second tile chains on the first tile's start:
             // exactly array_dim = 16 cycles after the first completion.
             REQUIRE(base[1] - base[0] == 16);
             // The FIRST tile is untouched by what is queued behind it, so the

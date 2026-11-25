@@ -10,7 +10,7 @@
 // The pairing rule is the orchestrator's own contract (spec section 4.6.1):
 // ops START in FIFO order and completions are serialized through the FIFO
 // head, so the Nth OP_ACCEPT is the Nth COMPLETION. Everything else --
-// weight-stream start, the accumulate-write window, the overwrite cycle --
+// a TMMA's start, the accumulate-write window, the overwrite cycle --
 // derives from that op's completion cycle and the CONFIG geometry.
 //
 // Every derivation is cross-checked against the trace's own records rather
@@ -41,11 +41,11 @@ struct ReplayOp {
     // 4.6.1's uniform completion rule).
     uint64_t completion_cycle = 0;
 
-    // TMMA only. `weight_start` is the logical cycle of weight beat 0; the
-    // activation run starts exactly one cycle later. `product` is the RAW
+    // TMMA only. `tmma_start` is the op's start cycle S; its activation run
+    // is at the array port from S + 1. `product` is the RAW
     // 16x16 tile the array must emit (execute_tmma_tile), before TMEM
     // accumulation.
-    uint64_t weight_start = 0;
+    uint64_t tmma_start = 0;
     Tile8 a_tile{};
     Tile8 b_tile{};
     Tile32 product{};

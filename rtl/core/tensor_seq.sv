@@ -1,5 +1,5 @@
 // tensor_seq — the tensor orchestrator's stream sequencer: when each queued op starts, and
-// the operand beat runs that feed the systolic array once a TMMA has started.
+// the activation beat run that feeds the tensor array once a TMMA has started.
 //
 // Spec: §4.6.1, §4.7.
 // Sim mirror: TensorUnit (sim/src/timing/tensor_unit.cpp) —
@@ -18,15 +18,15 @@
 //     str_valid's head-bypass term; str_ready_next3 is the start gate RD_LEAD cycles early.
 //   str_take  COMBINATIONAL backward to tensor_stage: pops the head on the op's take cycle.
 //   smem_owned_q  REGISTERED forward: the committed scratchpad grant, gating a TMEMLD take.
-//   {w,a}_rd_en/_slot/_row  COMBINATIONAL forward to tensor_stage's index-capture flops;
-//     {w,a}_rd_*_q return TENSOR_RD_LEAD cycles later and are wired through to the array.
+//   a_rd_en/_slot/_row  COMBINATIONAL forward to tensor_stage's index-capture flops; the
+//     return is wired through to the array beside a_row_slot_q, the run's slot (REGISTERED).
 //   desc_*  REGISTERED forward to tensor_drain: one descriptor per started op, in start
 //     order, at most one per cycle, on P = commit + 1; desc_done_q is a separate pulse on
 //     a move's chain point C.
 //   start_gap  COMBINATIONAL backward level to tensor_stage's scratchpad request: high on
 //     [take, S] of a TMMA or TMEMZ, from take + 1 for a TMEMZ on the head bypass.
 //   stall  REGISTERED backward global writeback freeze (§4.7), high on the frozen cycle;
-//     enables every register and gates str_take and the read enables.
+//     enables every register and gates str_take and the read enable.
 //
 // Parameter limits: SLOTS >= 2 and equal to tensor_stage's; DIM a power of two.
 //
@@ -34,7 +34,7 @@
 //   1. At most one commit per op (tmma_pend) and at most one commit per cycle.
 //   2. A TMMA's take lands exactly TENSOR_RD_LEAD cycles after its commit, on S.
 //   3. A TMEMLD takes only while smem_owned_q holds and only at comp_cnt_q == 0.
-//   4. W and A index runs are DIM cycles each; the A run is the W run delayed by one.
+//   4. The A index run is DIM cycles from commit + 1, beat 0 at the array at S + 1.
 //   5. desc_done_q never fires for a TMMA and never coincides with a TMMA completion.
 //   6. start_gap is never raised for a TMEMLD: its own start cycle keeps the request up.
 //   7. Once started, a run completes; the freeze is the only pause.
@@ -47,7 +47,7 @@ module tensor_seq #(
     // Tile-pair slots: spec §4.6.1's tensor_stage_pair_slots. Must be >= 2,
     // and must match the tensor_stage instance this unit indexes.
     parameter int unsigned SLOTS = tensor_pkg::TENSOR_STAGE_PAIR_SLOTS,
-    // Systolic array dimension: spec §4.6.1's tensor_array_dim.
+    // Tensor array dimension: spec §4.6.1's tensor_array_dim.
     parameter int unsigned DIM   = tensor_pkg::TENSOR_ARRAY_DIM
 ) (
     input  logic                                    clk,
@@ -64,8 +64,7 @@ module tensor_seq #(
     // admit-queue head-valid flop). Read only by start_gap's TMEMZ clause, keeping the
     // request condition a function of committed state.
     input  logic                                    str_queued,
-    input  logic [$clog2(SLOTS)-1:0]                str_w_slot,
-    input  logic [$clog2(SLOTS)-1:0]                str_a_slot,
+    input  logic [$clog2(SLOTS)-1:0]                str_slot,
     input  logic                                    str_ready_next3,
 
     // Committed scratchpad grant (REGISTERED forward). A TMEMLD's first burst read is
@@ -74,26 +73,20 @@ module tensor_seq #(
 
     // Staging-buffer read-out data in (REGISTERED forward, TENSOR_RD_LEAD cycles after the
     // index): logical tile rows.
-    input  logic                                    w_rd_valid_q,
-    input  logic [DIM*tensor_pkg::TENSOR_ACT_W-1:0] w_rd_data_q,
     input  logic                                    a_rd_valid_q,
     input  logic [DIM*tensor_pkg::TENSOR_ACT_W-1:0] a_rd_data_q,
 
     // Staging-buffer read-out index out (COMBINATIONAL forward), captured by tensor_stage's
     // index-capture registers at the end of the cycle.
-    output logic                                    w_rd_en,
-    output logic [$clog2(SLOTS)-1:0]                w_rd_slot,
-    output logic [$clog2(DIM)-1:0]                  w_rd_row,
     output logic                                    a_rd_en,
     output logic [$clog2(SLOTS)-1:0]                a_rd_slot,
     output logic [$clog2(DIM)-1:0]                  a_rd_row,
 
-    // Array-facing operand streams out (REGISTERED forward: tensor_stage's read-port flops,
-    // wired through). Runs of DIM beats, activation one cycle after its weight run.
-    output logic                                    w_row_valid_q,
-    output logic [DIM*tensor_pkg::TENSOR_ACT_W-1:0] w_row_data_q,
+    // Array-facing activation stream out (REGISTERED forward): runs of DIM beats from S + 1,
+    // with the run's pair slot.
     output logic                                    a_row_valid_q,
     output logic [DIM*tensor_pkg::TENSOR_ACT_W-1:0] a_row_data_q,
+    output logic [$clog2(SLOTS)-1:0]                a_row_slot_q,
 
     // Descriptor stream out (REGISTERED forward): one pulse per started op on P = commit + 1.
     // desc_done_q is a separate pulse on a move's chain point C, the cycle tensor_drain
@@ -244,14 +237,8 @@ module tensor_seq #(
         end
     end
 
-    // ---- beat runs ---------------------------------------------------------
-    // W index cycles [commit, commit + DIM - 1]; A is that window delayed by one. Each
-    // counter idles at 0 (it wraps from ROW_LAST as the run ends, DIM a power of two), so
-    // the run's first index needs no mux on the row leg.
-    logic              w_run_q;
-    logic [ROW_W-1:0]  w_beat_q;
-    logic [SLOT_W-1:0] w_slot_q;
-
+    // ---- activation beat run ------------------------------------------------
+    // Index cycles [commit + 1, commit + DIM]; the counter idles at 0, beat 0's row.
     logic              a_start_q;
     logic              a_run_q;
     logic [ROW_W-1:0]  a_beat_q;
@@ -259,23 +246,11 @@ module tensor_seq #(
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            w_run_q   <= 1'b0;
-            w_beat_q  <= '0;
             a_start_q <= 1'b0;
             a_run_q   <= 1'b0;
             a_beat_q  <= '0;
         end else if (tick_en) begin
             a_start_q <= tmma_commit;
-
-            if (tmma_commit) begin
-                w_run_q  <= 1'b1;
-                w_beat_q <= ROW_ONE;
-            end else if (w_run_q) begin
-                w_beat_q <= w_beat_q + ROW_ONE;
-                if (w_beat_q == ROW_LAST) begin
-                    w_run_q <= 1'b0;
-                end
-            end
 
             if (a_start_q) begin
                 a_run_q  <= 1'b1;
@@ -289,30 +264,32 @@ module tensor_seq #(
         end
     end
 
-    // no-reset: consumed only while their run is in progress (w_run_q / a_run_q, reset), and
-    // loaded by the commit that starts the run. The weight run's first index falls on the
-    // commit cycle, before the load, so that beat takes the slot off the admitted head.
+    // no-reset: consumed only during the run (a_start_q / a_run_q), loaded by its commit.
     always_ff @(posedge clk) begin
         if (tick_en && tmma_commit) begin
-            w_slot_q <= str_w_slot;
-            a_slot_q <= str_a_slot;
+            a_slot_q <= str_slot;
         end
     end
-
-    assign w_rd_en   = tick_en && (tmma_commit || w_run_q);
-    assign w_rd_slot = tmma_commit ? str_w_slot : w_slot_q;
-    assign w_rd_row  = w_beat_q;
 
     assign a_rd_en   = tick_en && (a_start_q || a_run_q);
     assign a_rd_slot = a_slot_q;
     assign a_rd_row  = a_beat_q;
 
-    // The read ports are driven on beat cycles alone, so their registered returns are the
-    // array beats.
-    assign w_row_valid_q = w_rd_valid_q;
-    assign w_row_data_q  = w_rd_data_q;
+    // The read port is driven on beat cycles alone, so its return is the beat stream.
     assign a_row_valid_q = a_rd_valid_q;
     assign a_row_data_q  = a_rd_data_q;
+
+    // The slot, delayed by the read-out depth: each beat carries its index's slot (no-reset:
+    // read only under a_row_valid_q).
+    pipe_delay #(
+        .WIDTH(SLOT_W),
+        .DEPTH(RD_LEAD)
+    ) u_row_slot (
+        .clk(clk),
+        .en (tick_en),
+        .d  (a_slot_q),
+        .q  (a_row_slot_q)
+    );
 
     // ---- descriptor handoff ------------------------------------------------
     logic desc_push;

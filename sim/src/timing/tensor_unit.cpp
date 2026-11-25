@@ -93,11 +93,11 @@ void TensorUnit::accept(const DispatchInput& input, uint64_t cycle) {
     }
 }
 
-// In-array latency L = input stage + 2*array_dim + MAC pipe; a TMMA completes when its last
-// accumulate write is presented, at S + array_dim + L + rmw_pipeline_depth_ (S + 55 at the
-// defaults). Spec sec 4.6.1, timing constants.
+// In-array latency L = input stage + multiplier pipe + adder tree; a TMMA completes when its
+// last accumulate write is presented, at S + array_dim + L + rmw_pipeline_depth_ (S + 25
+// at the defaults). Spec sec 4.6.1, timing constants.
 uint64_t TensorUnit::array_latency() const {
-    return array_input_stage_depth_ + 2 * array_dim_ + mac_pipeline_depth_;
+    return array_input_stage_depth_ + mac_pipeline_depth_ + sum_pipeline_depth_;
 }
 
 uint64_t TensorUnit::tmma_completion_offset() const {
@@ -107,9 +107,8 @@ uint64_t TensorUnit::tmma_completion_offset() const {
 // TMEM accumulate-read schedule (spec sec 4.3, 7.1). Output row i exits the array, and its
 // old value is read, at S+1+i+L, so a TMMA completing at C reads on
 // [C - (rmw_pipeline_depth_ + array_dim - 1), C - rmw_pipeline_depth_], row effective_row +
-// (t - window_start); the half select picks columns, so tmma_hi is ignored. Only scheduled
-// entries are scanned: a queued entry's first read is more than
-// WarpScheduler::kTmemrdExecuteLookahead cycles away.
+// (t - window_start); tmma_hi only picks columns. Queued entries start no earlier than now,
+// so need no scan while L >= WarpScheduler::kTmemrdExecuteLookahead.
 std::optional<uint32_t> TensorUnit::accumulate_read_parity(uint64_t t) const {
     if (array_dim_ == 0) return std::nullopt;
     const auto& sched = scheduled_.current();
@@ -192,11 +191,11 @@ uint64_t TensorUnit::compute_pipeline_earliest(InstructionType type, uint64_t no
     }
     const ScheduledEntry& last = scheduled_.current().back();
     if (last.type == InstructionType::TMMA) {
-        const uint64_t last_weight_start =
+        const uint64_t last_start =
             last.completion_cycle - tmma_completion_offset();
         if (type == InstructionType::TMMA) {
-            // Weight streams run back-to-back at the array_dim cadence.
-            earliest = std::max(earliest, last_weight_start + array_dim_);
+            // Tiles start back-to-back at the array_dim cadence.
+            earliest = std::max(earliest, last_start + array_dim_);
         } else {
             // A move behind a TMMA waits for its completion, a TMMA's chain point.
             earliest = std::max(earliest, last.completion_cycle);
@@ -313,8 +312,8 @@ bool TensorUnit::compute_stage_fill_startable(uint64_t now) const {
     return compute_stage_slots_in_use(now) < stage_pair_slots_;
 }
 
-// The residency lookahead (spec sec 4.6.1): a fill decided at F permits a weight-stream start
-// at S = F + 1 + max(fetch_cycles, stage_readout_depth_). The read index announcing
+// The residency lookahead (spec sec 4.6.1): a fill decided at F permits a tile start at
+// S = F + 1 + max(fetch_cycles, stage_readout_depth_). The read index announcing
 // residency clamps at 0 rather than naming the decide cycle F itself.
 uint64_t TensorUnit::compute_stage_fill_ready(uint64_t decide,
                                               uint32_t fetch_cycles) const {

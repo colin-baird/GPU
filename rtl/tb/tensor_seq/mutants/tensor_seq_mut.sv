@@ -34,8 +34,8 @@
 //                        leaves behind.
 //   MUT_CADENCE_OFF_BY_ONE
 //                        The back-to-back cadence bound loaded one short, so the
-//                        second tile's weight run starts at prev_S + DIM - 1 and
-//                        the two runs OVERLAP by a beat. Every tile is still the
+//                        second tile's activation run starts at prev_S + DIM - 1
+//                        and the two runs OVERLAP by a beat. Every tile is still the
 //                        right length and every descriptor still rides its own
 //                        commit, so only a check on WHICH cycle the second run
 //                        starts sees it.
@@ -44,8 +44,8 @@
 //                        completion one. That is the exact confusion spec
 //                        §4.6.1's strict-ordering rule exists to prevent: the
 //                        move would execute while the tile ahead of it is still
-//                        draining through the array, DIM cycles after its weight
-//                        start rather than at its completion.
+//                        draining through the array, DIM cycles after its start
+//                        rather than at its completion.
 //   MUT_MOVE_GATE_TIGHT  The move's commit gate one cycle tight, so a TMEMZ that
 //                        could commit with the full read-out lead waits a cycle.
 //                        Its START does not move — the order bound is unchanged —
@@ -59,12 +59,12 @@
 //                        became the head, so only sweeping the residual lead
 //                        catches it.
 //   MUT_RUN_SHORT        A beat run one cycle short: DIM-1 index cycles instead
-//                        of DIM. The array would latch fifteen weight rows and
-//                        compute against a stale sixteenth, which no value check
-//                        downstream of a functional oracle could see.
-//   MUT_ACT_OFFSET_TWO   The activation run starts TWO cycles after the weight
-//                        run instead of one, breaking tensor_array's paired-run
-//                        rule while leaving both runs the right length.
+//                        of DIM. The array would see a fifteen-row tile and run
+//                        its next weight commit a beat early, which no value
+//                        check downstream of a functional oracle could see.
+//   MUT_ACT_OFFSET_TWO   The activation run starts TWO cycles after the commit
+//                        instead of one, so beat 0 reaches the array at S + 2
+//                        rather than S + 1 while the run keeps its length.
 //   MUT_TAKE_AT_COMMIT   The take pipe bypassed: a TMMA's take fires on its
 //                        commit rather than TENSOR_RD_LEAD cycles later, so
 //                        tensor_stage loads its slot stream countdown that many
@@ -104,69 +104,50 @@ module tensor_seq_mut #(
     // Tile-pair slots: spec §4.6.1's tensor_stage_pair_slots. Must be >= 2,
     // and must match the tensor_stage instance this unit indexes.
     parameter int unsigned SLOTS = tensor_pkg::TENSOR_STAGE_PAIR_SLOTS,
-    // Systolic array dimension: spec §4.6.1's tensor_array_dim.
+    // Tensor array dimension: spec §4.6.1's tensor_array_dim.
     parameter int unsigned DIM   = tensor_pkg::TENSOR_ARRAY_DIM
 ) (
     input  logic                                    clk,
     input  logic                                    rst_n,
 
-    // Admitted-op view in (REGISTERED forward, show-ahead: tensor_stage's
-    // oldest admitted, not-yet-started op). str_ready_next3 is the start gate
-    // TENSOR_RD_LEAD cycles early — the lead the read-out depth obliges.
-    // UNUSEDSIGNAL waiver: str_cmd is the whole command record, of which the
-    // sequencer reads the class and the drain descriptor's fields; the
-    // operand bases are tensor_stage's business and are carried past this
-    // unit unread.
+    // Admitted-op view in (show-ahead; str_valid as in the header). UNUSEDSIGNAL waiver: of
+    // the command record this unit reads the class and the descriptor fields; the operand
+    // bases are tensor_stage's.
     /* verilator lint_off UNUSEDSIGNAL */
     input  logic                                    str_valid,
     input  tensor_pkg::tensor_cmd_t                 str_cmd,
     /* verilator lint_on UNUSEDSIGNAL */
-    // The admitted-op view's QUEUED half (REGISTERED forward: tensor_stage's
-    // admit-queue head-valid flop): str_valid without its same-cycle
-    // head-bypass term. Read by `start_gap`'s TMEMZ clause alone, so that
-    // the SMEM request condition it qualifies is a function of committed
-    // state — see the per-class derivation in the header.
+    // str_valid without tensor_stage's same-cycle head bypass (REGISTERED forward: its
+    // admit-queue head-valid flop). Read only by start_gap's TMEMZ clause, keeping the
+    // request condition a function of committed state.
     input  logic                                    str_queued,
-    input  logic [$clog2(SLOTS)-1:0]                str_w_slot,
-    input  logic [$clog2(SLOTS)-1:0]                str_a_slot,
+    input  logic [$clog2(SLOTS)-1:0]                str_slot,
     input  logic                                    str_ready_next3,
 
-    // Scratchpad ownership status in (REGISTERED forward: tensor_stage's
-    // committed read-port grant). A TMEMLD's burst is presented on its take
-    // cycle with no ownership check of its own, so the take is gated here.
+    // Committed scratchpad grant (REGISTERED forward). A TMEMLD's first burst read is
+    // presented on its take cycle with no ownership check of its own, so the take is gated here.
     input  logic                                    smem_owned_q,
 
-    // Staging-buffer read-out data in (REGISTERED forward, TENSOR_RD_LEAD
-    // cycles after the index): the 128-bit logical tile rows.
-    input  logic                                    w_rd_valid_q,
-    input  logic [DIM*tensor_pkg::TENSOR_ACT_W-1:0] w_rd_data_q,
+    // Staging-buffer read-out data in (REGISTERED forward, TENSOR_RD_LEAD cycles after the
+    // index): logical tile rows.
     input  logic                                    a_rd_valid_q,
     input  logic [DIM*tensor_pkg::TENSOR_ACT_W-1:0] a_rd_data_q,
 
-    // Staging-buffer read-out index out (COMBINATIONAL forward: the
-    // synchronous-RAM read-port shape tensor_stage's header pins, which
-    // captures these into its INDEX CAPTURE registers at the end of this
-    // cycle — the leg is a port hop into a flop, not a path into a decode).
-    output logic                                    w_rd_en,
-    output logic [$clog2(SLOTS)-1:0]                w_rd_slot,
-    output logic [$clog2(DIM)-1:0]                  w_rd_row,
+    // Staging-buffer read-out index out (COMBINATIONAL forward), captured by tensor_stage's
+    // index-capture registers at the end of the cycle.
     output logic                                    a_rd_en,
     output logic [$clog2(SLOTS)-1:0]                a_rd_slot,
     output logic [$clog2(DIM)-1:0]                  a_rd_row,
 
-    // Array-facing operand streams out (REGISTERED forward: tensor_stage's
-    // read-port flops, wired through). Runs of exactly DIM consecutive beats,
-    // the activation run starting one cycle after its paired weight run.
-    output logic                                    w_row_valid_q,
-    output logic [DIM*tensor_pkg::TENSOR_ACT_W-1:0] w_row_data_q,
+    // Array-facing activation stream out (REGISTERED forward): runs of DIM beats from S + 1,
+    // with the run's pair slot.
     output logic                                    a_row_valid_q,
     output logic [DIM*tensor_pkg::TENSOR_ACT_W-1:0] a_row_data_q,
+    output logic [$clog2(SLOTS)-1:0]                a_row_slot_q,
 
-    // Descriptor stream out (REGISTERED forward: one pulse per started op,
-    // in start order, at most one per cycle — see the header for the pulse
-    // cycle P and the offsets that hang off it). desc_done_q says this
-    // descriptor's op completes on this very cycle, which only a move ever
-    // does.
+    // Descriptor stream out (REGISTERED forward): one pulse per started op on P = commit + 1.
+    // desc_done_q is a separate pulse on a move's chain point C, the cycle tensor_drain
+    // drives the overwrite port; never for a TMMA.
     output logic                                    desc_valid_q,
     output tensor_pkg::tensor_op_e                  desc_op_q,
     output logic [tensor_pkg::TENSOR_WARP_W-1:0]    desc_warp_q,
@@ -174,25 +155,15 @@ module tensor_seq_mut #(
     output logic                                    desc_hi_q,
     output logic                                    desc_done_q,
 
-    // Backward control out (COMBINATIONAL: producer = this unit, consumer =
-    // tensor_stage's admit queue). Asserted on the op's COMMIT cycle, which
-    // is class-dependent (COMMIT LEAD FOLLOWS PHYSICAL BINDING above): a
-    // TMMA's and a TMEMLD's take is its start cycle S, but a TMEMZ's take is
-    // its commit at max(head-visible, S - TENSOR_RD_LEAD) — up to RD_LEAD
-    // cycles BEFORE its execute cycle.
+    // Pop of tensor_stage's admitted head (COMBINATIONAL backward), on the take cycle: S
+    // for a TMMA or TMEMLD, the commit for a TMEMZ (up to TENSOR_RD_LEAD cycles before S).
     output logic                                    str_take,
 
-    // Backward control out (COMBINATIONAL: producer = this unit, consumer =
-    // tensor_stage's SMEM request condition). High while an op this unit has
-    // already TAKEN has not yet reached its start cycle — the width of the
-    // commit lead, which only a TMEMZ ever has (see THE START-CURSOR GAP).
-    // It is the wire that lets tensor_stage key its "TMEMLD next to start"
-    // request on the START cursor rather than on its admit head.
+    // Start-cursor gap (COMBINATIONAL backward, to tensor_stage's scratchpad request; window
+    // in the header), so tensor_stage keys its "TMEMLD next to start" clause on start order.
     output logic                                    start_gap,
 
-    // Backward control in (REGISTERED backward: producer = the writeback
-    // arbiter's registered stall, asserted = "this cycle is frozen";
-    // consumer = every register in this unit).
+    // Global freeze (REGISTERED backward), high on the frozen cycle.
     input  logic                                    stall
 );
 
@@ -205,17 +176,13 @@ module tensor_seq_mut #(
 `endif
     localparam int L_TMMA  = tensor_pkg::TENSOR_TMMA_LAT;
 
-    // A TMEMLD's SMEM window is its whole burst, so its chain point sits
-    // LD_LAG cycles past a TMEMZ's: C = S + BURST against S + TENSOR_MOVE_LAT.
-    // Every TMEMLD-specific term below is that one constant.
+    // A TMEMLD's chain point sits LD_LAG cycles past a TMEMZ's: S + BURST against
+    // S + TENSOR_MOVE_LAT.
     localparam int BURST   = tensor_pkg::TENSOR_TMEMLD_BURST;
     localparam int LD_LAG  = BURST - tensor_pkg::TENSOR_MOVE_LAT;
 
-    // Both countdowns are loaded on a TMMA commit at cycle X, from which
-    // S = X + RD_LEAD, and they are read from X + 1 onward. The cadence bound
-    // S + DIM is then DIM + RD_LEAD - 1 cycles away and the completion bound
-    // S + L_TMMA is L_TMMA + RD_LEAD - 1 — the load values, and the widths that
-    // must hold them.
+    // Countdown load values on a TMMA commit at X (S = X + RD_LEAD, read from X + 1): the
+    // cadence bound S + DIM and the completion bound S + L_TMMA, and their widths.
 `ifdef MUT_CADENCE_OFF_BY_ONE
     localparam int CAD_LOAD_I  = DIM + RD_LEAD - 2;
 `else
@@ -225,9 +192,8 @@ module tensor_seq_mut #(
     localparam int CAD_W  = $clog2(CAD_LOAD_I + 1);
     localparam int COMP_W = $clog2(COMP_LOAD_I + 1);
 
-    // Sized constants are formed through an int localparam and a part-select:
-    // a bare `(DIM - 1)` is a 32-bit expression and truncating it silently is
-    // exactly the width sloppiness the lint gate exists to catch.
+    // Sized constants go through an int localparam and a part-select, so no 32-bit
+    // expression is silently truncated.
 `ifdef MUT_RUN_SHORT
     localparam int ROW_LAST_I  = DIM - 2;
 `else
@@ -248,20 +214,16 @@ module tensor_seq_mut #(
     assign tick_en = !stall;
 
     // ---- order countdowns (compute_pipeline_earliest) ----------------------
-    // cad_cnt_q: cycles from now to prev_S + DIM, saturating at 0. Meaningful
-    // only while prev_tmma_q.
-    // comp_cnt_q: cycles from now to the previous started op's completion,
-    // saturating at 0. Both read 0 from reset, which is the empty-schedule
-    // case: the first op is bound by its start gate alone.
+    // cad_cnt_q: cycles to prev_S + DIM, saturating at 0; meaningful only while prev_tmma_q.
+    // comp_cnt_q: cycles to the previous started op's chain point, saturating at 0.
+    // Both reset to 0: the first op is bound by its start gate alone.
     logic                prev_tmma_q;
     logic [CAD_W-1:0]    cad_cnt_q;
     logic [COMP_W-1:0]   comp_cnt_q;
 
     // ---- take pipe ---------------------------------------------------------
-    // A TMMA's take is its commit delayed by the read-out lead: RD_LEAD shift
-    // stages, so the take lands on S however deep the read-out is. Any stage
-    // still holding the commit means the op has been committed and not yet
-    // taken, which is what blocks a second commit of it.
+    // A TMMA's take is its commit delayed RD_LEAD stages, landing on S. Any set stage means
+    // committed but not yet taken, which blocks a second commit of the same op.
     logic [RD_LEAD-1:0] tmma_take_sr_q;
 
     logic tmma_take;
@@ -277,16 +239,14 @@ module tensor_seq_mut #(
     assign cand_tmemz  = str_valid && (str_cmd.op == tensor_pkg::TENSOR_OP_TMEMZ);
     assign cand_tmemld = str_valid && (str_cmd.op == tensor_pkg::TENSOR_OP_TMEMLD);
 
-    // Order bounds, read on the COMMIT cycle and therefore slackened by that
-    // op's lead: a TMMA and a TMEMZ may commit up to RD_LEAD cycles before
-    // their bound, a TMEMLD only at it.
+    // Order bounds, read on the commit cycle: a TMMA or TMEMZ may commit up to RD_LEAD
+    // cycles before its bound, a TMEMLD only at it.
     logic tmma_order_ok;
     assign tmma_order_ok = prev_tmma_q ? (cad_cnt_q  <= CAD_LEAD)
                                        : (comp_cnt_q <= COMP_LEAD);
 
-    // The TMEMZ commit bound, the one predicate both the move gate and the
-    // start gap read (the gap keys it on the QUEUED view, the gate on the
-    // presented one — see the header's per-class derivation).
+    // The TMEMZ commit bound, read by the move gate (on str_valid) and start_gap (on
+    // str_queued).
     logic tmemz_lead_ok;
     assign tmemz_lead_ok = (str_cmd.op == tensor_pkg::TENSOR_OP_TMEMZ)
                         && (comp_cnt_q <= COMP_LEAD);
@@ -334,20 +294,14 @@ module tensor_seq_mut #(
             comp_cnt_q  <= '0;
         end else if (tick_en) begin
             if (tmma_commit) begin
-                // S = now + RD_LEAD, so from next cycle the cadence bound is
-                // DIM + RD_LEAD - 1 cycles away and the completion bound
-                // L_TMMA + RD_LEAD - 1.
+                // S = now + RD_LEAD.
                 prev_tmma_q <= 1'b1;
                 cad_cnt_q   <= CAD_LOAD;
                 comp_cnt_q  <= COMP_LOAD;
             end else if (move_commit) begin
-                // S = now + r, where r is this cycle's comp_cnt_q, and the new
-                // bound is this move's CHAIN POINT: S + TENSOR_MOVE_LAT for a
-                // TMEMZ — one cycle past the old bound, so the countdown simply
-                // HOLDS and then resumes its ordinary decrement — and
-                // LD_LAG cycles beyond that for a TMEMLD, whose SMEM window is
-                // its whole burst. A TMEMLD commits only at r = 0, so the sum
-                // below is exactly LD_LAG for it and cannot overflow.
+                // S = now + r (r = comp_cnt_q); the new bound is this move's chain point.
+                // For a TMEMZ that is one past the old bound, so the countdown holds. A
+                // TMEMLD commits only at r = 0, so the sum below is exactly LD_LAG.
 `ifdef MUT_MOVE_COMP_DECREMENT
                 prev_tmma_q <= 1'b0;
                 cad_cnt_q   <= '0;
@@ -384,16 +338,8 @@ module tensor_seq_mut #(
         end
     end
 
-    // ---- beat runs ---------------------------------------------------------
-    // The weight run's index cycles are [commit, commit + DIM - 1] and the
-    // activation run's are that window delayed by one. Each counter idles at
-    // 0 — DIM is a power of two and ROW_W is its log, so the counter wraps
-    // from ROW_LAST back to 0 as the run ends — which is why the run's first
-    // index needs no mux on the row leg.
-    logic              w_run_q;
-    logic [ROW_W-1:0]  w_beat_q;
-    logic [SLOT_W-1:0] w_slot_q;
-
+    // ---- activation beat run ------------------------------------------------
+    // Index cycles [commit + 1, commit + DIM]; the counter idles at 0, beat 0's row.
 `ifdef MUT_ACT_OFFSET_TWO
     logic              a_start_q;
     logic              a_start_d2_q;
@@ -406,8 +352,6 @@ module tensor_seq_mut #(
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            w_run_q   <= 1'b0;
-            w_beat_q  <= '0;
 `ifdef MUT_ACT_OFFSET_TWO
             a_start_q <= 1'b0;
             a_start_d2_q <= 1'b0;
@@ -423,16 +367,6 @@ module tensor_seq_mut #(
 `else
             a_start_q <= tmma_commit;
 `endif
-
-            if (tmma_commit) begin
-                w_run_q  <= 1'b1;
-                w_beat_q <= ROW_ONE;
-            end else if (w_run_q) begin
-                w_beat_q <= w_beat_q + ROW_ONE;
-                if (w_beat_q == ROW_LAST) begin
-                    w_run_q <= 1'b0;
-                end
-            end
 
 `ifdef MUT_ACT_OFFSET_TWO
             if (a_start_d2_q) begin
@@ -450,21 +384,12 @@ module tensor_seq_mut #(
         end
     end
 
-    // no-reset: w_slot_q / a_slot_q are only consumed while their run is in
-    // progress (w_run_q / a_run_q, both reset), and the commit that starts a
-    // run loads them in the same cycle. The weight run's first index falls on
-    // the commit cycle itself, before the load, so that one beat takes the
-    // slot straight off the admitted head.
+    // no-reset: consumed only during the run (a_start_q / a_run_q), loaded by its commit.
     always_ff @(posedge clk) begin
         if (tick_en && tmma_commit) begin
-            w_slot_q <= str_w_slot;
-            a_slot_q <= str_a_slot;
+            a_slot_q <= str_slot;
         end
     end
-
-    assign w_rd_en   = tick_en && (tmma_commit || w_run_q);
-    assign w_rd_slot = tmma_commit ? str_w_slot : w_slot_q;
-    assign w_rd_row  = w_beat_q;
 
 `ifdef MUT_ACT_OFFSET_TWO
     assign a_rd_en   = tick_en && (a_start_d2_q || a_run_q);
@@ -474,13 +399,21 @@ module tensor_seq_mut #(
     assign a_rd_slot = a_slot_q;
     assign a_rd_row  = a_beat_q;
 
-    // The read ports are driven for beat cycles alone, so their registered
-    // returns are the array beats — valid and data from the same flop stage,
-    // frozen by the same wire.
-    assign w_row_valid_q = w_rd_valid_q;
-    assign w_row_data_q  = w_rd_data_q;
+    // The read port is driven on beat cycles alone, so its return is the beat stream.
     assign a_row_valid_q = a_rd_valid_q;
     assign a_row_data_q  = a_rd_data_q;
+
+    // The slot, delayed by the read-out depth: each beat carries its index's slot (no-reset:
+    // read only under a_row_valid_q).
+    pipe_delay #(
+        .WIDTH(SLOT_W),
+        .DEPTH(RD_LEAD)
+    ) u_row_slot (
+        .clk(clk),
+        .en (tick_en),
+        .d  (a_slot_q),
+        .q  (a_row_slot_q)
+    );
 
     // ---- descriptor handoff ------------------------------------------------
     logic desc_push;
@@ -490,16 +423,10 @@ module tensor_seq_mut #(
     assign desc_push = tmma_commit || move_commit;
 `endif
 
-    // Chain-point arming for the move classes. A TMEMZ committed at X with
-    // residual lead r reaches its chain point at X + r + 1, so its ARM cycle —
-    // the cycle whose edge sets desc_done_q — is X + r. r = 0 arms
-    // combinationally off the commit; r >= 1 rides a shift register RD_LEAD
-    // deep, entered at bit r-1 so it reaches bit 0 exactly r cycles later.
-    // Overlapping moves are safe: two arms would mean two equal chain points,
-    // and the schedule is strictly ordered.
-    //
-    // Only a TMEMZ can inject here: the injection compares against a NON-ZERO
-    // comp_cnt_q, and a TMEMLD commits only at zero.
+    // Move arming: a TMEMZ committed at X with residual lead r arms at X + r and reaches its
+    // chain point at X + r + 1. r = 0 arms off the commit; r >= 1 enters done_pipe_q at
+    // bit r-1 and reaches bit 0 at X + r. Only a TMEMZ injects (a TMEMLD commits at
+    // comp_cnt_q == 0).
     logic [RD_LEAD-1:0] done_pipe_q;
     logic [RD_LEAD-1:0] done_inject;
 
@@ -516,11 +443,8 @@ module tensor_seq_mut #(
     end
     endgenerate
 
-    // A TMEMLD arms LD_LAG cycles later than a TMEMZ would, because its chain
-    // point waits on the LAST beat of its burst. That delay rides a chain of
-    // its OWN rather than done_pipe_q, which is also the start-cursor gap
-    // (below) and must stay clear of the burst window — a gap asserted there
-    // would suppress the streamer's request mid-burst.
+    // A TMEMLD arms LD_LAG cycles after its commit, on its own chain, so done_pipe_q and the
+    // start_gap it drives carry TMEMZ arms only (invariant 6).
     logic ld_commit;
     logic ld_arm;
     assign ld_commit = move_commit && cand_tmemld;
@@ -540,8 +464,7 @@ module tensor_seq_mut #(
         end
         assign ld_arm = ld_lag_q[LD_LAG-1];
     end else begin : g_ld_now
-        // A single-read burst reaches its chain point the cycle after the take,
-        // exactly as a TMEMZ with r = 0 does.
+        // A single-read burst reaches its chain point the cycle after the take.
         assign ld_arm = ld_commit;
     end
     endgenerate
@@ -556,41 +479,11 @@ module tensor_seq_mut #(
 `endif
 
     // ---- the start-cursor gap ---------------------------------------------
-    // done_pipe_q is already the residual-lead countdown, so the gap needs no
-    // state of its own — see THE START-CURSOR GAP in the header for what it
-    // means and why tensor_stage needs it.
-    //
-    // The window is [take, S] INCLUSIVE of the start cycle, because the model's
-    // start cursor is a COMMITTED one: it pushes the started op during S and
-    // the count the request condition indexes with only sees it at S + 1.
-    //
-    // Per class:
-    //   TMMA   — takes at S, so the window is the single cycle {S}, which is
-    //            tmma_take (the take pipe's output) exactly.
-    //   TMEMZ  — takes at its led commit X = S - r. A TMEMZ commits with
-    //            done_pipe_q[r-1] loaded at the end of X and the bit walks down
-    //            to position 0 by X + r = S, so `|done_pipe_q` covers
-    //            [X+1, S] and the commit term covers X itself.
-    //   TMEMLD — DELIBERATELY EXCLUDED. It commits only at comp_cnt_q == 0, so
-    //            it takes at its own S and injects nothing into done_pipe_q;
-    //            its burst lag rides ld_lag_q, which this term does not read.
-    //            Excluding it is not an optimization: on a TMEMLD's own S the
-    //            model's next-by-start-cursor pointer still names the TMEMLD
-    //            ITSELF, so the request must stay ASSERTED there — that is the
-    //            cycle the burst drives the port under the grant. Suppressing
-    //            it would release ownership on the burst cycle.
-    //
-    // FREEZE. This is a LEVEL, not an action, so it carries NO tick_en term —
-    // the same treatment tensor_stage gives its own smem_req level, and for the
-    // same reason. Its inputs (str_valid / str_cmd from tensor_stage's flops,
-    // comp_cnt_q, done_pipe_q, tmma_take_sr_q) all hold through a freeze, so the
-    // gap holds with them and the request condition it qualifies stays the pure
-    // function of committed state that both units' freeze contracts promise.
-    // Gating it with tick_en would drop it on frozen cycles and let the
-    // suppressed request reappear mid-freeze — harmless in state, since the
-    // grant register and smem_acquire are both tick_en-gated, but a real-time
-    // disagreement with the timing model, which recomputes this condition on
-    // every evaluate.
+    // High on [take, S] inclusive: the model's start cursor reports a started op only from
+    // S + 1. TMMA: {S} = tmma_take. TMEMZ committed at X = S - r: the commit term covers a
+    // queued X, |done_pipe_q [X+1, S]. TMEMLD: never, since its own S must keep the request up.
+    // A level with no tick_en term; its inputs hold through a freeze.
+    // Design note: resources/rtl_units/tensor_seq.md, Why this shape.
     assign start_gap = tmma_take
                     || (str_queued && tmemz_lead_ok)
                     || (|done_pipe_q);
@@ -622,8 +515,8 @@ module tensor_seq_mut #(
     // payload — both halves of the same defect.
     assign desc_valid_q = desc_push;
 `endif
-    // no-reset: the payload is only consumed while desc_valid_q (reset) is
-    // set, and the commit that raises it loads the payload in the same cycle.
+    // no-reset: consumed only while desc_valid_q (reset) is set, and loaded by the commit
+    // that raises it.
     always_ff @(posedge clk) begin
         if (tick_en && desc_push) begin
             desc_op_q   <= str_cmd.op;

@@ -51,7 +51,7 @@
 //      in 36 bits (|a*b| <= 2^34) and their sum is exact in 37 (|p| <=
 //      2^35), so no operand pair can overflow the output.
 //      No reset; power-up contents undefined (X) — parents must qualify
-//      consumption exactly as for prim_mult8_s_p2 (reset-qualified valid
+//      consumption exactly as for prim_mult8_s_p3 (reset-qualified valid
 //      pipeline). DSP register banks power up to 0 on real silicon, a
 //      strictly safer value than the model's X.
 //

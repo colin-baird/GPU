@@ -76,6 +76,8 @@ uint32_t TWAIT() {
 
 constexpr uint32_t kArrayDim = 16;
 constexpr uint32_t kMacPipelineDepth = 3;
+constexpr uint32_t kArrayInStage = 1;
+constexpr uint32_t kSumPipelineDepth = 2;
 constexpr uint32_t kRmwPipelineDepth = 3;
 constexpr uint32_t kTensorFifoDepth = 128;
 constexpr uint32_t kSharedMemBanks = 32;
@@ -105,6 +107,8 @@ SimConfig make_fixture_config() {
     config.num_warps = kNumWarps;
     config.tensor_array_dim = kArrayDim;
     config.tensor_mac_pipeline_depth = kMacPipelineDepth;
+    config.tensor_array_input_stage_depth = kArrayInStage;
+    config.tensor_sum_pipeline_depth = kSumPipelineDepth;
     config.tmem_rmw_pipeline_depth = kRmwPipelineDepth;
     config.tensor_fifo_depth = kTensorFifoDepth;
     config.tensor_stage_pair_slots = 2;
@@ -458,7 +462,9 @@ TEST_CASE("TensorBoundaryTrace: header is exactly the documented CONFIG/ANCHOR p
              << " rmw_pipeline_depth=" << config.tmem_rmw_pipeline_depth
              << " tensor_fifo_depth=" << config.tensor_fifo_depth
              << " shared_mem_banks=" << config.shared_mem_banks
-             << " num_warps=" << config.num_warps;
+             << " num_warps=" << config.num_warps
+             << " array_in_stage=" << config.tensor_array_input_stage_depth
+             << " sum_pipeline_depth=" << config.tensor_sum_pipeline_depth;
     REQUIRE(t.config_line == expected.str());
 
     // Instrumentation starts on the unit's first evaluated cycle, so the

@@ -1435,7 +1435,7 @@ reading 2) combined with a one-hop grant→fetch (E-b reading 1) lands on the
 same cycle as the same-pass / two-hop pair chosen here. What E1's completion
 cycle pins is therefore only their **sum** — `FIFO accept → first bank-row
 fetch = 2 registered hops` — plus the separately-derived `last fetch →
-weight-stream start = 1`. A trace that matches E1 exactly still says nothing
+tile start = 1`. A trace that matches E1 exactly still says nothing
 about which of those two cycles belongs to FIFO visibility and which to the
 grant register.
 
@@ -1454,26 +1454,30 @@ is weaker evidence than a first-derivation match, and the resolution note
 records it as such. Everything the flags above admit is still stated as a
 choice, not as a measurement.
 
-### E1 — Single TMMA from idle: fill, weight/activation, completion identity *(exact, two flagged hops)*
+### E1 — Single TMMA from idle: fill, activation stream, completion identity *(exact, two flagged hops)*
 
-Let `S` be the cycle the weight stream begins (idle array — no scheduled
-entry ahead of it). §4.6.1's pinned formulas (`a_start = S+1`,
-`array_dim = 16`, in-array latency
-`L = array_input_stage_depth + 2·array_dim + mac_pipeline_depth = 36`,
-accumulate read-modify-write depth `R = tmem_rmw_pipeline_depth = 3`):
+Let `S` be the cycle the tile starts (idle array — no scheduled entry ahead
+of it). §4.6.1's pinned formulas (`a_start = S+1`, `array_dim = 16`,
+in-array latency
+`L = array_input_stage_depth + mac_pipeline_depth + sum_pipeline_depth
+= 1 + 3 + 2 = 6`, accumulate read-modify-write depth
+`R = tmem_rmw_pipeline_depth = 3`):
 
 ```
-weight stream:      S    .. S+15    (16 cycles, one row/cycle)
-activation stream:   S+1 .. S+16    (16 cycles, one row/cycle; a_start = S+1)
-output rows exit:   S+37 .. S+52    (each presents its accumulate READ addr)
-accumulated writes: S+40 .. S+55    (R = 3 cycles behind the exit)
-completion (last output row, i=15): (S+1+15) + 36 + 3 = S + 55
+tile start:          S
+activation stream:   S+1  .. S+16   (16 rows, one per cycle at the array port; a_start = S+1)
+weight commit:       S+2            (the weight tile is captured on the edge closing
+                                     S+1+array_input_stage_depth, with activation row 0)
+output rows exit:    S+7  .. S+22   (row i at (S+1+i) + L; each presents its accumulate READ addr)
+accumulated writes:  S+10 .. S+25   (R = 3 cycles behind the exit)
+completion (last output row, i=15): (S+1+15) + 6 + 3 = S + 25
 ```
 
-Setting `S = 0` reproduces the spec's own worked idle-array example verbatim
-(weight 0–15, activation 1–16, completion 55) — a sanity check that this is
-just §4.6.1's identity restated symbolically, independent of how `S` itself
-is reached upstream (that's E-follow-on below).
+Setting `S = 0` gives activation 1–16 and completion 25 — §4.6.1's
+idle-array identity restated symbolically, independent of how `S` itself is
+reached upstream (that's E-follow-on below). The weight tile is not streamed:
+it is committed to the array in one cycle, so it occupies no row of the
+schedule beyond its commit edge.
 
 **Re-derivation note (2026-07-30, first pass).** This scenario previously read
 `completion = S + 33` from the older §4.6.1, which zeroed the horizontal
@@ -1512,10 +1516,22 @@ a **pure additive shift**, leaving the cadence, the beat runs and every
 DECIDE cycle and the reads that follow it, which moves every fill read (and
 hence residency, and hence a residency-bound start) one cycle later while
 leaving admission timing alone — so the concrete chain below gains one cycle at
-the fill, and its absolute completion with it (it stands at `A + 62` for an
+the fill, and its absolute completion with it (it stood at `A + 62` for an
 accept at `A`, **70** at the clean-launch anchor). As with the earlier
 passes, this is a **re-derivation against a changed spec, not independent
 evidence** for either constant.
+
+**Re-derivation note (2026-11-25, fourth pass).** §4.6.1 now builds the array
+from `array_dim` dot-product units fed by a broadcast activation row, with the
+weight tile committed in one cycle rather than streamed. The in-array latency
+loses its `2·array_dim` traversal term and gains the adder-tree depth:
+`L = array_input_stage_depth + mac_pipeline_depth + sum_pipeline_depth` =
+36 → 6, so completion moves `S + 55` → `S + 25`. Every other term is held: `S`,
+`a_start = S + 1`, the 16-cycle cadence, the fill, the start gate and the move
+offsets. It is a **pure additive shift** — no hop of the chain below moves,
+and E2/E3's relative identities are untouched — and, like every pass before
+it, a **re-derivation against a changed spec, not independent evidence** for
+the constant.
 
 **Concrete instantiation (ties `S` to a full-pipeline issue cycle).** Eight
 hops, each tied to a spec sentence; the two the prose does not pin are
@@ -1560,9 +1576,9 @@ flagged.
    both tiles, giving a **4-cycle fill** at this geometry (8 at the 16-bank
    default), presented "on consecutive cycles from the cycle after its
    decision": reads at `11, 12, 13, 14`.
-7. **Stream start — the start gate (§4.6.1).** "A `TMMA`'s weight stream may
-   only **begin** once **both** of its operands are fully resident in the
-   buffer", and §4.6.1's lookahead identity places that at
+7. **Tile start — the start gate (§4.6.1).** A `TMMA`'s tile may only
+   **start** once **both** of its operands are fully resident in the
+   buffer, and §4.6.1's lookahead identity places that at
    `S = F + 1 + max(fill_reads, readout_depth)` for a fill decided at `F` —
    `10 + 1 + max(4, 3) = 15`. The read-out depth does not bind at this geometry
    (the clamp is inactive), so this is just "one cycle past the last read":
@@ -1581,15 +1597,15 @@ X = 8        SMEM grant requested (fill pending, read ports free)  [FLAG E-a]
 9            grant committed
 10           staging fill DECIDED (slot claimed, no scratchpad read) [FLAG E-b]
 11 .. 14     staging fill reads: 4 aligned bank rows (B: 2, then A: 2)
-S = 15       weight-stream start (both operands resident)
-15 .. 30     weight stream
+S = 15       tile start (both operands resident)
 16 .. 31     activation stream (a_start = S+1)
-52 .. 67     output rows exit the array; accumulate READ addresses presented
-55 .. 70     accumulated WRITEs presented (R = 3 behind)
-70           completion: S + 55
+17           weight commit (edge closing S+1+array_input_stage_depth)
+22 .. 37     output rows exit the array; accumulate READ addresses presented
+25 .. 40     accumulated WRITEs presented (R = 3 behind)
+40           completion: S + 25
 ```
 
-So `S = A + 7 = E + 11` and completion `= A + 62 = E + 66 = 70`. The
+So `S = A + 7 = E + 11` and completion `= A + 32 = E + 36 = 40`. The
 staging buffer costs this scenario the fill's **decide cycle plus its 4
 reads** against a chain that streamed straight from the scratchpad
 (`S = A + 2`); no other term in the identity moves. The completion cycle
@@ -1600,30 +1616,31 @@ and `last read → S = 1`, not the internal split flags E-a and E-b argue over
 *Corollary (not an observable of this program).* The fill length is a
 constant of the geometry, so this offset does not vary with the operand bases:
 a second `TMMA` sharing the first's activation base costs the same 4 reads
-(§4.6.1), and its start is governed by E2's back-to-back weight-stream cadence
+(§4.6.1), and its start is governed by E2's back-to-back tile cadence
 rather than by its own fill.
 
 **Observable:** the `TMMA`'s completion cycle — the cycle `tensor_mma_count`
-increments — is **70** for `{TMMA_LO; TWAIT; ECALL}` issued from a clean
+increments — is **40** for `{TMMA_LO; TWAIT; ECALL}` issued from a clean
 single-warp launch.
 
 ### E2 — Back-to-back TMMA pair: steady-state +16 *(exact, relative)*
 
-Weight streams of consecutive `TMMA`s run back-to-back (bubble-free
-double-buffering, §4.6.1), so the second tile's weight-stream start is
-`S₂ = S₁ + array_dim = S₁ + 16` regardless of `S₁`'s absolute value (i.e.
-independent of the E1 accept/grant chain above):
+Consecutive `TMMA`s start back-to-back at the `array_dim` cadence (bubble-free:
+each tile's weights are committed on the same edge as its own activation
+row 0, one edge after the previous tile's row 15, §4.6.1), so the second
+tile's start is `S₂ = S₁ + array_dim = S₁ + 16` regardless of `S₁`'s absolute
+value (i.e. independent of the E1 accept/grant chain above):
 
 ```
 S₂ = S₁ + 16
-completion₂ = S₂ + 55 = (S₁ + 55) + 16 = completion₁ + 16
+completion₂ = S₂ + 25 = (S₁ + 25) + 16 = completion₁ + 16
 ```
 
 This identity is **invariant to the completion constant**, and deliberately
-so: `L` (including its input-stage term) and the accumulate-RMW depth `R` are
-rigid feed-forward shifts that move both completions by the same amount, so
-the re-derivations (`S+33` → `S+51` → `S+54` → `S+55`) change nothing here.
-The `+55` above is written out only to keep the arithmetic legible. Nor does
+so: every term of `L` and the accumulate-RMW depth `R` are rigid feed-forward
+shifts that move both completions by the same amount, so no re-derivation of
+the constant changes anything here. The `+25` above is written out only to
+keep the arithmetic legible. Nor does
 the fill's decide/act split reach it: the second tile's start is bound by the
 **cadence**, not by residency, and admission timing did not move.
 
@@ -1692,7 +1709,7 @@ queried with lookahead `k = 3` (§4.3: the SELECT at `E+1` asks which parity
 the drain reads at `E+1+3 = E+4`, exactly the candidate's EX0). **Both
 derivations below are numerically unaffected by it**, and the reason is
 checkable from E1's chain rather than assumed: with `E = 4` the `TMMA`'s
-accumulate-read window is `[S+37, S+52] = [52, 67]`, while (a)'s `TMEMRD`
+accumulate-read window is `[S+7, S+22] = [22, 37]`, while (a)'s `TMEMRD`
 claims its read port at EX0 = cycle 9 (ELIG 5 → face 8 → EX0 9) and (b)'s
 claims it past the completion entirely — neither is inside any accumulate
 window, so the gate is inert in both and the issue cycles stand as derived.
@@ -1762,10 +1779,10 @@ rank that runs alongside the `TWAIT`'s pick, at `C + 2`, and is picked at
 `C + 3`; its own unit-accept (2-operand ALU op, P2) is `C + 2 + 4 = C + 6`.
 
 **Concrete instantiation** (`{TMMA_LO; TWAIT; ADDI; ECALL}`, single warp,
-clean launch): `C = 70` (E1, unperturbed — `TWAIT`/`ADDI` neither touch SMEM
+clean launch): `C = 40` (E1, unperturbed — `TWAIT`/`ADDI` neither touch SMEM
 nor enter the tensor FIFO, so they perturb neither the preceding `TMMA`'s
 staging fill nor its array schedule). The `ADDI`'s stamped
-`issue_cycle = 76 = C+6`.
+`issue_cycle = 46 = C+6`.
 
 **Observable:** the first independent instruction after `TWAIT` has stamped
 `issue_cycle == completion + 6`. (Directly corroborates the dedicated tensor
@@ -1806,8 +1823,8 @@ Three separate claims, all from §5.7/§4.6.1:
    with no hole, or the grant would be released inside a fill.
 3. **Release lands before the stream, not after it.** Because the array is
    fed from the staging buffer, ownership ends one cycle after the fill's last
-   read — which by E1's start gate is the cycle the weight stream *begins*. The
-   whole `[S, S+55]` array + drain interval therefore runs with the scratchpad
+   read — which by E1's start gate is the cycle the tile *starts*. The
+   whole `[S, S+25]` array + drain interval therefore runs with the scratchpad
    read ports free, and a queued `SHLD` waits at most one fill window rather
    than a tile period: §5.7's "`SHLD` starvation under a tensor stream is
    therefore **no longer a characteristic of the design**". Consecutive fills
@@ -1816,9 +1833,9 @@ Three separate claims, all from §5.7/§4.6.1:
 
 **Concrete instantiation** (single `TMMA` from idle, `E = 4`, `A = 8`):
 `X = A = 8` (E1) → grant committed `9` → fill decided `10` → fill reads
-`11..14` → release `15`, the same cycle the weight stream starts → weight
-`15..30`, activation `16..31` → completion `70` (E1). Ownership is held for
-exactly **6** cycles (`9..14`), against a 55-cycle array-plus-accumulate
+`11..14` → release `15`, the same cycle the tile starts → activation
+`16..31` → completion `40` (E1). Ownership is held for
+exactly **6** cycles (`9..14`), against a 25-cycle array-plus-accumulate
 latency and a 16-cycle
 steady-state tile period — where the pre-buffer design held it for the whole
 `array_dim + 1 = 17`-cycle stream window.
@@ -2466,10 +2483,10 @@ independent of the issue stage's depth. Highlights, with measured actuals:
 | D1 cold miss, the load's stamp / arbiter commit / dependent's stamp (banked) | 8 / 67 / 73 | 8 / 67 / 73 | ✅ exact |
 | D1 cold miss, LD/ST accept → arbiter commit (banked) | 59 | 59 | ✅ exact |
 | D1 dependent judged after the gather writeback | commit+2 (stamped commit+6) | commit+6 stamped | ✅ |
-| E1 single-TMMA completion from idle (`E=4`, `A=8`) | 70 | 70 | ✅ exact (chain anchored on the accept; the flagged hops are E-a/E-b, see resolution 8) |
+| E1 single-TMMA completion from idle (`E=4`, `A=8`) | 40 | 40 | ✅ exact (chain anchored on the accept; the flagged hops are E-a/E-b, see resolution 8) |
 | E4(a) `TMEMRD` behind a `TMMA`, counter-ungated: stamp / span | `ELIG(TMMA)+5` = 9; 4 | 9; 4 | ✅ |
-| E4(b) `TMEMRD` unit-accept after the `TWAIT` drain / stamped commit−issue span | `C+6`; 4 | `C+6`=76; 4 | ✅ |
-| E5 first post-`TWAIT` dependent stamp | `C+6` | `C+6`=76 | ✅ |
+| E4(b) `TMEMRD` unit-accept after the `TWAIT` drain / stamped commit−issue span | `C+6`; 4 | `C+6`=46; 4 | ✅ |
+| E5 first post-`TWAIT` dependent stamp | `C+6` | `C+6`=46 | ✅ |
 | F1 (the `CSRRS`-led shape: `T_br = CSRRS+10 = 14`) if A / if B / else C / next stamps | 30 / 31 / 51 / 59 | 30 / 31 / 51 / 59 | ✅ exact |
 | F1 flushes / mispredicts / predictions | 2 / 0 / 2 | 2 / 0 / 2 | ✅ |
 | F2 instrumented next / bare next stamps; overhead | 32 / 24; 8 | 32 / 24; 8 | ✅ exact |
@@ -2763,10 +2780,13 @@ reference **fixed a choice**. Status after running the comparison:
    RTL timing campaign then added the array's beat-bus input stage (`L`
    35 → 36) and, uniquely among these changes, one genuine extra *hop*: the
    fill's decide/act split, which separates the decision from its first read
-   and moves residency (not admission) one cycle later. Together those land on
-   `A + 62` for an accept at `A` — **70** at the ELIG anchor (`E = 4`,
-   `A = 8`), which is what `RefTrace E1` asserts, with `RefTrace E2`/`E3`
-   (doc E4/E5) chaining off the same `C` at `C+6 = 76`. That agreement is
+   and moves residency (not admission) one cycle later. Together those landed
+   on `A + 62` for an accept at `A` — **70** at the ELIG anchor. The
+   dot-product-unit array (§4.6.1) then replaced the `2·array_dim` traversal
+   with a 2-stage adder tree (`L` 36 → 6), a pure shift onto `A + 32` —
+   **40** at the ELIG anchor (`E = 4`, `A = 8`), which is what `RefTrace E1`
+   asserts, with `RefTrace E2`/`E3` (doc E4/E5) chaining off the same `C` at
+   `C+6 = 46`. That agreement is
    real but was *not* obtained blind, so flags E-a and E-b are recorded as
    **consistent with the simulator**, not as independently resolved by it;
    the original blind match on the pre-buffer chain remains the stronger
@@ -2775,7 +2795,7 @@ reference **fixed a choice**. Status after running the comparison:
    invariant to E-b (it pins the window's width, not its placement). A second,
    unit-level arm's-length corroborator exists for the shape of the chain:
    `sim/tests/test_tensor_stage_buffer.cpp`'s start-gate and grant-window
-   cases work the same `accept → +2 → decide → 4 reads → stream start` offset
+   cases work the same `accept → +2 → decide → 4 reads → tile start` offset
    and the same 6-cycle grant window on a directly-ticked orchestrator fixture,
    and additionally pin the negative — the grant is released while the tile
    is still streaming and the op still in flight, not because the work

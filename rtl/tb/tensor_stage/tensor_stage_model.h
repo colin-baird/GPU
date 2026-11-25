@@ -1,5 +1,6 @@
 // tensor_stage_model — the tensor_stage port contract restated as a fill
-// engine, a slot ledger, an admit queue and a logical-indexed read-out.
+// engine, a slot ledger, an admit queue, a logical-indexed activation read-out
+// and the weight stores the unit presents as planes.
 //
 // Written from rtl/core/tensor_stage.sv's HEADER, spec sections 4.6.1 / 5.7,
 // timing_discipline.md row 21(a), and the sim's cycle-accounting functions
@@ -18,8 +19,8 @@
 //     cycle's inputs, so it must be read BEFORE step().
 //   - step() advances the committed state; out() is what the flops hold AFTER
 //     the edge, i.e. what a consumer sees during the NEXT cycle
-//     (smem_owned_q, the two read-out data ports and their valids, and
-//     burst_data_valid_q).
+//     (smem_owned_q, the activation read-out data port and its valid,
+//     burst_data_valid_q, and the weight planes, w_row()).
 //
 // THE FILL DECISION IS PIPELINED: DECIDE AT k, ACT AT k+1. Admitting an op and
 // presenting its first scratchpad read are one cycle apart. The decision cycle
@@ -84,7 +85,7 @@ using tensor_cmd_fe_tb::Cmd;
 using tensor_cmd_fe_tb::clog2;
 using tensor_cmd_fe_tb::Op;
 
-// One tile row: DIM INT8 lanes, the 128-bit unit both read ports carry.
+// One tile row: DIM INT8 lanes, the 128-bit unit of the read port and the planes.
 constexpr unsigned kMaxDim = 16;
 using Row = std::array<uint8_t, kMaxDim>;
 
@@ -180,9 +181,6 @@ struct Inputs {
     // The read-out index port is COMBINATIONAL in (the synchronous-RAM
     // ren/raddr shape): presented during cycle X, captured at X, data on the
     // port at X + rd_lead.
-    bool w_rd_en = false;
-    unsigned w_rd_slot = 0;
-    unsigned w_rd_row = 0;
     bool a_rd_en = false;
     unsigned a_rd_slot = 0;
     unsigned a_rd_row = 0;
@@ -202,8 +200,7 @@ struct Inputs {
 struct Comb {
     bool str_valid = false;
     Cmd str_cmd;
-    unsigned str_w_slot = 0;
-    unsigned str_a_slot = 0;
+    unsigned str_slot = 0;
     bool str_uses_slot = false;
     // str_ready / str_ready_next3 are qualified by str_valid: the admitted view
     // is what they describe, and nothing says what they carry without one.
@@ -223,8 +220,8 @@ struct Comb {
         std::ostringstream os;
         os << "{str=" << str_valid;
         if (str_valid) {
-            os << ":" << str_cmd.str() << " w" << str_w_slot << "/a"
-               << str_a_slot << (str_uses_slot ? " slot" : " noslot")
+            os << ":" << str_cmd.str() << " s" << str_slot
+               << (str_uses_slot ? " slot" : " noslot")
                << " rdy=" << str_ready << " rdyn=" << str_ready_next3;
         }
         os << " rd=" << smem_rd_en;
@@ -238,18 +235,15 @@ struct Comb {
 // Held AFTER the edge.
 struct RegOut {
     bool smem_owned = false;
-    bool w_rd_valid = false;
-    Row w_rd_data{};
-    bool w_rd_data_known = false;  // the addressed row had been filled
     bool a_rd_valid = false;
     Row a_rd_data{};
-    bool a_rd_data_known = false;
+    bool a_rd_data_known = false;  // the addressed row had been filled
     bool burst_data_valid = false;
 
     std::string str() const {
         std::ostringstream os;
-        os << "{own=" << smem_owned << " wv=" << w_rd_valid << " av="
-           << a_rd_valid << " bv=" << burst_data_valid << "}";
+        os << "{own=" << smem_owned << " av=" << a_rd_valid << " bv="
+           << burst_data_valid << "}";
         return os.str();
     }
 };
@@ -312,9 +306,7 @@ class Model {
         wr_is_a_ = false;
         wr_half_ = 0;
         wr_key_ = 0;
-        w_cap_valid_ = false;
         a_cap_valid_ = false;
-        w_sel_valid_ = false;
         a_sel_valid_ = false;
         smem_owned_ = false;
         for (unsigned s = 0; s < p_.slots; s++) {
@@ -363,25 +355,23 @@ class Model {
         c.str_valid = !admit_.empty() || bypass;
         if (!admit_.empty()) {
             c.str_cmd = admit_.front().cmd;
-            c.str_w_slot = admit_.front().slot;
+            c.str_slot = admit_.front().slot;
             c.str_uses_slot = admit_.front().uses_slot;
         } else {
             c.str_cmd = in.seq_cmd;
-            c.str_w_slot = w_alloc_;
+            c.str_slot = w_alloc_;
             c.str_uses_slot = is_tmma;
         }
-        // One pair slot addresses both stores.
-        c.str_a_slot = c.str_w_slot;
-        c.str_ready = !c.str_uses_slot || slot_ready_[c.str_w_slot];
+        c.str_ready = !c.str_uses_slot || slot_ready_[c.str_slot];
 
         // str_ready rd_lead cycles early: from the lookahead index onward the
         // fill makes its slot resident within rd_lead cycles. The three-cycle
-        // read-out obliges the sequencer to drive the weight index three cycles
-        // ahead of the array beat, so this — not str_ready — is what its start
-        // decision reads.
+        // read-out obliges the sequencer to commit three cycles ahead of the
+        // tile's start, so this — not str_ready — is what its start decision
+        // reads.
         c.str_ready_next3 =
             c.str_ready || (c.str_uses_slot && fill_run &&
-                            fill_slot_ == c.str_w_slot &&
+                            fill_slot_ == c.str_slot &&
                             idx >= p_.lead_index());
 
         // A TMEMLD's full-bandwidth burst: burst_beats() aligned bank-row reads
@@ -464,12 +454,7 @@ class Model {
         // bus, because there is no read-during-write bypass.
         RegOut next = out_;
         next.burst_data_valid = burst_last_read;
-        next.w_rd_valid = w_sel_valid_;
         next.a_rd_valid = a_sel_valid_;
-        if (w_sel_valid_) {
-            next.w_rd_data = wbuf_[w_sel_slot_][w_sel_row_];
-            next.w_rd_data_known = wbuf_known_[w_sel_slot_][w_sel_row_];
-        }
         if (a_sel_valid_) {
             next.a_rd_data = abuf_[a_sel_slot_][a_sel_row_];
             next.a_rd_data_known = abuf_known_[a_sel_slot_][a_sel_row_];
@@ -536,8 +521,8 @@ class Model {
             slot_ready_[fill_slot_] = true;
         }
         if (take_fire && c.str_uses_slot) {
-            slot_streaming_[c.str_w_slot] = true;
-            stream_cnt_[c.str_w_slot] = p_.dim - 1u;
+            slot_streaming_[c.str_slot] = true;
+            stream_cnt_[c.str_slot] = p_.dim - 1u;
         }
 
         // ---- fill write descriptor for the NEXT cycle ------------------------
@@ -615,20 +600,10 @@ class Model {
         // ---- read-out SELECT and INDEX CAPTURE registers ---------------------
         // SELECT takes what CAPTURE holds; CAPTURE takes the port. Read in that
         // order, so one cycle's index cannot skip a stage.
-        w_sel_valid_ = w_cap_valid_;
-        if (w_cap_valid_) {
-            w_sel_slot_ = w_cap_slot_;
-            w_sel_row_ = w_cap_row_;
-        }
         a_sel_valid_ = a_cap_valid_;
         if (a_cap_valid_) {
             a_sel_slot_ = a_cap_slot_;
             a_sel_row_ = a_cap_row_;
-        }
-        w_cap_valid_ = in.w_rd_en;
-        if (in.w_rd_en) {
-            w_cap_slot_ = in.w_rd_slot;
-            w_cap_row_ = in.w_rd_row;
         }
         a_cap_valid_ = in.a_rd_en;
         if (in.a_rd_en) {
@@ -647,6 +622,11 @@ class Model {
     }
 
     const RegOut& out() const { return out_; }
+
+    // The weight planes as the flops hold them after the last edge: row r of
+    // slot s, and whether a fill has written it since its slot was claimed.
+    const Row& w_row(unsigned s, unsigned r) const { return wbuf_[s][r]; }
+    bool w_row_known(unsigned s, unsigned r) const { return wbuf_known_[s][r]; }
 
     // ---- introspection a scenario or a coverage check needs ----------------
     bool slot_ready(unsigned s) const { return slot_ready_[s]; }
@@ -672,13 +652,10 @@ class Model {
     bool may_take_tmemld(const Comb& c) const {
         return c.str_valid && (c.str_cmd.op != Op::TMEMLD || smem_owned_);
     }
-    // A read port is DEFINED when some fill has CLAIMED the addressed slot: the
-    // read side carries no key, so what a read needs is a slot the buffer has
-    // been given a tile pair for — either by an earlier fill decision or by the
-    // one being made this cycle.
-    bool w_read_defined(const Inputs& in) const {
-        return slot_claimed(in, in.w_rd_slot);
-    }
+    // The read port is DEFINED when some fill has CLAIMED the addressed slot:
+    // the read side carries no key, so what a read needs is a slot the buffer
+    // has been given a tile pair for — either by an earlier fill decision or by
+    // the one being made this cycle.
     bool a_read_defined(const Inputs& in) const {
         return slot_claimed(in, in.a_rd_slot);
     }
@@ -733,17 +710,10 @@ class Model {
     unsigned wr_half_ = 0;
     unsigned wr_key_ = 0;
 
-    // The read-out's INDEX CAPTURE and SELECT stages, one set per specialized
-    // port.
-    bool w_cap_valid_ = false;
-    unsigned w_cap_slot_ = 0;
-    unsigned w_cap_row_ = 0;
+    // The read-out's INDEX CAPTURE and SELECT stages.
     bool a_cap_valid_ = false;
     unsigned a_cap_slot_ = 0;
     unsigned a_cap_row_ = 0;
-    bool w_sel_valid_ = false;
-    unsigned w_sel_slot_ = 0;
-    unsigned w_sel_row_ = 0;
     bool a_sel_valid_ = false;
     unsigned a_sel_slot_ = 0;
     unsigned a_sel_row_ = 0;

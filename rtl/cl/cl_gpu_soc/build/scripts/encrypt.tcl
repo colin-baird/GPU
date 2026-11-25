@@ -32,7 +32,7 @@ file copy -force $CL_DIR/../../prim/prim_ram_sdp_be.sv       $src_post_enc_dir
 file copy -force $CL_DIR/../../prim/prim_ram_mlab.sv         $src_post_enc_dir
 file copy -force $CL_DIR/../../prim/prim_mult33_s_p3.sv      $src_post_enc_dir
 file copy -force $CL_DIR/../../prim/prim_mult18x2_s_p2.sv    $src_post_enc_dir
-file copy -force $CL_DIR/../../prim/prim_mult8_s_p2.sv       $src_post_enc_dir
+file copy -force $CL_DIR/../../prim/prim_mult8_s_p3.sv       $src_post_enc_dir
 file copy -force $CL_DIR/../../common/prio_lowest_oh.sv      $src_post_enc_dir
 file copy -force $CL_DIR/../../common/pipe_delay.sv          $src_post_enc_dir
 file copy -force $CL_DIR/../../common/butterfly_net.sv       $src_post_enc_dir
@@ -87,7 +87,7 @@ file copy -force $CL_DIR/../../core/smem_serial_drain.sv     $src_post_enc_dir
 file copy -force $CL_DIR/../../core/smem_unit.sv             $src_post_enc_dir
 file copy -force $CL_DIR/../../core/copy_engine.sv           $src_post_enc_dir
 file copy -force $CL_DIR/../../core/copy_mem_smem_cluster.sv $src_post_enc_dir
-file copy -force $CL_DIR/../../core/tensor_pe.sv             $src_post_enc_dir
+file copy -force $CL_DIR/../../core/tensor_dpu.sv            $src_post_enc_dir
 file copy -force $CL_DIR/../../core/tensor_array.sv          $src_post_enc_dir
 file copy -force $CL_DIR/../../core/tensor_mem.sv            $src_post_enc_dir
 file copy -force $CL_DIR/../../core/tensor_cmd_fe.sv         $src_post_enc_dir

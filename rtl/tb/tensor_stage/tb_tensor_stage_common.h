@@ -12,12 +12,13 @@
 //
 // TWO OUTPUT GROUPS, TWO SAMPLING POINTS. Every cycle applies its inputs and
 // evaluates at the low clock phase. There:
-//   - the REGISTERED group (smem_owned_q, the two read-out data ports and their
-//     valids, burst_data_valid_q) must not have moved — both backward inputs
+//   - the REGISTERED group (smem_owned_q, the activation read-out data port and
+//     its valid, burst_data_valid_q) must not have moved — both backward inputs
 //     (str_take COMBINATIONAL, stall REGISTERED backward off the arbiter) and
 //     the whole read-out index port are levels read DURING the cycle, so this
 //     is the half of the contract that says they may not reach a flop output
-//     without an edge;
+//     without an edge. After the edge the weight planes are compared too, row
+//     by row wherever the reference knows the row's fill;
 //   - the SHOW-AHEAD / BACKWARD group (str_*, smem_rd_en / smem_rd_addr,
 //     smem_req, seq_take, smem_acquire) is sampled and compared, because that
 //     phase IS the cycle it is presented during.
@@ -122,9 +123,6 @@ struct Stim {
     bool take = false;         // str_take
     bool start_gap = false;    // the sequencer's commit-lead window
     bool port_busy = false;    // smem_port_busy_q
-    bool w_rd = false;
-    unsigned w_slot = 0;
-    unsigned w_row = 0;
     bool a_rd = false;
     unsigned a_slot = 0;
     unsigned a_row = 0;
@@ -184,9 +182,6 @@ class Tb {
         dut_.seq_valid_q = 0;
         dut_.seq_cmd_q = 0;
         dut_.inflight_full_q = 0;
-        dut_.w_rd_en = 0;
-        dut_.w_rd_slot = 0;
-        dut_.w_rd_row = 0;
         dut_.a_rd_en = 0;
         dut_.a_rd_slot = 0;
         dut_.a_rd_row = 0;
@@ -218,9 +213,6 @@ class Tb {
         in.seq_valid = !arrivals_.empty();
         if (in.seq_valid) in.seq_cmd = arrivals_.front();
         in.inflight_full = false;
-        in.w_rd_en = stim.w_rd;
-        in.w_rd_slot = stim.w_slot;
-        in.w_rd_row = stim.w_row;
         in.a_rd_en = stim.a_rd;
         in.a_rd_slot = stim.a_slot;
         in.a_rd_row = stim.a_row;
@@ -238,11 +230,6 @@ class Tb {
         if (stim.take && !model_.may_take_tmemld(want)) {
             FAIL("scenario bug: str_take driven for a TMEMLD without a "
                  "committed read-port grant (spec section 5.7), " << tag
-                 << " at cycle " << cycles_);
-        }
-        if (stim.w_rd && !model_.w_read_defined(in)) {
-            FAIL("scenario bug: a weight read aimed at slot " << stim.w_slot
-                 << ", whose section 2.2 key no fill has established, " << tag
                  << " at cycle " << cycles_);
         }
         if (stim.a_rd && !model_.a_read_defined(in)) {
@@ -359,11 +346,20 @@ class Tb {
         return expected_tile_row(seed_, base, r, p_.dim);
     }
 
-    // The read-out ports, as the flops hold them after the last driven cycle.
-    Row w_rd_data() const { return last_reg_.w_rd_data; }
+    // The read-out port, as the flops hold it after the last driven cycle.
     Row a_rd_data() const { return last_reg_.a_rd_data; }
-    bool w_rd_valid() const { return last_reg_.w_rd_valid; }
     bool a_rd_valid() const { return last_reg_.a_rd_valid; }
+
+    // Row r of slot s's weight plane, as the flops hold it now.
+    Row w_plane_row(unsigned s, unsigned r) const {
+        Row row{};
+        const unsigned word0 = (s * p_.dim + r) * (p_.dim / 4u);
+        for (unsigned i = 0; i < p_.dim; i++) {
+            row[i] = static_cast<uint8_t>(
+                (dut_.w_plane_q[word0 + i / 4] >> (8 * (i % 4))) & 0xFFu);
+        }
+        return row;
+    }
     bool owned() const { return last_reg_.smem_owned; }
     bool burst_data_valid() const { return last_reg_.burst_data_valid; }
 
@@ -372,9 +368,6 @@ class Tb {
         dut_.seq_valid_q = in.seq_valid ? 1 : 0;
         dut_.seq_cmd_q = in.seq_cmd.packed();
         dut_.inflight_full_q = in.inflight_full ? 1 : 0;
-        dut_.w_rd_en = in.w_rd_en ? 1 : 0;
-        dut_.w_rd_slot = static_cast<uint8_t>(in.w_rd_slot);
-        dut_.w_rd_row = static_cast<uint8_t>(in.w_rd_row);
         dut_.a_rd_en = in.a_rd_en ? 1 : 0;
         dut_.a_rd_slot = static_cast<uint8_t>(in.a_rd_slot);
         dut_.a_rd_row = static_cast<uint8_t>(in.a_rd_row);
@@ -399,8 +392,7 @@ class Tb {
         Comb c;
         c.str_valid = dut_.str_valid != 0;
         c.str_cmd = Cmd::unpack(static_cast<uint64_t>(dut_.str_cmd));
-        c.str_w_slot = static_cast<unsigned>(dut_.str_w_slot);
-        c.str_a_slot = static_cast<unsigned>(dut_.str_a_slot);
+        c.str_slot = static_cast<unsigned>(dut_.str_slot);
         c.str_uses_slot = dut_.str_uses_slot != 0;
         c.str_ready = dut_.str_ready != 0;
         c.str_ready_next3 = dut_.str_ready_next3 != 0;
@@ -415,10 +407,8 @@ class Tb {
     RegOut sample_registered() const {
         RegOut r;
         r.smem_owned = dut_.smem_owned_q != 0;
-        r.w_rd_valid = dut_.w_rd_valid_q != 0;
         r.a_rd_valid = dut_.a_rd_valid_q != 0;
         r.burst_data_valid = dut_.burst_data_valid_q != 0;
-        r.w_rd_data = wide_row(dut_.w_rd_data_q);
         r.a_rd_data = wide_row(dut_.a_rd_data_q);
         return r;
     }
@@ -432,18 +422,12 @@ class Tb {
         return row;
     }
 
-    // The data ports carry no qualifier of their own between reads, so they are
-    // compared only where the reference knows what they must hold.
+    // The data port carries no qualifier of its own between reads, so it is
+    // compared only where the reference knows what it must hold.
     bool registered_matches(const RegOut& got, const RegOut& want) const {
         if (got.smem_owned != want.smem_owned) return false;
-        if (got.w_rd_valid != want.w_rd_valid) return false;
         if (got.a_rd_valid != want.a_rd_valid) return false;
         if (got.burst_data_valid != want.burst_data_valid) return false;
-        if (want.w_rd_valid && want.w_rd_data_known &&
-            !std::equal(want.w_rd_data.begin(), want.w_rd_data.begin() + p_.dim,
-                        got.w_rd_data.begin())) {
-            return false;
-        }
         if (want.a_rd_valid && want.a_rd_data_known &&
             !std::equal(want.a_rd_data.begin(), want.a_rd_data.begin() + p_.dim,
                         got.a_rd_data.begin())) {
@@ -458,10 +442,20 @@ class Tb {
             FAIL("registered output mismatch at " << tag << " cycle " << cycles_
                  << " (SLOTS=" << p_.slots << " ADMIT=" << p_.admit_depth
                 << "): expected " << want.str()
-                 << " w=" << row_str(want.w_rd_data, p_.dim) << " a="
-                 << row_str(want.a_rd_data, p_.dim) << ", got " << last_reg_.str()
-                 << " w=" << row_str(last_reg_.w_rd_data, p_.dim) << " a="
-                 << row_str(last_reg_.a_rd_data, p_.dim));
+                 << " a=" << row_str(want.a_rd_data, p_.dim) << ", got "
+                 << last_reg_.str() << " a=" << row_str(last_reg_.a_rd_data, p_.dim));
+        }
+        for (unsigned s = 0; s < p_.slots; s++) {
+            for (unsigned r = 0; r < p_.dim; r++) {
+                if (!model_.w_row_known(s, r)) continue;
+                const Row got = w_plane_row(s, r);
+                const Row& exp = model_.w_row(s, r);
+                if (!std::equal(exp.begin(), exp.begin() + p_.dim, got.begin())) {
+                    FAIL("weight plane mismatch at " << tag << " cycle " << cycles_
+                         << ": slot " << s << " row " << r << " expected "
+                         << row_str(exp, p_.dim) << " got " << row_str(got, p_.dim));
+                }
+            }
         }
     }
 
@@ -475,8 +469,7 @@ class Tb {
             (!want.str_valid ||
              (want.str_cmd.packed() == got.str_cmd.packed() &&
               want.str_uses_slot == got.str_uses_slot &&
-              want.str_w_slot == got.str_w_slot &&
-              (!want.str_uses_slot || want.str_a_slot == got.str_a_slot) &&
+              want.str_slot == got.str_slot &&
               want.str_ready == got.str_ready &&
               want.str_ready_next3 == got.str_ready_next3));
         if (!same) {
@@ -552,7 +545,6 @@ template <class Dut>
 void scenario_reset(const Params& p) {
     Tb<Dut> tb(p, 0xA51D0000u);
     REQUIRE_FALSE(tb.owned());
-    REQUIRE_FALSE(tb.w_rd_valid());
     REQUIRE_FALSE(tb.a_rd_valid());
     REQUIRE_FALSE(tb.burst_data_valid());
     tb.idle(8, "post-reset idle");
@@ -713,8 +705,9 @@ void scenario_start_gate(const Params& p) {
 }
 
 // The section 2.2 UN-PERMUTATION, across every key. The buffer is normalized on
-// the FILL WRITE path, so what a read port returns is a plain logical row; this
-// scenario is what says the normalization actually happened. The reference tile
+// the FILL WRITE path, so what the read port returns and what the weight plane
+// holds are plain logical rows; this scenario is what says the normalization
+// actually happened. The reference tile
 // is read through the sim's own tensor_tile_row_addr(), the single authority
 // for the permutation, so this checks the DUT against the sim's helper rather
 // than against the model's restatement of it — and it checks that restatement
@@ -744,54 +737,59 @@ void scenario_unpermutation(const Params& p) {
                !tb.trace().back().str_valid) {
             tb.cycle(Stim{}, false, "await residency");
         }
-        const unsigned slot_w = 0;  // the first fill takes the first slot pair
-        const unsigned slot_a = 0;
+        const unsigned slot = 0;  // the first fill takes the first slot pair
 
-        // Every logical row, out of both ports, one index per cycle — and the
-        // row it addressed lands rd_lead cycles later, which the harness holds
-        // rd_lead - 1 driven cycles after that index.
+        // Every logical row of the weight tile, straight off the plane.
+        for (unsigned r = 0; r < p.dim; r++) {
+            const Row want_w = tb.tile_row(b_base, r);
+            const Row got_w = tb.w_plane_row(slot, r);
+            INFO("key " << key << " weight logical row " << r << " want "
+                 << row_str(want_w, p.dim) << " got " << row_str(got_w, p.dim)
+                 << " chunk " << swizzle_chunk(r, key));
+            REQUIRE(std::equal(want_w.begin(), want_w.begin() + p.dim,
+                               got_w.begin()));
+        }
+
+        // Every logical row of the activation tile out of the read port, one
+        // index per cycle — and the row it addressed lands rd_lead cycles later,
+        // which the harness holds rd_lead - 1 driven cycles after that index.
         const unsigned skew = p.rd_lead - 1u;
         for (unsigned i = 0; i < p.dim + skew; i++) {
             Stim stim;
             if (i < p.dim) {
-                stim.w_rd = true;
-                stim.w_slot = slot_w;
-                stim.w_row = i;
                 stim.a_rd = true;
-                stim.a_slot = slot_a;
+                stim.a_slot = slot;
                 stim.a_row = i;
             }
             tb.cycle(stim, false, "read-out");
             if (i < skew) continue;
             const unsigned r = i - skew;
-            const Row want_w = tb.tile_row(b_base, r);
             const Row want_a = tb.tile_row(a_base, r);
-            INFO("key " << key << " logical row " << r << " want "
-                 << row_str(want_w, p.dim) << " got "
-                 << row_str(tb.w_rd_data(), p.dim) << " chunk "
-                 << swizzle_chunk(r, key));
-            REQUIRE(tb.w_rd_valid());
+            INFO("key " << key << " activation logical row " << r << " want "
+                 << row_str(want_a, p.dim) << " got "
+                 << row_str(tb.a_rd_data(), p.dim));
             REQUIRE(tb.a_rd_valid());
-            REQUIRE(std::equal(want_w.begin(), want_w.begin() + p.dim,
-                               tb.w_rd_data().begin()));
             REQUIRE(std::equal(want_a.begin(), want_a.begin() + p.dim,
                                tb.a_rd_data().begin()));
         }
     }
 }
 
-// THE READ-OUT AT THE TIGHTEST LEAD the start gate permits: a weight run begun
-// on the very cycle str_ready_next3 first asserts must still return every row
-// of the tile, which is what says the residency window and the read-out depth
-// agree. There is no forwarding path to fall back on -- the buffer flops are
-// the only source -- so a row indexed before it has landed returns stale data.
+// THE READ-OUT AT THE TIGHTEST LEAD the start gate permits: an activation run
+// whose commit falls on the very cycle str_ready_next3 first asserts must still
+// return every row of the tile, and the tile's weight plane must be whole on its
+// commit cycle, which is what says the residency window, the read-out depth and
+// the plane's read cycle agree. There is no forwarding path to fall back on --
+// the buffer flops are the only source -- so a row indexed before it has landed
+// returns stale data.
 template <class Dut>
 void scenario_read_out_tightest_lead(const Params& p) {
     Tb<Dut> tb(p, 0xB4BA5500u);
-    const uint32_t a_base = 0x0A00u;
+    const uint32_t a0 = 0x0A00u;
+    const uint32_t a1 = 0x0E00u;
     const uint32_t b0 = 0x0100u;
     const uint32_t b1 = 0x0500u;
-    tb.enqueue(tmma(0, a_base, b0));
+    tb.enqueue(tmma(0, a0, b0));
 
     // Hand the first op to the sequencer before the second arrives, so the
     // second is admitted into an empty queue and the str_* view describes IT.
@@ -805,53 +803,66 @@ void scenario_read_out_tightest_lead(const Params& p) {
     Stim hand_off;
     hand_off.take = true;
     tb.cycle(hand_off, false, "hand off");
-    tb.enqueue(tmma(1, a_base, b1));
+    tb.enqueue(tmma(1, a1, b1));
 
     const unsigned second_slot = 1u % p.slots;
 
-    // The sequencer starts the weight run on the cycle str_ready_next3 first
-    // asserts — S - rd_lead for a tile starting at S. `elapsed` counts cycles
-    // since the run began; index `elapsed` goes in on that cycle and the row it
-    // addresses is on the port rd_lead cycles later, which the harness holds
-    // once the following cycle has been driven — so row r is read back at
-    // elapsed = r + rd_lead.
+    // The sequencer commits on the cycle str_ready_next3 first asserts, C =
+    // S - rd_lead for a tile starting at S, and indexes activation row i at
+    // C + 1 + i. `elapsed` counts cycles since the commit; the row indexed at
+    // elapsed e is on the port rd_lead cycles later, which the harness holds
+    // once that cycle has been driven -- so row r is read back at elapsed =
+    // r + rd_lead + 1. The plane is read at S + 2 (tensor_array's weight commit
+    // with its one-rank input stage), which the harness holds at elapsed =
+    // rd_lead + 2.
     unsigned elapsed = 0;
     uint64_t start_cycle = 0;
     bool running = false;
     guard = 0;
-    while (elapsed <= p.dim + p.rd_lead - 2u && guard < 64) {
+    while (elapsed < p.dim + p.rd_lead && guard < 64) {
         Stim stim;
         if (!running) {
             const Comb pk = tb.peek();
             if (pk.str_valid && pk.str_uses_slot && pk.str_ready_next3) {
                 running = true;
                 start_cycle = tb.cycles();
-                REQUIRE(pk.str_w_slot == second_slot);
+                REQUIRE(pk.str_slot == second_slot);
             }
         }
-        if (running && elapsed < p.dim) {
-            stim.w_rd = true;
-            stim.w_slot = second_slot;
-            stim.w_row = elapsed;
+        if (running && elapsed >= 1u && elapsed <= p.dim) {
+            stim.a_rd = true;
+            stim.a_slot = second_slot;
+            stim.a_row = elapsed - 1u;
         }
-        tb.cycle(stim, false, "bypassed weight run");
+        tb.cycle(stim, false, "bypassed activation run");
         if (running) {
             elapsed++;
-            if (elapsed >= p.rd_lead) {
-                const unsigned r = elapsed - p.rd_lead;
-                const Row want = tb.tile_row(b1, r);
-                INFO("weight row " << r << " of the second tile, run started at "
+            if (elapsed == p.rd_lead + 2u) {
+                for (unsigned r = 0; r < p.dim; r++) {
+                    const Row want = tb.tile_row(b1, r);
+                    const Row got = tb.w_plane_row(second_slot, r);
+                    INFO("weight row " << r << " of the second tile on its commit "
+                         "cycle, want " << row_str(want, p.dim) << " got "
+                         << row_str(got, p.dim));
+                    REQUIRE(std::equal(want.begin(), want.begin() + p.dim,
+                                       got.begin()));
+                }
+            }
+            if (elapsed >= p.rd_lead + 1u) {
+                const unsigned r = elapsed - p.rd_lead - 1u;
+                const Row want = tb.tile_row(a1, r);
+                INFO("activation row " << r << " of the second tile, committed at "
                      << start_cycle << ", want " << row_str(want, p.dim)
-                     << " got " << row_str(tb.w_rd_data(), p.dim));
-                REQUIRE(tb.w_rd_valid());
+                     << " got " << row_str(tb.a_rd_data(), p.dim));
+                REQUIRE(tb.a_rd_valid());
                 REQUIRE(std::equal(want.begin(), want.begin() + p.dim,
-                                   tb.w_rd_data().begin()));
+                                   tb.a_rd_data().begin()));
             }
         }
         guard++;
     }
     REQUIRE(guard < 64);
-    REQUIRE(elapsed == p.dim + p.rd_lead - 1u);
+    REQUIRE(elapsed == p.dim + p.rd_lead);
 }
 
 // TMEMLD NON-OVERLAP (spec section 4.6.1): an admitted TMEMLD blocks every fill
@@ -1066,12 +1077,11 @@ void scenario_taken_when(const Params& p) {
 // The stream sequencer the unit is built for, emulated.
 //
 // It decides at cycle C off str_ready_next3 — the rd_lead-cycle lookahead — and
-// the tile's weight stream then begins at S = C + rd_lead. The read-out is
-// rd_lead cycles deep, so weight beat r is indexed at S+r-rd_lead (beat 0 at C,
-// the same cycle as the decision, which is exactly why the unit leaves the index
-// port combinational) and activation beat i at S+i-rd_lead+1. `str_take` is
-// asserted at S. Weight streams of consecutive TMMAs run back to back (spec
-// section 4.6.1), which is what makes the pair-slot pressure real.
+// the tile starts at S = C + rd_lead. The read-out is rd_lead cycles deep, so
+// activation beat i is indexed at S+i-rd_lead+1 (beat 0 at C+1) and is on the
+// array port at S+1+i. `str_take` is asserted at S. Activation streams of
+// consecutive TMMAs run back to back (spec section 4.6.1), which is what makes
+// the pair-slot pressure real.
 //
 // It also emulates `start_gap`, the sequencer's report that an op it has taken
 // has not yet started: every take here IS its op's start cycle, so the window is
@@ -1104,9 +1114,7 @@ class StreamDriver {
                     uses_slot_ = c.str_uses_slot;
                     op_ = c.str_cmd.op;
                     if (uses_slot_) {
-                        w_slot_ = c.str_w_slot;
-                        a_slot_ = c.str_a_slot;
-                        w_left_ = p_.dim;
+                        a_slot_ = c.str_slot;
                         a_delay_ = 1;
                         a_left_ = p_.dim;
                         take_in_ = p_.rd_lead;
@@ -1130,11 +1138,6 @@ class StreamDriver {
         Stim stim;
         stim.take = take_armed_ && take_in_ == 0;
         stim.start_gap = stim.take && op_ != Op::TMEMLD;
-        if (w_left_ > 0) {
-            stim.w_rd = true;
-            stim.w_slot = w_slot_;
-            stim.w_row = p_.dim - w_left_;
-        }
         if (a_delay_ == 0 && a_left_ > 0) {
             stim.a_rd = true;
             stim.a_slot = a_slot_;
@@ -1144,7 +1147,6 @@ class StreamDriver {
         tb_->cycle(stim, stall, tag);
         if (stall) return;
 
-        if (stim.w_rd) w_left_--;
         if (a_delay_ > 0) {
             a_delay_--;
         } else if (stim.a_rd) {
@@ -1161,7 +1163,7 @@ class StreamDriver {
     }
 
     bool idle() const {
-        return !take_armed_ && w_left_ == 0 && a_left_ == 0;
+        return !take_armed_ && a_left_ == 0;
     }
     uint64_t takes() const { return takes_; }
     uint64_t streams() const { return streams_; }
@@ -1174,9 +1176,7 @@ class StreamDriver {
     Op op_ = Op::TMMA;
     unsigned take_in_ = 0;
     unsigned cadence_ = 0;
-    unsigned w_slot_ = 0;
     unsigned a_slot_ = 0;
-    unsigned w_left_ = 0;
     unsigned a_delay_ = 0;
     unsigned a_left_ = 0;
     uint64_t takes_ = 0;
@@ -1284,7 +1284,7 @@ void scenario_freeze_twin(const Params& p, uint32_t seed, unsigned ops) {
 
 // A fill read whose DATA-RETURN cycle is frozen: the capture stays pending and
 // writes on the first unfrozen cycle, which is the one thing the freeze relies
-// on the scratchpad side for. The row read out afterwards proves it landed.
+// on the scratchpad side for. The weight plane afterwards proves it landed.
 template <class Dut>
 void scenario_freeze_data_return(const Params& p) {
     Tb<Dut> tb(p, 0xF20E2E00u);
@@ -1317,23 +1317,13 @@ void scenario_freeze_data_return(const Params& p) {
     }
     REQUIRE(guard < 32);
 
-    // The whole tile back out: a capture the freeze dropped shows up here as a
+    // The whole weight tile: a capture the freeze dropped shows up here as a
     // wrong row, not as a stall.
-    const unsigned skew = p.rd_lead - 1u;
-    for (unsigned i = 0; i < p.dim + skew; i++) {
-        Stim stim;
-        if (i < p.dim) {
-            stim.w_rd = true;
-            stim.w_slot = 0;
-            stim.w_row = i;
-        }
-        tb.cycle(stim, false, "post-freeze read-out");
-        if (i < skew) continue;
-        const Row want = tb.tile_row(b_base, i - skew);
-        INFO("weight row " << (i - skew) << " after a frozen data return");
-        REQUIRE(tb.w_rd_valid());
+    for (unsigned r = 0; r < p.dim; r++) {
+        const Row want = tb.tile_row(b_base, r);
+        INFO("weight row " << r << " after a frozen data return");
         REQUIRE(std::equal(want.begin(), want.begin() + p.dim,
-                           tb.w_rd_data().begin()));
+                           tb.w_plane_row(0, r).begin()));
     }
 }
 

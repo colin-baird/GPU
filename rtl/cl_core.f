@@ -17,7 +17,7 @@ prim/prim_ram_sdp_be.sv
 prim/prim_ram_mlab.sv
 prim/prim_mult33_s_p3.sv
 prim/prim_mult18x2_s_p2.sv
-prim/prim_mult8_s_p2.sv
+prim/prim_mult8_s_p3.sv
 common/prio_lowest_oh.sv
 common/pipe_delay.sv
 common/butterfly_net.sv
@@ -72,7 +72,7 @@ core/smem_serial_drain.sv
 core/smem_unit.sv
 core/copy_engine.sv
 core/copy_mem_smem_cluster.sv
-core/tensor_pe.sv
+core/tensor_dpu.sv
 core/tensor_array.sv
 core/tensor_mem.sv
 core/tensor_cmd_fe.sv

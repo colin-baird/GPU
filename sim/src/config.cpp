@@ -99,6 +99,24 @@ void check_banked_port(const SimConfig& c) {
     }
 }
 
+void check_array_in_stage(const SimConfig& c) {
+    if (c.tensor_array_input_stage_depth >= c.tensor_array_dim) {
+        throw std::invalid_argument(
+            "tensor_array_input_stage_depth must be < tensor_array_dim (the weight "
+            "commit must fall inside the pair slot's hold window)");
+    }
+}
+
+void check_tensor_latency(const SimConfig& c) {
+    const uint64_t latency = static_cast<uint64_t>(c.tensor_array_input_stage_depth) +
+                             c.tensor_mac_pipeline_depth + c.tensor_sum_pipeline_depth;
+    if (latency < 3 || latency <= c.tensor_stage_readout_depth) {
+        throw std::invalid_argument(
+            "tensor_array_input_stage_depth + tensor_mac_pipeline_depth + "
+            "tensor_sum_pipeline_depth must be >= 3 and > tensor_stage_readout_depth");
+    }
+}
+
 // The FIFO-occupancy issue gates are the only bound on one warp's outstanding
 // tensor and copy counts, and the scoreboard's per-warp counters are uint8_t.
 void check_tensor_fifo_cap(const SimConfig& c) {
@@ -359,9 +377,11 @@ constexpr ConfigField kFields[] = {
      equals(16, "tensor_array_dim must be 16 in v1")},
     {"tensor_mac_pipeline_depth", &SimConfig::tensor_mac_pipeline_depth, kKeyBoth, at_most(64)},
     {"tensor_array_input_stage_depth", &SimConfig::tensor_array_input_stage_depth, kKeyBoth,
+     at_most(64), check_array_in_stage},
+    {"tensor_sum_pipeline_depth", &SimConfig::tensor_sum_pipeline_depth, kKeyBoth,
      at_most(64)},
     {"tensor_stage_readout_depth", &SimConfig::tensor_stage_readout_depth, kKeyBoth,
-     in_range(1, 64)},
+     in_range(1, 64), check_tensor_latency},
     {"tmem_rmw_pipeline_depth", &SimConfig::tmem_rmw_pipeline_depth, kKeyBoth, at_most(64)},
     {"tmem_rows", &SimConfig::tmem_rows, kKeyBoth, in_range(1, 4096)},
     {"tensor_fifo_depth", &SimConfig::tensor_fifo_depth, kKeyBoth, at_least(1),

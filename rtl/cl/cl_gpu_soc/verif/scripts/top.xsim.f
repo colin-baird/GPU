@@ -38,7 +38,7 @@ ${CL_DIR}/../../prim/prim_ram_sdp_be.sv
 ${CL_DIR}/../../prim/prim_ram_mlab.sv
 ${CL_DIR}/../../prim/prim_mult33_s_p3.sv
 ${CL_DIR}/../../prim/prim_mult18x2_s_p2.sv
-${CL_DIR}/../../prim/prim_mult8_s_p2.sv
+${CL_DIR}/../../prim/prim_mult8_s_p3.sv
 ${CL_DIR}/../../common/prio_lowest_oh.sv
 ${CL_DIR}/../../common/pipe_delay.sv
 ${CL_DIR}/../../common/butterfly_net.sv
@@ -93,7 +93,7 @@ ${CL_DIR}/../../core/smem_serial_drain.sv
 ${CL_DIR}/../../core/smem_unit.sv
 ${CL_DIR}/../../core/copy_engine.sv
 ${CL_DIR}/../../core/copy_mem_smem_cluster.sv
-${CL_DIR}/../../core/tensor_pe.sv
+${CL_DIR}/../../core/tensor_dpu.sv
 ${CL_DIR}/../../core/tensor_array.sv
 ${CL_DIR}/../../core/tensor_mem.sv
 ${CL_DIR}/../../core/tensor_cmd_fe.sv

@@ -106,8 +106,8 @@ module tensor_core_cluster #(
     localparam int ROW_W   = $clog2(DIM);
     localparam int CHUNK_W = DIM * tensor_pkg::TENSOR_ACT_W;
 
-    // ---- §4.7 freeze replica map (`stall`; MSB first, `rows` at bit 0) -----
-    // The array takes the low DIM bits, one per PE row; tensor_stage a TS_STALL_REPL slice (one
+    // ---- §4.7 freeze replica map (`stall`; MSB first, `dpus` at bit 0) -----
+    // The array takes the low DIM bits, one per DPU; tensor_stage a TS_STALL_REPL slice (one
     // per tile store plus control); then cmd_fe, seq, drain, and two for tensor_mem.
     localparam int unsigned TS_STALL_REPL = 2 * SLOTS + 1;
     typedef struct packed {
@@ -116,7 +116,7 @@ module tensor_core_cluster #(
         logic                     seq;
         logic [TS_STALL_REPL-1:0] stage;
         logic                     cmd_fe;
-        logic [DIM-1:0]           rows;
+        logic [DIM-1:0]           dpus;
     } tc_stall_t;
     tc_stall_t stall_map;
     assign stall_map = stall;
@@ -187,21 +187,16 @@ module tensor_core_cluster #(
     logic                    str_valid;
     logic                    str_queued;
     tensor_pkg::tensor_cmd_t str_cmd;
-    logic [SLOT_W-1:0]       str_w_slot;
-    logic [SLOT_W-1:0]       str_a_slot;
+    logic [SLOT_W-1:0]       str_slot;
     logic                    str_ready_next3;
     logic                    str_take;
     logic                    start_gap;
-    logic                    w_rd_en;
-    logic [SLOT_W-1:0]       w_rd_slot;
-    logic [ROW_W-1:0]        w_rd_row;
     logic                    a_rd_en;
     logic [SLOT_W-1:0]       a_rd_slot;
     logic [ROW_W-1:0]        a_rd_row;
-    logic                    w_rd_valid_q;
-    logic [CHUNK_W-1:0]      w_rd_data_q;
     logic                    a_rd_valid_q;
     logic [CHUNK_W-1:0]      a_rd_data_q;
+    logic [SLOTS*DIM*CHUNK_W-1:0] w_plane_q;
     logic                    burst_data_valid_q;
     logic [HOLD_W-1:0]       burst_hold_q;
 
@@ -220,8 +215,7 @@ module tensor_core_cluster #(
         .str_valid         (str_valid),
         .str_queued        (str_queued),
         .str_cmd           (str_cmd),
-        .str_w_slot        (str_w_slot),
-        .str_a_slot        (str_a_slot),
+        .str_slot          (str_slot),
         // PINCONNECTEMPTY waiver: the sequencer schedules on str_ready_next3 (residency
         // TENSOR_RD_LEAD cycles early) and reads the op class off str_cmd.
         /* verilator lint_off PINCONNECTEMPTY */
@@ -229,16 +223,12 @@ module tensor_core_cluster #(
         .str_ready         (),
         /* verilator lint_on PINCONNECTEMPTY */
         .str_ready_next3   (str_ready_next3),
-        .w_rd_en           (w_rd_en),
-        .w_rd_slot         (w_rd_slot),
-        .w_rd_row          (w_rd_row),
         .a_rd_en           (a_rd_en),
         .a_rd_slot         (a_rd_slot),
         .a_rd_row          (a_rd_row),
-        .w_rd_valid_q      (w_rd_valid_q),
-        .w_rd_data_q       (w_rd_data_q),
         .a_rd_valid_q      (a_rd_valid_q),
         .a_rd_data_q       (a_rd_data_q),
+        .w_plane_q         (w_plane_q),
         .smem_rd_en        (smem_rd_en),
         .smem_rd_addr      (smem_rd_addr),
         .smem_rd_data_q    (smem_rd_data_q),
@@ -255,10 +245,9 @@ module tensor_core_cluster #(
     );
 
     // ---- stream sequencer --------------------------------------------------
-    logic                   w_row_valid_q;
-    logic [CHUNK_W-1:0]     w_row_data_q;
     logic                   a_row_valid_q;
     logic [CHUNK_W-1:0]     a_row_data_q;
+    logic [SLOT_W-1:0]      a_row_slot_q;
     logic                   desc_valid_q;
     tensor_pkg::tensor_op_e desc_op_q;
     logic [tensor_pkg::TMEM_ROW_W-1:0] desc_row_q;
@@ -274,24 +263,17 @@ module tensor_core_cluster #(
         .str_valid      (str_valid),
         .str_queued     (str_queued),
         .str_cmd        (str_cmd),
-        .str_w_slot     (str_w_slot),
-        .str_a_slot     (str_a_slot),
+        .str_slot       (str_slot),
         .str_ready_next3(str_ready_next3),
         .smem_owned_q   (smem_owned_q),
-        .w_rd_valid_q   (w_rd_valid_q),
-        .w_rd_data_q    (w_rd_data_q),
         .a_rd_valid_q   (a_rd_valid_q),
         .a_rd_data_q    (a_rd_data_q),
-        .w_rd_en        (w_rd_en),
-        .w_rd_slot      (w_rd_slot),
-        .w_rd_row       (w_rd_row),
         .a_rd_en        (a_rd_en),
         .a_rd_slot      (a_rd_slot),
         .a_rd_row       (a_rd_row),
-        .w_row_valid_q  (w_row_valid_q),
-        .w_row_data_q   (w_row_data_q),
         .a_row_valid_q  (a_row_valid_q),
         .a_row_data_q   (a_row_data_q),
+        .a_row_slot_q   (a_row_slot_q),
         .desc_valid_q   (desc_valid_q),
         .desc_op_q      (desc_op_q),
         // PINCONNECTEMPTY waiver: the retiring op's warp is read off tensor_cmd_fe's in-flight
@@ -339,16 +321,18 @@ module tensor_core_cluster #(
         .stall               (stall_map.drain)
     );
 
-    // ---- systolic array ----------------------------------------------------
+    // ---- tensor array ------------------------------------------------------
     logic [tensor_pkg::TENSOR_ARRAY_OUT_ROW_BITS-1:0] out_row_data_q;
 
-    tensor_array u_array (
+    tensor_array #(
+        .SLOTS(SLOTS)
+    ) u_array (
         .clk            (clk),
         .rst_n          (rst_n),
-        .w_row_valid_q  (w_row_valid_q),
-        .w_row_data_q   (w_row_data_q),
         .a_row_valid_q  (a_row_valid_q),
         .a_row_data_q   (a_row_data_q),
+        .a_row_slot_q   (a_row_slot_q),
+        .w_plane_q      (w_plane_q),
         // PINCONNECTEMPTY waiver: tensor_drain's walk addresses TMEM instead (invariant 1;
         // design note, "The drain, not the array, addresses TMEM").
         /* verilator lint_off PINCONNECTEMPTY */
@@ -357,7 +341,7 @@ module tensor_core_cluster #(
         .out_row_last_q (),
         /* verilator lint_on PINCONNECTEMPTY */
         .out_row_data_q (out_row_data_q),
-        .stall          (stall_map.rows)
+        .stall          (stall_map.dpus)
     );
 
     // ---- array exit: PSUM_W lanes -> INT32 ---------------------------------

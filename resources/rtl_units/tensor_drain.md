@@ -85,13 +85,16 @@ Named properties are in `rtl/formal/tensor_drain_sva.sv`.
    (unfolded) sweep parity, clamp-blind. Checked by `p_parity_leads_drive`,
    `p_parity_of_true_row`, `p_parity_of_base_row`, `p_parity_covers_folded`.
 4. **One queue, one cursor.** Descriptors leave the queue at their consumption point: a
-   TMMA's at `pre_start` (P_tmma + L - 1), a move's at its C. These points are already in
-   descriptor order and never coincide. A move ahead of a TMMA is consumed by P_tmma + 2
-   at the latest, because the TMMA starts no earlier than the move's C. A move behind it
-   is consumed no earlier than P_tmma + `TENSOR_TMMA_LAT`, because it starts no earlier
-   than the TMMA's completion. The move side is checked by `p_ovw_payload` against a
-   shadow move queue; the TMMA side (each walk takes its own descriptor's row) by the
-   reference-model scenarios of `rtl/tb/tensor_drain/tb_tensor_drain.cpp`.
+   TMMA's at `pre_start` (P_tmma + L - 1), a move's at its C. These points are in
+   descriptor order and never coincide while L > `TENSOR_RD_LEAD`. A move ahead of a TMMA
+   is consumed by P_tmma + `TENSOR_RD_LEAD` - 1 (the TMMA's S) at the latest, because the
+   TMMA starts no earlier than the move's C; a `TMEMZ` committed with the full lead
+   reaches exactly that. A move behind it is consumed no earlier than
+   P_tmma + `TENSOR_TMMA_LAT`, because it starts no earlier than the TMMA's completion.
+   The latency bound is checked at elaboration by `g_lat_guard` (which also needs
+   `LEAD_D` ≥ 2); the move side by `p_ovw_payload` against a shadow move queue; the TMMA
+   side (each walk takes its own descriptor's row) by the reference-model scenarios of
+   `rtl/tb/tensor_drain/tb_tensor_drain.cpp`.
 5. **The r = 0 bypass is exactly the empty-queue case.** A `TMEMZ` that commits with
    r = 0 reaches its chain point on its own descriptor cycle (P = C), before a registered
    FIFO head could show it, so it is served straight off the descriptor and never pushed.
@@ -107,7 +110,7 @@ Named properties are in `rtl/formal/tensor_drain_sva.sv`.
    A TMMA behind a move starts no earlier than the move's C and presents its first
    accumulate write at its own S + 1 + L + R, long after the move's C + 1. Unchecked here.
 8. **`DESC_DEPTH` ≥ 4.** A TMMA holds an entry for L-1 cycles and TMMAs are at least DIM
-   apart, so at most ceil(L/DIM) = 3 coexist. A `TMEMZ` holds its entry for r cycles and a
+   apart, so at most ceil(L/DIM) = 1 coexists at the shipped constants. A `TMEMZ` holds its entry for r cycles and a
    `TMEMLD` for B - 1. A TMMA ahead of a move is consumed before the move is published, but
    `TMEMZ`s at r = `TENSOR_RD_LEAD` can commit on consecutive cycles (`comp_cnt_q` holds
    across a `TMEMZ` commit), so up to `TENSOR_RD_LEAD` moves can be queued together. At

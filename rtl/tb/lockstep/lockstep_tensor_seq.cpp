@@ -23,9 +23,9 @@
 // THE READ-OUT ECHO IS PART OF THE STIMULUS. tensor_stage answers an index
 // driven at X on its port during X + TENSOR_RD_LEAD, and this unit wires that
 // port straight through to the array. The generator plays tensor_stage's part:
-// a two-deep pipe of the DUT's own index port, returning a slot/row-keyed byte
-// pattern, so the array-facing streams are compared against what was asked for
-// rather than against a constant.
+// an RD_LEAD-deep pipe of the DUT's own index port, returning a slot/row-keyed
+// byte pattern, so the array-facing stream and its slot are compared against
+// what was asked for rather than against a constant.
 //
 // What this pins that tb_tensor_seq.cpp does not:
 //   * OP MIXES and RESIDENCY PROFILES the directed scenarios do not reach:
@@ -76,8 +76,7 @@ using tensor_seq_tb::Row;
 // becomes the admitted head, and how many cycles after that its operands land.
 struct Arrival {
     Cmd cmd;
-    unsigned w_slot = 0;
-    unsigned a_slot = 0;
+    unsigned slot = 0;
     unsigned head_gap = 0;      // idle cycles between the previous take and this
     unsigned ready_delay = 0;   // cycles from head visibility to residency
 };
@@ -135,8 +134,7 @@ std::vector<Arrival> generate_arrivals(const Scenario& scenario,
         // Bank-row aligned operand bases, spec section 4.6.1's operand rule.
         arrival.cmd.a_base = static_cast<unsigned>((i * 0x100u) & 0x7F80u);
         arrival.cmd.b_base = static_cast<unsigned>((i * 0x180u) & 0x7F80u);
-        arrival.w_slot = static_cast<unsigned>(i % p.slots);
-        arrival.a_slot = static_cast<unsigned>((i / 2u) % p.slots);
+        arrival.slot = static_cast<unsigned>((i / 2u) % p.slots);
         arrival.head_gap =
             scenario.max_head_gap == 0
                 ? 0u
@@ -188,31 +186,25 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
     uint64_t last_run_end = 0;
 
     Harness::Config config;
-    config.combinational_names = {"str_take",      "w_rd_en",  "w_rd_slot",
-                                  "w_rd_row",      "a_rd_en",  "a_rd_slot",
-                                  "a_rd_row",      "w_row_valid_q",
-                                  "w_row_data_q",  "a_row_valid_q",
-                                  "a_row_data_q"};
+    config.combinational_names = {"str_take",      "a_rd_en",       "a_rd_slot",
+                                  "a_rd_row",      "a_row_valid_q", "a_row_data_q",
+                                  "a_row_slot_q"};
     config.registered_names = {"desc_valid_q", "desc_op_q",  "desc_warp_q",
                                "desc_row_q",   "desc_hi_q",  "desc_done_q"};
     // Every outgoing PULSE folds the global freeze (module header, FREEZE), so
     // the group's frozen value is declared rather than predicted. The index
-    // legs mean nothing without their enable, and the array-facing streams are
-    // this unit's INPUT read-port returns wired straight through -- a wire has
+    // legs mean nothing without their enable, and the array-facing stream is
+    // this unit's INPUT read-port return wired straight through -- a wire has
     // no freeze behavior of its own, and the pass-through is compared on every
     // accepted cycle instead.
     config.frozen_combinational = {
         SignalValue::flag(false),   // str_take
-        SignalValue::flag(false),   // w_rd_en
-        SignalValue::dont_care(),   // w_rd_slot
-        SignalValue::dont_care(),   // w_rd_row
         SignalValue::flag(false),   // a_rd_en
         SignalValue::dont_care(),   // a_rd_slot
         SignalValue::dont_care(),   // a_rd_row
-        SignalValue::dont_care(),   // w_row_valid_q
-        SignalValue::dont_care(),   // w_row_data_q
         SignalValue::dont_care(),   // a_row_valid_q
-        SignalValue::dont_care()};  // a_row_data_q
+        SignalValue::dont_care(),   // a_row_data_q
+        SignalValue::dont_care()};  // a_row_slot_q
     config.seed = seed;
     config.mutation = mutation;
 
@@ -230,8 +222,7 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
             const Arrival& arrival = arrivals[next_op];
             in.str_valid = true;
             in.str_cmd = arrival.cmd;
-            in.str_w_slot = arrival.w_slot;
-            in.str_a_slot = arrival.a_slot;
+            in.str_slot = arrival.slot;
             // Residency never retracts once declared, and a move reads no
             // staging slot at all.
             in.str_ready_next3 = arrival.cmd.op != Op::TMMA || logical >= ready_at;
@@ -244,7 +235,7 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
         }
         // Freezes are worth most where a commit, a run and a completion are all
         // live at once.
-        if (in.str_valid || in.w_rd_valid) stalls.mark_event();
+        if (in.str_valid || in.a_rd_valid) stalls.mark_event();
         return in;
     };
 
@@ -252,51 +243,43 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
         dut.str_valid = in.str_valid ? 1 : 0;
         dut.str_queued = in.str_valid ? 1 : 0;   // no admit-queue bypass in this harness
         dut.str_cmd = in.str_cmd.packed();
-        dut.str_w_slot = static_cast<uint8_t>(in.str_w_slot);
-        dut.str_a_slot = static_cast<uint8_t>(in.str_a_slot);
+        dut.str_slot = static_cast<uint8_t>(in.str_slot);
         dut.str_ready_next3 = in.str_ready_next3 ? 1 : 0;
         dut.smem_owned_q = in.smem_owned ? 1 : 0;
-        dut.w_rd_valid_q = in.w_rd_valid ? 1 : 0;
         dut.a_rd_valid_q = in.a_rd_valid ? 1 : 0;
-        tensor_seq_tb::pack_row(dut.w_rd_data_q, in.w_rd_data, p.dim);
         tensor_seq_tb::pack_row(dut.a_rd_data_q, in.a_rd_data, p.dim);
     };
 
     callbacks.reference = [&](const Inputs& in, Sample& comb, Sample& expect) {
         const Comb c = reference.comb(in, /*stall=*/false);
         comb[0] = SignalValue::flag(c.str_take);
-        comb[1] = SignalValue::flag(c.w_rd_en);
-        comb[2] = c.w_rd_en ? SignalValue::scalar(c.w_rd_slot)
-                            : SignalValue::dont_care();
-        comb[3] = c.w_rd_en ? SignalValue::scalar(c.w_rd_row)
-                            : SignalValue::dont_care();
-        comb[4] = SignalValue::flag(c.a_rd_en);
+        comb[1] = SignalValue::flag(c.a_rd_en);
         // The activation slot register carries no reset: it means nothing until
         // the first commit has loaded it.
-        comb[5] = (c.a_rd_en && reference.a_slot_known())
+        comb[2] = (c.a_rd_en && reference.a_slot_known())
                       ? SignalValue::scalar(c.a_rd_slot)
                       : SignalValue::dont_care();
-        comb[6] = c.a_rd_en ? SignalValue::scalar(c.a_rd_row)
+        comb[3] = c.a_rd_en ? SignalValue::scalar(c.a_rd_row)
                             : SignalValue::dont_care();
-        comb[7] = SignalValue::flag(c.w_row_valid);
-        comb[8] = c.w_row_valid
-                      ? SignalValue::words32(c.w_row_data.data(), p.dim)
+        comb[4] = SignalValue::flag(c.a_row_valid);
+        comb[5] = c.a_row_valid
+                      ? SignalValue::words32(c.a_row_data.data(), p.dim)
                       : SignalValue::dont_care();
-        comb[9] = SignalValue::flag(c.a_row_valid);
-        comb[10] = c.a_row_valid
-                       ? SignalValue::words32(c.a_row_data.data(), p.dim)
-                       : SignalValue::dont_care();
+        // Each beat carries the slot of the index it answers.
+        comb[6] = c.a_row_valid ? SignalValue::scalar(echo.returning_slot())
+                                : SignalValue::dont_care();
 
         // ---- coverage, off the reference's own schedule decision ----------
-        if (c.tmma_commit) {
-            ++result.tmma_starts;
-            if (have_run_end && last_run_end + 1 == logical_now) {
-                ++result.back_to_back;
-            }
-        }
-        if (c.w_rd_en && c.w_rd_row + 1 == p.dim) {
+        // Back to back, the next commit lands on the previous run's last index.
+        if (c.a_rd_en && c.a_rd_row + 1 == p.dim) {
             have_run_end = true;
             last_run_end = logical_now;
+        }
+        if (c.tmma_commit) {
+            ++result.tmma_starts;
+            if (have_run_end && last_run_end == logical_now) {
+                ++result.back_to_back;
+            }
         }
         if (c.move_commit) {
             if (in.str_cmd.op == Op::TMEMZ) ++result.tmemz_starts;
@@ -348,32 +331,22 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
     };
 
     callbacks.sample_combinational = [&](const Vtensor_seq& dut, Sample& got) {
-        const bool w_en = dut.w_rd_en != 0;
         const bool a_en = dut.a_rd_en != 0;
         got[0] = SignalValue::flag(dut.str_take != 0);
-        got[1] = SignalValue::flag(w_en);
-        got[2] = w_en ? SignalValue::scalar(dut.w_rd_slot)
-                      : SignalValue::dont_care();
-        got[3] = w_en ? SignalValue::scalar(dut.w_rd_row)
-                      : SignalValue::dont_care();
-        got[4] = SignalValue::flag(a_en);
-        got[5] = (a_en && reference.a_slot_known())
+        got[1] = SignalValue::flag(a_en);
+        got[2] = (a_en && reference.a_slot_known())
                      ? SignalValue::scalar(dut.a_rd_slot)
                      : SignalValue::dont_care();
-        got[6] = a_en ? SignalValue::scalar(dut.a_rd_row)
+        got[3] = a_en ? SignalValue::scalar(dut.a_rd_row)
                       : SignalValue::dont_care();
-        const bool w_valid = dut.w_row_valid_q != 0;
         const bool a_valid = dut.a_row_valid_q != 0;
-        got[7] = SignalValue::flag(w_valid);
-        got[8] = w_valid ? SignalValue::words32(
-                               tensor_seq_tb::unpack_row(dut.w_row_data_q,
+        got[4] = SignalValue::flag(a_valid);
+        got[5] = a_valid ? SignalValue::words32(
+                               tensor_seq_tb::unpack_row(dut.a_row_data_q,
                                                          p.dim).data(), p.dim)
                          : SignalValue::dont_care();
-        got[9] = SignalValue::flag(a_valid);
-        got[10] = a_valid ? SignalValue::words32(
-                                tensor_seq_tb::unpack_row(dut.a_row_data_q,
-                                                          p.dim).data(), p.dim)
-                          : SignalValue::dont_care();
+        got[6] = a_valid ? SignalValue::scalar(dut.a_row_slot_q)
+                         : SignalValue::dont_care();
     };
 
     callbacks.sample_registered = [&](const Vtensor_seq& dut, Sample& got) {
@@ -391,7 +364,7 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
     };
 
     callbacks.active = [](const Inputs& in) {
-        return in.str_valid || in.w_rd_valid || in.a_rd_valid;
+        return in.str_valid || in.a_rd_valid;
     };
 
     // Long enough that a run of TMMAs at the tile cadence and the move bubbles

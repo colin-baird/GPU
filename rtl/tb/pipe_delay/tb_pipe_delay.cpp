@@ -1,8 +1,8 @@
 // Directed/random TB for the pipe_delay common module at WIDTH=8 DEPTH=4
 // (set via -G at verilate time). Reference = its documented contract: q
 // reproduces d after DEPTH accepted (en-high) cycles; en-low cycles freeze
-// the line. DEPTH=0 passthrough is exercised in-system by tensor_array's
-// skew/de-skew instances.
+// the line. The DEPTH=0 passthrough branch has no instance in the tree and
+// is not covered here.
 #include "catch.hpp"
 
 #include "Vpipe_delay.h"

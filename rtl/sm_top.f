@@ -13,8 +13,8 @@
 # arrays and TMEM's slices; prim_ram_sdp_be is the L1 data array's byte-enabled
 # banks; prim_ram_mlab is the reconvergence stacks, the MSHR file, the write
 # queue and the scratchpad's SIMT decoupling FIFO ring; prim_mult33_s_p3 /
-# prim_mult18x2_s_p2 / prim_mult8_s_p2 are the multiply unit's, the SFU's and
-# the systolic array's DSP paths.
+# prim_mult18x2_s_p2 / prim_mult8_s_p3 are the multiply unit's, the SFU's and
+# the tensor array's dot-product units' DSP paths.
 core/dispatch_pkg.sv
 core/issue_pkg.sv
 core/lsu_pkg.sv
@@ -26,7 +26,7 @@ prim/prim_ram_sdp_be.sv
 prim/prim_ram_mlab.sv
 prim/prim_mult33_s_p3.sv
 prim/prim_mult18x2_s_p2.sv
-prim/prim_mult8_s_p2.sv
+prim/prim_mult8_s_p3.sv
 common/prio_lowest_oh.sv
 common/pipe_delay.sv
 common/butterfly_net.sv
@@ -78,7 +78,7 @@ core/smem_serial_drain.sv
 core/smem_unit.sv
 core/copy_engine.sv
 core/copy_mem_smem_cluster.sv
-core/tensor_pe.sv
+core/tensor_dpu.sv
 core/tensor_array.sv
 core/tensor_mem.sv
 core/tensor_cmd_fe.sv

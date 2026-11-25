@@ -16,8 +16,8 @@ package tensor_pkg;
     localparam int TENSOR_ROW_BITS     = TENSOR_ARRAY_DIM * TENSOR_ACT_W;  // 128
     localparam int TENSOR_OUT_ROW_BITS = TENSOR_ARRAY_DIM * TENSOR_ACC_W;  // 512
 
-    // In-array partial-sum width. The array emits the raw tile product (the cross-tile += is
-    // TMEM's read-modify-write, spec §2.2 / §7.1), so every grid value is a sum of at most DIM
+    // In-array sum width. The array emits the raw tile product (the cross-tile += is TMEM's
+    // read-modify-write, spec §2.2 / §7.1), so every output lane is a sum of at most DIM
     // signed INT8 products: |sum| <= DIM * 2^14 = 2^18 (an all-(-128) column), which signed
     // 2*ACT_W + $clog2(DIM) bits hold and signed 19 bits do not. The array's exit
     // sign-extends to TENSOR_ACC_W (tensor_core_cluster acc_data), so the narrowing is exact.
@@ -40,19 +40,20 @@ package tensor_pkg;
     localparam int TMEM_RMW_PIPE      = 3;
 
     // ---- schedule constants (spec §4.6.1) ----
-    // MAC pipe depth (SimConfig::tensor_mac_pipeline_depth): prim_mult8_s_p2's two stages
-    // plus tensor_pe's prod_r_q.
+    // MAC pipe depth (SimConfig::tensor_mac_pipeline_depth): prim_mult8_s_p3's operand,
+    // multiply and product registers.
     localparam int TENSOR_MAC_PIPE      = 3;
-    // Array input stage (SimConfig::tensor_array_input_stage_depth): one flop on the weight and
-    // activation buses at tensor_array's edge; a placement term, not an architectural one.
+    // Array input stage (SimConfig::tensor_array_input_stage_depth): tensor_array's edge flops.
     localparam int TENSOR_ARRAY_IN_STAGE = 1;
-    // L, the in-array latency at the array port: the input stage, DIM column hops, DIM row
-    // hops and the MAC pipe once. Activation row i presented at a_start + i exits L later.
-    localparam int TENSOR_ARRAY_LAT = 2 * TENSOR_ARRAY_DIM + TENSOR_MAC_PIPE
-                                    + TENSOR_ARRAY_IN_STAGE;
-    // TMMA weight-stream start S to its last accumulated row write presented: with
-    // a_start = S + 1 and row DIM-1, (S + DIM) + L + TMEM_RMW_PIPE
-    // (TensorUnit::tmma_completion_offset()).
+    // Adder-tree ranks per dot-product unit, output register included
+    // (SimConfig::tensor_sum_pipeline_depth); tensor_dpu places them.
+    localparam int TENSOR_SUM_PIPE      = 2;
+    // L, the in-array latency at the array port: activation row i presented at a_start + i
+    // is on the output flops L cycles later.
+    localparam int TENSOR_ARRAY_LAT = TENSOR_ARRAY_IN_STAGE + TENSOR_MAC_PIPE
+                                    + TENSOR_SUM_PIPE;
+    // TMMA start S to its last accumulated row write presented: with a_start = S + 1 and row
+    // DIM-1, (S + DIM) + L + TMEM_RMW_PIPE (TensorUnit::tmma_completion_offset()).
     localparam int TENSOR_TMMA_LAT  = TENSOR_ARRAY_DIM + TENSOR_ARRAY_LAT
                                     + TMEM_RMW_PIPE;
     // Chain-point offset of a TMEMZ: execute at S, chain point S+1, row write presented and op

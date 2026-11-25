@@ -2,13 +2,14 @@
 // (ladder rung L3, rtl/CLAUDE.md).
 //
 // Reference: a CYCLE-STEPPED restatement of the unit's documented boundary
-// contract -- weight runs of exactly array_dim beats, an activation run
-// starting exactly one cycle after its weight run's first beat, an output row
-// committed exactly 2*array_dim + mac_pipeline_depth cycles after its
-// activation row entered, and every register held across a frozen cycle. It is
-// a state machine (beat counters, a tile pairing queue, a validity shift
-// register), not a schedule table, which is what makes it a second
-// implementation of the contract rather than a second copy of the stimulus.
+// contract -- activation runs of exactly array_dim beats carrying their tile's
+// pair slot, the slot's weight plane read on the run's weight-commit cycle
+// alone (IN_STAGE cycles after row 0's beat), an output row committed exactly
+// TENSOR_ARRAY_LAT cycles after its activation row entered, and every register
+// held across a frozen cycle. It is a state machine (a beat counter, a commit
+// countdown, a validity shift register), not a schedule table, which is what
+// makes it a second implementation of the contract rather than a second copy of
+// the stimulus.
 // Tile VALUES come from the sim oracle execute_tmma_tile() over operands the
 // seeded address-keyed generator supplies, exactly as the L2 replay does.
 //
@@ -18,10 +19,11 @@
 // flat 30% per-cycle freeze; neither run puts a multi-cycle freeze on a
 // randomly jittered schedule, and nothing there aims a freeze AT a schedule
 // event. Here every jitter profile is crossed with every stall profile,
-// including bursts long enough to straddle the whole MAC pipeline, and the
-// stall storm is told which cycles are schedule events (weight-run start,
-// activation-run start, run end, first and last output row of a tile) so those
-// coincidences are covered by construction instead of by luck.
+// including bursts long enough to straddle the whole array pipeline, and the
+// stall storm is told which cycles are schedule events (run start, weight
+// commit, run end, first and last output row of a tile) so those coincidences
+// are covered by construction instead of by luck. The weight planes change on
+// the cycle after each commit, so a read on any other cycle sees another tile.
 #include "Vtensor_array.h"
 #include "verilated.h"
 
@@ -37,7 +39,6 @@
 
 #include <array>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -48,8 +49,8 @@
 #include <unordered_set>
 #include <vector>
 
-// tensor_array takes the §4.7 freeze as one replica per PE row; every replica
-// carries the same level, and all of them must be driven.
+// tensor_array takes the §4.7 freeze as one replica per dot-product unit; every
+// replica carries the same level, and all of them must be driven.
 template <>
 struct rtl_replay::StallReplicas<Vtensor_array> {
     static constexpr int kBits = rtl_replay::kTensorArrayStallReplicas;
@@ -62,20 +63,23 @@ using rtl_replay::Tile32;
 using rtl_replay::Tile8;
 
 constexpr int DIM = static_cast<int>(gpu_sim::TENSOR_ARRAY_DIM);
-// tensor_pe.sv's 3-stage MAC pipeline and the beat-bus input register at the
-// array's own edge; LAT is activation-row entry AT THE PORT to output-row
-// commit (tensor_array.sv's header).
-constexpr int MAC_PIPE = 3;
+// tensor_pkg's input stage, MAC pipe (prim_mult8_s_p3) and adder-tree ranks;
+// LAT is activation-row entry AT THE PORT to output-row commit
+// (tensor_array.sv's header).
 constexpr int IN_STAGE = 1;
-constexpr int LAT = 2 * DIM + MAC_PIPE + IN_STAGE;
+constexpr int MAC_PIPE = 3;
+constexpr int SUM_PIPE = 2;
+constexpr int LAT = IN_STAGE + MAC_PIPE + SUM_PIPE;
+// tensor_pkg::TENSOR_STAGE_PAIR_SLOTS, the built DUT's SLOTS.
+constexpr int SLOTS = 2;
 
 using Row8 = std::array<int8_t, gpu_sim::TENSOR_ARRAY_DIM>;
 
 struct ArrayInputs {
-    bool w_valid = false;
-    Row8 w_row{};
     bool a_valid = false;
     Row8 a_row{};
+    int a_slot = 0;
+    std::array<Tile8, SLOTS> planes{};
 };
 
 // ---------------------------------------------------------------------------
@@ -94,42 +98,26 @@ public:
     Output step(const ArrayInputs& in) {
         Slot entry;
 
-        if (in.w_valid) {
-            if (w_count_ == 0) {
-                w_tile_ = next_tile_++;
-                weights_[w_tile_] = Tile8{};
-                unpaired_.push_back(w_tile_);
-            }
-            weights_[w_tile_][w_count_] = in.w_row;
-            w_count_ = (w_count_ + 1) % DIM;
+        // The weight commit: IN_STAGE cycles after row 0's beat, the run's
+        // slot's plane is captured whole. It is read on no other cycle.
+        if (commit_in_ > 0 && --commit_in_ == 0) {
+            weights_[a_tile_] = in.planes[commit_slot_];
         }
 
         if (in.a_valid) {
             if (a_count_ == 0) {
-                // An activation run starts exactly one cycle after its weight
-                // run's first beat, so it pairs with the oldest weight run not
-                // yet claimed. A run with nothing to pair with is a stimulus
-                // that the unit's driver contract forbids.
-                if (unpaired_.empty()) {
-                    throw std::logic_error(
-                        "tensor_array reference: an activation run started with "
-                        "no unpaired weight run -- illegal stimulus");
-                }
-                a_tile_ = unpaired_.front();
-                unpaired_.pop_front();
+                a_tile_ = next_tile_++;
+                commit_slot_ = in.a_slot;
+                commit_in_ = IN_STAGE;
+            } else if (in.a_slot != commit_slot_) {
+                throw std::logic_error(
+                    "tensor_array reference: a_row_slot_q changed inside a run "
+                    "-- illegal stimulus");
             }
-            activations_[a_count_] = in.a_row;
+            activations_[a_tile_][a_count_] = in.a_row;
             entry.valid = true;
             entry.tile = a_tile_;
             entry.row = a_count_;
-            if (a_count_ == DIM - 1) {
-                // The tile is complete a full 19 cycles before its first output
-                // row is due, which is what lets the oracle be consulted here
-                // rather than at commit.
-                products_[a_tile_] =
-                    gpu_sim::execute_tmma_tile(activations_, weights_[a_tile_]);
-                weights_.erase(a_tile_);
-            }
             a_count_ = (a_count_ + 1) % DIM;
         }
 
@@ -141,18 +129,24 @@ public:
         Output out;
         const Slot& committed = pipe_[LAT - 1];
         if (committed.valid) {
-            const auto product = products_.find(committed.tile);
-            if (product == products_.end()) {
+            // Row i's output is due L cycles after its beat, before the tile's
+            // later rows have arrived, so the oracle runs per row over the rows
+            // seen so far (rows are independent) and the committed weights.
+            const auto weights = weights_.find(committed.tile);
+            if (weights == weights_.end()) {
                 throw std::logic_error(
                     "tensor_array reference: an output row committed for a tile "
-                    "whose operands never completed");
+                    "whose weights were never committed");
             }
+            const Tile32 product = gpu_sim::execute_tmma_tile(
+                activations_[committed.tile], weights->second);
             out.valid = true;
             out.idx = committed.row;
             out.last = committed.row == DIM - 1;
-            out.data = product->second[committed.row];
+            out.data = product[committed.row];
             if (out.last) {
-                products_.erase(product);
+                weights_.erase(weights);
+                activations_.erase(committed.tile);
             }
         }
         return out;
@@ -165,20 +159,35 @@ private:
         uint32_t row = 0;
     };
 
-    uint32_t w_count_ = 0;
     uint32_t a_count_ = 0;
     uint64_t next_tile_ = 0;
-    uint64_t w_tile_ = 0;
     uint64_t a_tile_ = 0;
-    std::deque<uint64_t> unpaired_;
+    int commit_slot_ = 0;
+    int commit_in_ = 0;
     std::unordered_map<uint64_t, Tile8> weights_;
-    std::unordered_map<uint64_t, Tile32> products_;
-    Tile8 activations_{};
+    std::unordered_map<uint64_t, Tile8> activations_;
     std::array<Slot, LAT> pipe_{};
 };
 
 // ---------------------------------------------------------------------------
 // Port wiring.
+template <class Port>
+void pack_planes(const std::array<Tile8, SLOTS>& planes, Port& port) {
+    for (int s = 0; s < SLOTS; s++) {
+        for (int k = 0; k < DIM; k++) {
+            for (int w = 0; w < 4; w++) {
+                uint32_t word = 0;
+                for (int b = 0; b < 4; b++) {
+                    word |= static_cast<uint32_t>(
+                                static_cast<uint8_t>(planes[s][k][w * 4 + b]))
+                            << (8 * b);
+                }
+                port[(s * DIM + k) * 4 + w] = word;
+            }
+        }
+    }
+}
+
 void pack_row(const Row8& row, VlWide<4>& port) {
     for (int w = 0; w < 4; w++) {
         uint32_t word = 0;
@@ -207,7 +216,8 @@ std::vector<Scenario> build_scenarios(size_t tiles) {
         uint32_t max_jitter;
     };
     // Abutting is the array's steady state; the jittered profiles re-anchor
-    // each tile's timing and open gaps the double buffer has to survive idle.
+    // each tile's timing and open gaps the stationary weights have to survive
+    // idle.
     const Jitter jitters[] = {{"abut", 1.0, 0},
                               {"light-jitter", 0.7, 6},
                               {"heavy-jitter", 0.25, 40}};
@@ -223,8 +233,8 @@ std::vector<Scenario> build_scenarios(size_t tiles) {
         // Dense enough that a tile's 16-beat run is routinely spread over 25+
         // real cycles.
         {"dense-stall", StallStormConfig{0.40, 0.75, 1, 4}, true},
-        // Bursts longer than the MAC pipeline: a single freeze straddles the
-        // skew triangle, the PE grid, and the de-skew triangle at once.
+        // Bursts longer than the array pipeline: a single freeze straddles the
+        // input stage, the multipliers and the adder trees at once.
         {"burst-stall", StallStormConfig{0.04, 0.90, 5, 12}, true}};
 
     std::vector<Scenario> scenarios;
@@ -255,10 +265,10 @@ struct ScenarioResult {
 
 ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
                             Mutation mutation) {
-    // The array's stream contract: consecutive weight runs may abut but never
-    // overlap, so an arrival starts no sooner than array_dim cycles after its
-    // predecessor. That rule IS the legality model -- the storm cannot emit a
-    // schedule that violates it.
+    // The array's stream contract: consecutive activation runs may abut but
+    // never overlap, so an arrival starts no sooner than array_dim cycles after
+    // its predecessor. That rule IS the legality model -- the storm cannot emit
+    // a schedule that violates it.
     ArrivalStorm storm(scenario.arrivals,
                        [](const Arrival* previous, ArrivalKind) -> uint64_t {
                            return previous == nullptr
@@ -268,24 +278,37 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
                        seed ^ 0x51A2C0DEu);
     const std::vector<Arrival> arrivals = storm.generate(scenario.tiles);
 
+    // An arrival at S puts its activation beats on [S+1, S+DIM] and its slot's
+    // plane is read at S+1+IN_STAGE. Slots go round-robin; a slot's plane holds
+    // the tile from the cycle after the slot's previous commit through this
+    // tile's commit.
     std::map<uint64_t, ArrayInputs> beats;
     std::unordered_set<uint64_t> events;
+    struct PlaneSpan {
+        uint64_t from;
+        uint64_t to;
+        Tile8 tile;
+    };
+    std::vector<PlaneSpan> spans[SLOTS];
+    uint64_t next_from[SLOTS] = {};
+    int next_slot = 0;
     for (const Arrival& arrival : arrivals) {
         const Tile8 a = rtl_replay::generated_tile(seed, arrival.a_base);
         const Tile8 b = rtl_replay::generated_tile(seed, arrival.b_base);
-        for (int k = 0; k < DIM; k++) {
-            ArrayInputs& beat = beats[arrival.start_cycle + k];
-            beat.w_valid = true;
-            beat.w_row = b[k];
-        }
+        const int slot = next_slot;
+        next_slot = (next_slot + 1) % SLOTS;
         for (int i = 0; i < DIM; i++) {
             ArrayInputs& beat = beats[arrival.start_cycle + 1 + i];
             beat.a_valid = true;
             beat.a_row = a[i];
+            beat.a_slot = slot;
         }
+        const uint64_t commit = arrival.start_cycle + 1 + IN_STAGE;
+        spans[slot].push_back({next_from[slot], commit, b});
+        next_from[slot] = commit + 1;
         // The cycles whose coincidence with a freeze is worth guaranteeing.
-        events.insert(arrival.start_cycle);
         events.insert(arrival.start_cycle + 1);
+        events.insert(commit);
         events.insert(arrival.start_cycle + DIM - 1);
         events.insert(arrival.start_cycle + DIM);
         events.insert(arrival.start_cycle + 1 + LAT);
@@ -293,6 +316,13 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
     }
     const uint64_t last_logical =
         arrivals.back().start_cycle + DIM + LAT + 8;
+    for (int slot = 0; slot < SLOTS; slot++) {
+        for (const PlaneSpan& span : spans[slot]) {
+            for (uint64_t t = span.from; t <= span.to; t++) {
+                beats[t].planes[slot] = span.tile;
+            }
+        }
+    }
 
     StallStorm stalls;
     if (scenario.freezes) {
@@ -316,10 +346,10 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
         return beat != beats.end() ? beat->second : ArrayInputs{};
     };
     callbacks.drive = [](Vtensor_array& dut, const ArrayInputs& in) {
-        dut.w_row_valid_q = in.w_valid ? 1 : 0;
         dut.a_row_valid_q = in.a_valid ? 1 : 0;
-        pack_row(in.w_row, dut.w_row_data_q);
+        dut.a_row_slot_q = static_cast<uint8_t>(in.a_slot);
         pack_row(in.a_row, dut.a_row_data_q);
+        pack_planes(in.planes, dut.w_plane_q);
     };
     callbacks.reference = [&](const ArrayInputs& in, Sample&, Sample& expect) {
         const TensorArrayReference::Output out = reference.step(in);
@@ -346,9 +376,7 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
             rtl_replay::unpack_array_out_row(&dut.out_row_data_q[0]);
         got[3] = SignalValue::words32(row.data(), DIM);
     };
-    callbacks.active = [](const ArrayInputs& in) {
-        return in.w_valid || in.a_valid;
-    };
+    callbacks.active = [](const ArrayInputs& in) { return in.a_valid; };
 
     Harness harness(config, callbacks, stalls);
     ScenarioResult result;

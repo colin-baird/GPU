@@ -2,7 +2,7 @@
 
     # ============================================================================
     # Tensor-core matmul: C[M x N] = A[M x K] . B[K x N], all row-major INT8,
-    # INT32 accumulate, via the weight-stationary 16x16 systolic array (TMMA).
+    # INT32 accumulate, via the weight-stationary 16x16 tensor array (TMMA).
     #
     # COOPERATIVE K-STRIP DESIGN. Warp w still owns the 16-row M-band(s)
     # [w*16, w*16+16) striding by num_warps*16 (TMEM rows are per-warp

@@ -3,7 +3,7 @@
     # ============================================================================
     # Tensor-core fused linear + activation: out[row] = SiLU_table(linear(row)),
     # linear[row] = sum_k input[k] * weight[row][k], via the weight-stationary
-    # 16x16 systolic array (TMMA). Follows the gemv_kernel.S mapping exactly for
+    # 16x16 tensor array (TMMA). Follows the gemv_kernel.S mapping exactly for
     # the linear part (see that file's header for the full derivation): each
     # warp produces 32 outputs (one LO/HI TMEM row pair) reducing K=128 in eight
     # 16-wide tiles, then applies an SFU SiLU epilog (requant to Q4.11, one SFU

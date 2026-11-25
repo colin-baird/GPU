@@ -91,7 +91,7 @@ enum class ArrivalKind { TMMA, TMEMLD, TMEMZ };
 
 struct Arrival {
     ArrivalKind kind = ArrivalKind::TMMA;
-    // TMMA: the weight-stream start S (the activation run starts at S+1, and
+    // TMMA: the start cycle S (the activation run starts at S+1, and
     // for a TMEM-facing TB the accumulate beats start here). TMEMLD/TMEMZ:
     // the single cycle the op presents its overwrite.
     uint64_t start_cycle = 0;

@@ -249,8 +249,9 @@ TEST_CASE("ReplayTraceParser: the committed golden dump parses",
     REQUIRE(trace.config.rmw_pipeline_depth == 3);
     REQUIRE(trace.config.shared_mem_banks == 32);
     REQUIRE(trace.config.array_in_stage == kTensorArrayInStage);
-    REQUIRE(trace.config.array_latency() == 36);
-    REQUIRE(trace.config.tmma_completion_offset() == 55);
+    REQUIRE(trace.config.sum_pipeline_depth == kTensorSumPipelineDepth);
+    REQUIRE(trace.config.array_latency() == 6);
+    REQUIRE(trace.config.tmma_completion_offset() == 25);
     REQUIRE(trace.config.row_bytes() == 128);
     REQUIRE(trace.anchor_real == 1);
     REQUIRE(trace.anchor_logical == 1);
@@ -273,14 +274,14 @@ TEST_CASE("ReplayTraceParser: the golden dump resolves into a legal schedule",
             continue;
         }
         REQUIRE(op.writes.size() == trace.config.array_dim);
-        REQUIRE(op.weight_start + trace.config.tmma_completion_offset() ==
+        REQUIRE(op.tmma_start + trace.config.tmma_completion_offset() ==
                 op.completion_cycle);
         // The last accumulate write lands on the completion cycle, and the
         // array committed that row rmw_pipeline_depth cycles earlier.
         REQUIRE(op.writes.back().cycle == op.completion_cycle);
         REQUIRE(op.writes.back().last);
         REQUIRE(op.writes.front().cycle ==
-                op.weight_start + 1 + trace.config.array_latency() +
+                op.tmma_start + 1 + trace.config.array_latency() +
                     trace.config.rmw_pipeline_depth);
     }
 }

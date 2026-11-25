@@ -8,7 +8,7 @@
 // rather than as the unit's lead pipe and sweep counter — and, on top of that,
 // the schedule scenarios pin an EXPLICIT expected cycle set computed here from
 // the module header's drive table and spec section 4.6.1's arithmetic alone:
-// the accumulate beat at S + 37 + i, the S + 55 tile completion, the 16-cycle
+// the accumulate beat at S + 7 + i, the S + 25 tile completion, the 16-cycle
 // back-to-back cadence, the move write driven on the sequencer's completion
 // cycle, and the two-cycles-ahead parity status of spec section 4.3. Nothing
 // here is derived from the DUT's observed behavior or from the C++ timing
@@ -527,8 +527,8 @@ void scenario_reset(const Params& p) {
 
 // THE DRAIN WALK, as an explicit cycle set. One TMMA whose descriptor rides
 // P = S - (RD_LEAD - 1): the accumulate drive for row i lands at exactly
-// S + 37 + i carrying effective_row + i, `last` fires on i = DIM-1 and nowhere
-// else, the completion is at S + 55, and the parity status leads the drive by
+// S + 7 + i carrying effective_row + i, `last` fires on i = DIM-1 and nowhere
+// else, the completion is at S + 25, and the parity status leads the drive by
 // two.
 // Everything outside those windows is asserted EMPTY over the whole run, which
 // is the negative space a "the beat eventually arrived" check would miss.

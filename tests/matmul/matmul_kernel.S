@@ -2,7 +2,7 @@
 
     # ============================================================================
     # Baseline tensor-core matmul: C[M x N] = A[M x K] . B[K x N], all row-major
-    # INT8, INT32 accumulate, via the weight-stationary 16x16 systolic array
+    # INT8, INT32 accumulate, via the weight-stationary 16x16 tensor array
     # (TMMA). Companion to tests/matmul_shared/matmul_shared_kernel.S -- same
     # C = A * B contract and INT8 layout, kept as a separate A/B benchmark
     # target under tools/bench_compare.py.

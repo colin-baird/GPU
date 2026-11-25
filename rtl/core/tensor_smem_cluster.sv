@@ -42,7 +42,7 @@ module tensor_smem_cluster #(
     // Admitted-but-not-started capacity; tensor_stage requires >= FILL_READS + 2.
     parameter int unsigned ADMIT_DEPTH = 12,
     // Freeze replicas on the tensor half's `stall`, fixed by tensor_core_cluster's TC_STALL_*
-    // map: one per PE row, tensor_cmd_fe, tensor_stage's slice, tensor_seq, tensor_drain, and
+    // map: one per DPU, tensor_cmd_fe, tensor_stage's slice, tensor_seq, tensor_drain, and
     // two for tensor_mem.
     parameter int unsigned TC_STALL_REPL =
         tensor_pkg::TENSOR_ARRAY_DIM + 5 + (2 * SLOTS + 1)

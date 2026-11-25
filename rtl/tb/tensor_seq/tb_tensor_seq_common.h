@@ -7,10 +7,10 @@
 // tensor_seq_model.h — the contract restated in ABSOLUTE cycle numbers rather
 // than in the unit's two countdowns — and, on top of that, the schedule
 // scenarios pin an EXPLICIT expected cycle set computed here from spec section
-// 4.6.1's arithmetic alone: the DIM-cycle back-to-back cadence, the S+55 tile
-// completion, the strict move ordering with its "execute may land ON the prior
-// completion cycle" identity, and the S-RD_LEAD / S-RD_LEAD+1 index leads
-// tensor_stage's three-stage read-out obliges. Nothing here is derived from the
+// 4.6.1's arithmetic alone: the DIM-cycle back-to-back cadence, the
+// S + TENSOR_TMMA_LAT tile completion, the strict move ordering with its
+// "execute may land ON the prior completion cycle" identity, and the
+// S-RD_LEAD+1 index lead tensor_stage's three-stage read-out obliges. Nothing here is derived from the
 // DUT's observed behavior or from the C++ timing model's internals.
 //
 // THE EXPECTATIONS ARE WHOLE-TRACE SETS, NOT SPOT CHECKS. A scenario states the
@@ -29,15 +29,16 @@
 //     one the group carries DURING this cycle, which is what a schedule
 //     assertion is written in terms of;
 //   - the COMBINATIONAL group (the index port, str_take, and the array-facing
-//     streams this unit wires straight through) is sampled and compared,
-//     because that phase IS the cycle it is presented during.
+//     stream this unit wires straight through, with its slot pipe) is sampled
+//     and compared, because that phase IS the cycle it is presented during.
 //
 // THE READ-OUT ECHO. tensor_stage answers an index driven at X on the port
-// during X + TENSOR_RD_LEAD. The harness plays that role: it holds a two-deep
-// pipe of the DUT's OWN index port and returns a slot/row-keyed byte pattern,
-// frozen by the same wire the unit is. The array-facing outputs are then
-// checked against what was driven, which is the "wired straight through, no
-// second valid pipeline" claim at the wire.
+// during X + TENSOR_RD_LEAD. The harness plays that role: it holds an
+// RD_LEAD-deep pipe of the DUT's OWN index port and returns a slot/row-keyed
+// byte pattern, frozen by the same wire the unit is. The array-facing outputs
+// are then checked against what was driven, which is the "wired straight
+// through, no second valid pipeline" claim at the wire, and a_row_slot_q
+// against the slot of the index each beat answers.
 //
 // INTERFACE LEGALITY. A view that changes or is withdrawn without a take, a
 // residency flag that retracts, and a read-out return that does not match the
@@ -99,8 +100,7 @@ inline std::string row_str(const Row& row, unsigned dim) {
 // ---------------------------------------------------------------------------
 struct Queued {
     Cmd cmd;
-    unsigned w_slot = 0;
-    unsigned a_slot = 0;
+    unsigned slot = 0;
     // Earliest logical cycle the op may be PRESENTED as the admitted head. The
     // harness never presents it before the previous op's take either, so this
     // is the head-visibility knob the residual-lead scenarios turn.
@@ -114,9 +114,6 @@ struct Queued {
 // carries DURING this cycle.
 struct Obs {
     uint64_t cycle = 0;
-    bool w_rd_en = false;
-    unsigned w_rd_slot = 0;
-    unsigned w_rd_row = 0;
     bool a_rd_en = false;
     unsigned a_rd_slot = 0;
     unsigned a_rd_row = 0;
@@ -166,11 +163,10 @@ class Tb {
         dut_.str_valid = 0;
         dut_.str_queued = 0;
         dut_.str_cmd = 0;
-        dut_.str_w_slot = 0;
-        dut_.str_a_slot = 0;
+        dut_.str_slot = 0;
         dut_.str_ready_next3 = 0;
         dut_.smem_owned_q = 0;
-        drive_return(false, Row{}, false, Row{});
+        drive_return(false, Row{});
         dut_.clk = 0;
         dut_.eval();
         raw_tick();
@@ -198,15 +194,12 @@ class Tb {
             const Queued& q = queue_[head_];
             in.str_valid = true;
             in.str_cmd = q.cmd;
-            in.str_w_slot = q.w_slot;
-            in.str_a_slot = q.a_slot;
+            in.str_slot = q.slot;
             in.str_ready_next3 =
                 q.cmd.op == Op::TMMA ? (logical_ >= q.ready2_at) : true;
         }
         in.smem_owned = owned;
         const EchoSlot& returning = echo_.front();
-        in.w_rd_valid = returning.w_valid;
-        in.w_rd_data = returning.w_data;
         in.a_rd_valid = returning.a_valid;
         in.a_rd_data = returning.a_data;
 
@@ -217,11 +210,10 @@ class Tb {
         // bypass here), so the queued view is the valid view.
         dut_.str_queued = in.str_valid ? 1 : 0;
         fifo_tb::assign_port(dut_.str_cmd, in.str_cmd.packed());
-        dut_.str_w_slot = static_cast<uint8_t>(in.str_w_slot);
-        dut_.str_a_slot = static_cast<uint8_t>(in.str_a_slot);
+        dut_.str_slot = static_cast<uint8_t>(in.str_slot);
         dut_.str_ready_next3 = in.str_ready_next3 ? 1 : 0;
         dut_.smem_owned_q = in.smem_owned ? 1 : 0;
-        drive_return(in.w_rd_valid, in.w_rd_data, in.a_rd_valid, in.a_rd_data);
+        drive_return(in.a_rd_valid, in.a_rd_data);
         dut_.stall = stall ? 1 : 0;
 
         dut_.clk = 0;
@@ -239,9 +231,6 @@ class Tb {
 
         Obs obs;
         obs.cycle = logical_;
-        obs.w_rd_en = dut_.w_rd_en != 0;
-        obs.w_rd_slot = static_cast<unsigned>(dut_.w_rd_slot);
-        obs.w_rd_row = static_cast<unsigned>(dut_.w_rd_row);
         obs.a_rd_en = dut_.a_rd_en != 0;
         obs.a_rd_slot = static_cast<unsigned>(dut_.a_rd_slot);
         obs.a_rd_row = static_cast<unsigned>(dut_.a_rd_row);
@@ -254,7 +243,7 @@ class Tb {
         obs.desc_hi = reg_now.desc_hi;
         obs.desc_done = reg_now.desc_done;
 
-        compare_comb(obs, want_comb, in);
+        compare_comb(obs, want_comb, in, returning.a_slot);
 
         // ---- advance both sides ------------------------------------------
         model_.step(in, stall);
@@ -293,9 +282,8 @@ class Tb {
 
  private:
     struct EchoSlot {
-        bool w_valid = false;
-        Row w_data{};
         bool a_valid = false;
+        unsigned a_slot = 0;
         Row a_data{};
     };
 
@@ -326,11 +314,8 @@ class Tb {
         dut_.eval();
     }
 
-    void drive_return(bool w_valid, const Row& w_data, bool a_valid,
-                      const Row& a_data) {
-        dut_.w_rd_valid_q = w_valid ? 1 : 0;
+    void drive_return(bool a_valid, const Row& a_data) {
         dut_.a_rd_valid_q = a_valid ? 1 : 0;
-        tensor_seq_tb::pack_row(dut_.w_rd_data_q, w_data, p_.dim);
         tensor_seq_tb::pack_row(dut_.a_rd_data_q, a_data, p_.dim);
     }
 
@@ -345,16 +330,12 @@ class Tb {
         return s;
     }
 
-    void compare_comb(const Obs& obs, const Comb& want, const Inputs& in) {
+    void compare_comb(const Obs& obs, const Comb& want, const Inputs& in,
+                      unsigned returning_slot) {
         std::ostringstream where;
         where << "cycle " << logical_;
         INFO(where.str());
         REQUIRE(obs.str_take == want.str_take);
-        REQUIRE(obs.w_rd_en == want.w_rd_en);
-        if (want.w_rd_en) {
-            REQUIRE(obs.w_rd_row == want.w_rd_row);
-            REQUIRE(obs.w_rd_slot == want.w_rd_slot);
-        }
         REQUIRE(obs.a_rd_en == want.a_rd_en);
         if (want.a_rd_en) {
             REQUIRE(obs.a_rd_row == want.a_rd_row);
@@ -364,20 +345,15 @@ class Tb {
                 REQUIRE(obs.a_rd_slot == want.a_rd_slot);
             }
         }
-        // The array-facing streams are the read-port returns wired through.
-        REQUIRE((dut_.w_row_valid_q != 0) == in.w_rd_valid);
+        // The array-facing stream is the read-port return wired through, and
+        // each beat carries the slot of the index it answers.
         REQUIRE((dut_.a_row_valid_q != 0) == in.a_rd_valid);
-        if (in.w_rd_valid) {
-            const Row got = tensor_seq_tb::unpack_row(dut_.w_row_data_q, p_.dim);
-            INFO("weight beat " << row_str(got, p_.dim) << " for driven "
-                                << row_str(in.w_rd_data, p_.dim));
-            REQUIRE(got == in.w_rd_data);
-        }
         if (in.a_rd_valid) {
             const Row got = tensor_seq_tb::unpack_row(dut_.a_row_data_q, p_.dim);
             INFO("activation beat " << row_str(got, p_.dim) << " for driven "
                                     << row_str(in.a_rd_data, p_.dim));
             REQUIRE(got == in.a_rd_data);
+            REQUIRE(static_cast<unsigned>(dut_.a_row_slot_q) == returning_slot);
         }
     }
 
@@ -396,15 +372,16 @@ class Tb {
     }
 
     void record_coverage(const Obs& obs, const Comb& want) {
-        if (want.tmma_commit) {
-            cov_.tmma_starts++;
-            if (last_run_end_ + 1 == logical_ && have_run_end_) {
-                cov_.back_to_back++;
-            }
-        }
-        if (obs.w_rd_en && obs.w_rd_row == p_.dim - 1) {
+        // Back to back, the next commit lands on the previous run's last index.
+        if (obs.a_rd_en && obs.a_rd_row == p_.dim - 1) {
             last_run_end_ = logical_;
             have_run_end_ = true;
+        }
+        if (want.tmma_commit) {
+            cov_.tmma_starts++;
+            if (have_run_end_ && last_run_end_ == logical_) {
+                cov_.back_to_back++;
+            }
         }
         if (want.move_commit) {
             if (queue_[head_].cmd.op == Op::TMEMZ) cov_.tmemz_starts++;
@@ -423,15 +400,10 @@ class Tb {
     void push_echo(const Obs& obs, const Inputs& in) {
         (void)in;
         EchoSlot slot;
-        slot.w_valid = obs.w_rd_en;
-        if (obs.w_rd_en) {
-            slot.w_data =
-                echo_row(seed_, obs.w_rd_slot, obs.w_rd_row, p_.dim, true);
-        }
         slot.a_valid = obs.a_rd_en;
         if (obs.a_rd_en) {
-            slot.a_data =
-                echo_row(seed_, obs.a_rd_slot, obs.a_rd_row, p_.dim, false);
+            slot.a_slot = obs.a_rd_slot;
+            slot.a_data = echo_row(seed_, obs.a_rd_slot, obs.a_rd_row, p_.dim);
         }
         echo_.pop_front();
         echo_.push_back(slot);
@@ -464,9 +436,8 @@ class Tb {
 // ---------------------------------------------------------------------------
 
 // The index cycles spec section 4.6.1's schedule and tensor_stage's
-// RD_LEAD-deep read-out put a tile's beat runs on: weight beat r of a tile
-// starting at S is indexed at S + r - RD_LEAD, activation beat i at
-// S + i - RD_LEAD + 1.
+// RD_LEAD-deep read-out put a tile's beat run on: activation beat i of a tile
+// starting at S is indexed at S + i - RD_LEAD + 1.
 
 // A TMMA's DESCRIPTOR cycle P: its commit leads S by RD_LEAD and the descriptor
 // pulses one cycle after the commit, so P = S - (RD_LEAD - 1) (tensor_seq.sv's
@@ -476,25 +447,16 @@ inline uint64_t tmma_desc(const Params& p, uint64_t start) {
 }
 
 struct IndexExpect {
-    std::map<uint64_t, std::pair<unsigned, unsigned>> w;  // cycle -> (row, slot)
-    std::map<uint64_t, std::pair<unsigned, unsigned>> a;
+    std::map<uint64_t, std::pair<unsigned, unsigned>> a;  // cycle -> (row, slot)
 
-    void add_tile(const Params& p, uint64_t start, unsigned w_slot,
-                  unsigned a_slot) {
-        for (unsigned r = 0; r < p.dim; r++) {
-            const uint64_t cycle = start + r - p.rd_lead;
-            if (w.count(cycle) != 0) {
-                FAIL("two weight runs want index cycle " << cycle
-                     << " -- consecutive runs abut, they never overlap");
-            }
-            w[cycle] = {r, w_slot};
-        }
+    void add_tile(const Params& p, uint64_t start, unsigned slot) {
         for (unsigned i = 0; i < p.dim; i++) {
             const uint64_t cycle = start + i - p.rd_lead + 1;
             if (a.count(cycle) != 0) {
-                FAIL("two activation runs want index cycle " << cycle);
+                FAIL("two activation runs want index cycle " << cycle
+                     << " -- consecutive runs abut, they never overlap");
             }
-            a[cycle] = {i, a_slot};
+            a[cycle] = {i, slot};
         }
     }
 };
@@ -502,14 +464,6 @@ struct IndexExpect {
 template <class Dut>
 void check_index_runs(const Tb<Dut>& tb, const IndexExpect& expect) {
     for (const Obs& obs : tb.trace()) {
-        const auto w = expect.w.find(obs.cycle);
-        const bool want_w = w != expect.w.end();
-        INFO("cycle " << obs.cycle << ": weight index port");
-        REQUIRE(obs.w_rd_en == want_w);
-        if (want_w) {
-            REQUIRE(obs.w_rd_row == w->second.first);
-            REQUIRE(obs.w_rd_slot == w->second.second);
-        }
         const auto a = expect.a.find(obs.cycle);
         const bool want_a = a != expect.a.end();
         INFO("cycle " << obs.cycle << ": activation index port");
@@ -521,7 +475,7 @@ void check_index_runs(const Tb<Dut>& tb, const IndexExpect& expect) {
     }
     // A run whose cycles fall past the end of the trace was never observed at
     // all, which a per-cycle sweep alone cannot see.
-    for (const auto& entry : expect.w) {
+    for (const auto& entry : expect.a) {
         REQUIRE(entry.first < tb.cycles());
     }
 }
@@ -584,13 +538,11 @@ inline Cmd make_cmd(Op op, unsigned warp, unsigned row, bool hi,
 }
 
 inline Queued tmma(const Params& p, unsigned warp, unsigned row, bool hi,
-                   unsigned w_slot, unsigned a_slot, uint64_t visible_at,
-                   uint64_t ready2_at) {
+                   unsigned slot, uint64_t visible_at, uint64_t ready2_at) {
     Queued q;
-    q.cmd = make_cmd(Op::TMMA, warp, row, hi, 0x1000u + 0x100u * a_slot,
-                     0x2000u + 0x100u * w_slot);
-    q.w_slot = w_slot % p.slots;
-    q.a_slot = a_slot % p.slots;
+    q.cmd = make_cmd(Op::TMMA, warp, row, hi, 0x1000u + 0x100u * slot,
+                     0x2000u + 0x100u * slot);
+    q.slot = slot % p.slots;
     q.visible_at = visible_at;
     q.ready2_at = ready2_at;
     return q;
@@ -641,7 +593,7 @@ template <class Dut>
 void scenario_tmma_from_idle(const Params& p) {
     const uint64_t ready2 = 9;
     Tb<Dut> tb(p, 0x7E52u);
-    tb.enqueue(tmma(p, 2, 0x41, false, 1, 0, /*visible_at=*/1,
+    tb.enqueue(tmma(p, 2, 0x41, false, 0, /*visible_at=*/1,
                     /*ready2_at=*/ready2));
     tb.run(ready2 + p.dim + 8);
 
@@ -649,7 +601,7 @@ void scenario_tmma_from_idle(const Params& p) {
     const uint64_t start = commit + p.rd_lead;
 
     IndexExpect expect;
-    expect.add_tile(p, start, 1 % p.slots, 0);
+    expect.add_tile(p, start, 0);
     check_index_runs(tb, expect);
     check_takes(tb, {start});
     check_descriptors(tb, {{commit + 1, static_cast<unsigned>(Op::TMMA), 2,
@@ -669,13 +621,13 @@ template <class Dut>
 void scenario_start_gate_binds(const Params& p) {
     for (uint64_t ready2 : {uint64_t{1}, uint64_t{5}, uint64_t{30}}) {
         Tb<Dut> tb(p, 0x7E53u);
-        tb.enqueue(tmma(p, 0, 0x10, false, 0, 0, /*visible_at=*/1, ready2));
+        tb.enqueue(tmma(p, 0, 0x10, false, 0, /*visible_at=*/1, ready2));
         tb.run(ready2 + p.dim + 6);
         INFO("residency declared at " << ready2);
         // Head visibility clamps a TMMA's commit exactly as it clamps a move's.
         const uint64_t commit = std::max<uint64_t>(ready2, 1);
         IndexExpect expect;
-        expect.add_tile(p, commit + p.rd_lead, 0, 0);
+        expect.add_tile(p, commit + p.rd_lead, 0);
         check_index_runs(tb, expect);
         check_takes(tb, {commit + p.rd_lead});
     }
@@ -689,9 +641,9 @@ void scenario_start_gate_binds(const Params& p) {
 template <class Dut>
 void scenario_back_to_back_cadence(const Params& p) {
     Tb<Dut> tb(p, 0x7E54u);
-    tb.enqueue(tmma(p, 0, 0x20, false, 0, 0, 1, 1));
-    tb.enqueue(tmma(p, 1, 0x30, true, 1, 1, 1, 1));
-    tb.enqueue(tmma(p, 2, 0x40, false, 0, 0, 1, 1));
+    tb.enqueue(tmma(p, 0, 0x20, false, 0, 1, 1));
+    tb.enqueue(tmma(p, 1, 0x30, true, 1, 1, 1));
+    tb.enqueue(tmma(p, 2, 0x40, false, 0, 1, 1));
     tb.run(3 * p.dim + 3 * p.rd_lead + 12);
 
     const uint64_t s0 = 1 + p.rd_lead;
@@ -699,9 +651,9 @@ void scenario_back_to_back_cadence(const Params& p) {
     const uint64_t s2 = s1 + p.dim;
 
     IndexExpect expect;
-    expect.add_tile(p, s0, 0, 0);
-    expect.add_tile(p, s1, 1 % p.slots, 1 % p.slots);
-    expect.add_tile(p, s2, 0, 0);
+    expect.add_tile(p, s0, 0);
+    expect.add_tile(p, s1, 1 % p.slots);
+    expect.add_tile(p, s2, 0);
     check_index_runs(tb, expect);
     check_takes(tb, {s0, s1, s2});
     check_descriptors(tb, {{tmma_desc(p, s0), 0, 0, 0x20, false},
@@ -719,7 +671,7 @@ void scenario_back_to_back_cadence(const Params& p) {
 template <class Dut>
 void scenario_tmemz_after_tmma(const Params& p) {
     Tb<Dut> tb(p, 0x7E55u);
-    tb.enqueue(tmma(p, 0, 0x20, false, 0, 0, 1, 1));
+    tb.enqueue(tmma(p, 0, 0x20, false, 0, 1, 1));
     tb.enqueue(move_op(Op::TMEMZ, 3, 0x77, /*visible_at=*/1));
     tb.run(p.tmma_lat + 3 * p.rd_lead + 12);
 
@@ -730,7 +682,7 @@ void scenario_tmemz_after_tmma(const Params& p) {
     const uint64_t c_z = s_z + p.move_lat;
 
     IndexExpect expect;
-    expect.add_tile(p, s0, 0, 0);
+    expect.add_tile(p, s0, 0);
     check_index_runs(tb, expect);
     // A move's take IS its commit, which for a TMEMZ waiting at the head is
     // RD_LEAD cycles before its start.
@@ -751,7 +703,7 @@ void scenario_tmemz_after_tmma(const Params& p) {
 template <class Dut>
 void scenario_tmemld_after_tmma(const Params& p) {
     Tb<Dut> tb(p, 0x7E56u);
-    tb.enqueue(tmma(p, 0, 0x20, false, 0, 0, 1, 1));
+    tb.enqueue(tmma(p, 0, 0x20, false, 0, 1, 1));
     tb.enqueue(move_op(Op::TMEMLD, 4, 0x88, /*visible_at=*/1));
     tb.run(p.tmma_lat + 3 * p.rd_lead + 12);
 
@@ -801,7 +753,7 @@ void scenario_tmemld_grant_gate(const Params& p) {
 template <class Dut>
 void scenario_move_to_move(const Params& p) {
     Tb<Dut> tb(p, 0x7E58u);
-    tb.enqueue(tmma(p, 0, 0x20, false, 0, 0, 1, 1));
+    tb.enqueue(tmma(p, 0, 0x20, false, 0, 1, 1));
     tb.enqueue(move_op(Op::TMEMZ, 0, 0x10, 1));
     tb.enqueue(move_op(Op::TMEMLD, 1, 0x11, 1));
     tb.enqueue(move_op(Op::TMEMZ, 2, 0x12, 1));
@@ -840,7 +792,7 @@ template <class Dut>
 void scenario_residual_lead_clamp(const Params& p) {
     for (unsigned r = 0; r <= p.rd_lead; r++) {
         Tb<Dut> tb(p, 0x7E59u + r);
-        tb.enqueue(tmma(p, 0, 0x20, false, 0, 0, 1, 1));
+        tb.enqueue(tmma(p, 0, 0x20, false, 0, 1, 1));
         const uint64_t s0 = 1 + p.rd_lead;
         const uint64_t c0 = s0 + p.tmma_lat;
         // Visible exactly r cycles before the order bound.
@@ -892,13 +844,13 @@ template <class Dut>
 void scenario_done_desc_collision(const Params& p) {
     REQUIRE(p.rd_lead >= 2);
     Tb<Dut> tb(p, 0x7E5Bu);
-    tb.enqueue(tmma(p, 0, 0x20, false, 0, 0, 1, 1));
+    tb.enqueue(tmma(p, 0, 0x20, false, 0, 1, 1));
     const uint64_t s0 = 1 + p.rd_lead;
     const uint64_t c0 = s0 + p.tmma_lat;
     tb.enqueue(move_op(Op::TMEMZ, 5, 0x66, /*visible_at=*/c0 - 1));
     // The trailing TMMA is resident throughout, so nothing but head visibility
     // decides its commit.
-    tb.enqueue(tmma(p, 7, 0x50, false, 1, 1, /*visible_at=*/1, /*ready2_at=*/1));
+    tb.enqueue(tmma(p, 7, 0x50, false, 1, /*visible_at=*/1, /*ready2_at=*/1));
     tb.run(c0 + p.tmma_lat + 3 * p.rd_lead + 12);
 
     const uint64_t commit_z = c0 - 1;   // clamped: r = 1
@@ -931,11 +883,11 @@ void scenario_done_desc_collision(const Params& p) {
     REQUIRE(tb.coverage().done_desc_clash == 1);
 }
 
-// The bubble a move between two TMMAs costs, in the two arms the sim's
-// regression pin compares (sim/tests/test_tensor_orchestrator.cpp: a TMEMLD
-// between two TMMAs delays the second TMMA's completion by 41 cycles versus
-// back-to-back, and a TMEMZ by 39). Nothing in the unit special-cases it: the
-// arms differ only in which countdown gates which candidate.
+// The bubble a move between two TMMAs costs, in two arms (the TMEMLD arm is the
+// one sim/tests/test_tensor_orchestrator.cpp pins: the second TMMA's completion
+// lands 20 cycles later than back-to-back at the default geometry). Nothing in
+// the unit special-cases it: the arms differ only in which countdown gates
+// which candidate.
 //
 // `interposed_ready2` is the cycle the second tile's operands become resident,
 // which is tensor_stage's business and differs between the two arms: a TMEMZ
@@ -947,13 +899,13 @@ template <class Dut>
 uint64_t run_interleave_arm(const Params& p, Op interposed,
                             uint64_t (*ready2_of)(const Params&, uint64_t)) {
     Tb<Dut> tb(p, 0x7E5Cu);
-    tb.enqueue(tmma(p, 0, 0x20, false, 0, 0, 1, 1));
+    tb.enqueue(tmma(p, 0, 0x20, false, 0, 1, 1));
     const uint64_t s0 = 1 + p.rd_lead;
     const uint64_t c0 = s0 + p.tmma_lat;
     if (interposed != Op::TMMA) {
         tb.enqueue(move_op(interposed, 1, 0x33, /*visible_at=*/1));
     }
-    tb.enqueue(tmma(p, 2, 0x40, false, 1, 0, /*visible_at=*/1,
+    tb.enqueue(tmma(p, 2, 0x40, false, 0, /*visible_at=*/1,
                     /*ready2_at=*/ready2_of(p, c0)));
     tb.run(c0 + p.tmma_lat + 4 * p.rd_lead + 16);
     REQUIRE(tb.started().size() == (interposed == Op::TMMA ? 2u : 3u));
@@ -985,11 +937,11 @@ void scenario_move_interleave_bubble(const Params& p) {
         run_interleave_arm<Dut>(p, Op::TMEMLD, ready2_after_burst);
 
     // The back-to-back arm's second tile chains on the CADENCE, whose reference
-    // is the previous weight start.
+    // is the previous tile's start.
     const uint64_t s0 = 1 + p.rd_lead;
     REQUIRE(back_to_back == s0 + p.dim + p.tmma_lat);
 
-    // A TMEMZ costs L_tile + MOVE_LAT - DIM = 40 at the defaults: the second
+    // A TMEMZ costs L_tile + MOVE_LAT - DIM = 10 at the defaults: the second
     // tile chains on the move's COMPLETION instead of on the cadence, and pays
     // the whole tile latency again. The gap grows one-for-one with L_tile,
     // because the two arms chain on different references.
@@ -1000,16 +952,16 @@ void scenario_move_interleave_bubble(const Params& p) {
     // behind it, so the second tile is RESIDENCY-bound rather than order-bound
     // -- its operands land where the fill's own decide/read/lookahead walk puts
     // them. The fill is decided at C + BURST, so the lookahead rises at
-    // C + BURST + 1 + lead_index and the start is rd_lead after that. 50 at the
+    // C + BURST + 1 + lead_index and the start is rd_lead after that. 20 at the
     // defaults.
     INFO("TMEMLD interleave bubble");
     REQUIRE(with_tmemld - back_to_back ==
             p.tmma_lat + p.burst_beats + 1 + p.lead_index() + p.rd_lead -
                 p.dim);
-    if (p.dim == 16 && p.tmma_lat == 55 && p.rd_lead == 3 &&
+    if (p.dim == 16 && p.tmma_lat == 25 && p.rd_lead == 3 &&
         p.fill_reads == 8 && p.burst_beats == 2) {
-        REQUIRE(with_tmemz - back_to_back == 40);
-        REQUIRE(with_tmemld - back_to_back == 50);
+        REQUIRE(with_tmemz - back_to_back == 10);
+        REQUIRE(with_tmemld - back_to_back == 20);
     }
 }
 
@@ -1020,11 +972,11 @@ void scenario_move_interleave_bubble(const Params& p) {
 template <class Dut>
 void scenario_freeze_walk(const Params& p) {
     // A freeze placed on each of the first `span` cycles in turn, which covers
-    // the commit, the whole weight run, the seam, and the descriptor edge.
+    // the commit, the whole activation run, the seam, and the descriptor edge.
     const unsigned span = p.dim + 2 * p.rd_lead + 4;
     for (unsigned at = 0; at < span; at++) {
         Tb<Dut> tb(p, 0x7E5Du + at);
-        tb.enqueue(tmma(p, 0, 0x20, false, 0, 0, 1, 1));
+        tb.enqueue(tmma(p, 0, 0x20, false, 0, 1, 1));
         tb.enqueue(move_op(Op::TMEMZ, 1, 0x21, 1));
         INFO("freeze burst starting at logical cycle " << at);
         for (unsigned i = 0; i < span + 8; i++) {
@@ -1037,7 +989,7 @@ void scenario_freeze_walk(const Params& p) {
         }
         const uint64_t s0 = 1 + p.rd_lead;
         IndexExpect expect;
-        expect.add_tile(p, s0, 0, 0);
+        expect.add_tile(p, s0, 0);
         check_index_runs(tb, expect);
         REQUIRE(tb.coverage().frozen == 3);
     }
@@ -1056,7 +1008,7 @@ void scenario_freeze_walk_move(const Params& p) {
     const unsigned span = 2 * p.rd_lead + 6;
     for (unsigned at = 0; at < span; at++) {
         Tb<Dut> tb(p, 0x7E6Du + at);
-        tb.enqueue(tmma(p, 0, 0x20, false, 0, 0, 1, 1));
+        tb.enqueue(tmma(p, 0, 0x20, false, 0, 1, 1));
         tb.enqueue(move_op(Op::TMEMZ, 1, 0x21, 1));
         INFO("freeze burst starting at logical cycle " << (window_start + at));
         tb.run(window_start + at);
@@ -1084,7 +1036,7 @@ void scenario_freeze_twin(const Params& p, uint32_t seed, unsigned ops) {
         for (unsigned i = 0; i < ops; i++) {
             const unsigned pick = rng.next() % 100u;
             if (pick < 60) {
-                tb.enqueue(tmma(p, i % 8u, 0x100u + i, (i & 1u) != 0, i, i + 1,
+                tb.enqueue(tmma(p, i % 8u, 0x100u + i, (i & 1u) != 0, i + 1,
                                 visible, visible));
             } else if (pick < 80) {
                 tb.enqueue(move_op(Op::TMEMZ, i % 8u, 0x200u + i, visible));
@@ -1118,9 +1070,7 @@ void scenario_freeze_twin(const Params& p, uint32_t seed, unsigned ops) {
         const Obs& a = plain.trace()[i];
         const Obs& b = frozen.trace()[i];
         INFO("logical cycle " << i);
-        REQUIRE(a.w_rd_en == b.w_rd_en);
         REQUIRE(a.a_rd_en == b.a_rd_en);
-        if (a.w_rd_en) REQUIRE(a.w_rd_row == b.w_rd_row);
         if (a.a_rd_en) REQUIRE(a.a_rd_row == b.a_rd_row);
         REQUIRE(a.str_take == b.str_take);
         REQUIRE(a.desc_valid == b.desc_valid);
@@ -1157,7 +1107,7 @@ void scenario_soak(const Params& p, uint32_t seed, unsigned ops,
             // Residency somewhere between "already prefetched" and "many cycles
             // late", so both the gate and the order bound take turns binding.
             const uint64_t ready2 = visible + rng.next() % 24u;
-            tb.enqueue(tmma(p, i % 8u, 0x100u + (i & 0x3FFu), (i & 1u) != 0, i,
+            tb.enqueue(tmma(p, i % 8u, 0x100u + (i & 0x3FFu), (i & 1u) != 0,
                             i + 1, visible, ready2));
         }
         visible += rng.next() % 6u;

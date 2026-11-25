@@ -351,6 +351,70 @@ TEST_CASE("SimConfig: tensor_fifo_depth capped at 255 (8-bit outstanding "
     CHECK_THROWS_AS(c.validate(), std::invalid_argument);
 }
 
+TEST_CASE("SimConfig: tensor_sum_pipeline_depth defaults to 2, is read from JSON "
+          "and the CLI, and is bounded like its sibling array depths",
+          "[config]") {
+    // The adder-tree depth is the third term of the in-array latency (spec
+    // sec 4.6.1). A key missing from either source table would silently run
+    // a swept depth at the default.
+    SimConfig defaults;
+    CHECK(defaults.tensor_sum_pipeline_depth == 2u);
+
+    const std::string path = write_temp_json(R"({
+        "tensor_sum_pipeline_depth": 3
+    })");
+    SimConfig from_file = SimConfig::from_json(path);
+    CHECK(from_file.tensor_sum_pipeline_depth == 3u);
+    std::remove(path.c_str());
+
+    Argv av({"prog", "--tensor-sum-pipeline-depth=1"});
+    SimConfig from_cli;
+    from_cli.apply_cli_overrides(av.argc(), av.argv());
+    CHECK(from_cli.tensor_sum_pipeline_depth == 1u);
+
+    // The same typo bound as tensor_mac_pipeline_depth and
+    // tensor_array_input_stage_depth: [0, 64].
+    SimConfig c;
+    c.tensor_sum_pipeline_depth = 0;
+    REQUIRE_NOTHROW(c.validate());
+    c.tensor_sum_pipeline_depth = 64;
+    REQUIRE_NOTHROW(c.validate());
+    c.tensor_sum_pipeline_depth = 65;
+    CHECK_THROWS_AS(c.validate(), std::invalid_argument);
+}
+
+TEST_CASE("SimConfig: the in-array latency has a floor and the input stage "
+          "stays inside the slot hold window",
+          "[config]") {
+    // L = input stage + MAC pipe + adder tree (spec sec 4.6.1). It must be at
+    // least 3, or the three-cycle TMEMRD lookahead misses a tile's first
+    // accumulate read, and above tensor_stage_readout_depth, or the RTL drain
+    // arms a tile's walk on the chain point of the TMEMZ ahead of it.
+    SimConfig c;
+    REQUIRE_NOTHROW(c.validate());  // 1 + 3 + 2 = 6 against a readout depth of 3
+
+    c.tensor_mac_pipeline_depth = 1;
+    c.tensor_sum_pipeline_depth = 2;  // L = 4: the floor at readout depth 3
+    REQUIRE_NOTHROW(c.validate());
+    c.tensor_sum_pipeline_depth = 1;  // L = 3 == readout depth
+    CHECK_THROWS_AS(c.validate(), std::invalid_argument);
+
+    c.tensor_stage_readout_depth = 2;  // L = 3 > 2, and L >= 3
+    REQUIRE_NOTHROW(c.validate());
+    c.tensor_stage_readout_depth = 1;
+    c.tensor_mac_pipeline_depth = 0;
+    c.tensor_sum_pipeline_depth = 1;  // L = 2 > 1, but below the lookahead
+    CHECK_THROWS_AS(c.validate(), std::invalid_argument);
+
+    // The weight commit at S + 1 + input stage must not pass the slot's
+    // release at S + tensor_array_dim.
+    SimConfig d;
+    d.tensor_array_input_stage_depth = d.tensor_array_dim - 1;
+    REQUIRE_NOTHROW(d.validate());
+    d.tensor_array_input_stage_depth = d.tensor_array_dim;
+    CHECK_THROWS_AS(d.validate(), std::invalid_argument);
+}
+
 TEST_CASE("SimConfig::validate bounds the read-id budget by the transport's "
           "id field",
           "[config][copy]") {

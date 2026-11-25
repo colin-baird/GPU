@@ -395,11 +395,6 @@
    "longest_block": 5,
    "comment_words": 1179
   },
-  "rtl/core/tensor_pe.sv": {
-   "header": 15,
-   "longest_block": 4,
-   "comment_words": 337
-  },
   "rtl/core/tensor_pkg.sv": {
    "header": 10,
    "longest_block": 6,
@@ -445,10 +440,10 @@
    "longest_block": 9,
    "comment_words": 275
   },
-  "rtl/prim/prim_mult8_s_p2.sv": {
-   "header": 38,
-   "longest_block": 3,
-   "comment_words": 391
+  "rtl/prim/prim_mult8_s_p3.sv": {
+   "header": 16,
+   "longest_block": 2,
+   "comment_words": 213
   },
   "rtl/prim/prim_ram_mlab.sv": {
    "header": 353,

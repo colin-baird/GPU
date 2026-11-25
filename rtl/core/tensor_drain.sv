@@ -45,10 +45,9 @@
 //
 // Design note: resources/rtl_units/tensor_drain.md
 //
-// Package references are fully qualified in the port list and aliased via localparam in the
-// body; no import form survives the yosys default frontend (rtl_coding_standard.md § Imports).
+// Package references: rtl_coding_standard.md § Imports.
 module tensor_drain #(
-    // Systolic array dimension (§4.6.1 tensor_array_dim): the run length. The package's
+    // Tensor array dimension (§4.6.1 tensor_array_dim): the run length. The package's
     // latency constants derive from tensor_pkg::TENSOR_ARRAY_DIM, not from this parameter.
     parameter int unsigned DIM        = tensor_pkg::TENSOR_ARRAY_DIM,
     // Published-but-not-yet-consumed descriptor capacity; must be >= 4 (design note).
@@ -108,6 +107,15 @@ module tensor_drain #(
     // Completion arm depth: the last beat's write is presented R cycles after the beat, and
     // head_done_q is a register, so the arm leads it by one.
     localparam int DONE_D = RMW - 1;
+
+    // Elaboration guard: invariant 4 needs L > TENSOR_RD_LEAD (design note); the lead pipe needs
+    // LEAD_D >= 2.
+    localparam int BAD_LAT = (ARRAY_LAT <= tensor_pkg::TENSOR_RD_LEAD || LEAD_D < 2) ? 1 : 0;
+    generate
+    if (BAD_LAT != 0) begin : g_lat_guard
+        tensor_drain_needs_array_latency_above_read_out_lead u_static_assert ();
+    end
+    endgenerate
 
     // Sized constants go through an int localparam and a part-select, so no 32-bit
     // expression is silently truncated.

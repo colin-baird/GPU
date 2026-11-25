@@ -194,7 +194,7 @@ TEST_CASE("TensorStallCoincidence: a frozen cycle never carries a tensor "
           "[integration][tensor][timing][contention]") {
     // 4 warps (config default): warp 0 chains TMMAs; warps 1-3 each run a
     // steady LW(miss)+ALU+MUL loop that is the writeback-stall source.
-    constexpr int32_t kTmmaIters = 150;     // ~33 + 149*16 ~= 2417 cycles alone: a long window
+    constexpr int32_t kTmmaIters = 150;     // ~36 + 149*16 ~= 2420 cycles alone: a long window
     constexpr int32_t kMemIters = 400;      // dense LDST/ALU/MUL traffic spanning that window
     constexpr int32_t kTmemRow = 5;
     // Filler instructions ahead of the tensor block shift the TMMA chain's
@@ -206,13 +206,15 @@ TEST_CASE("TensorStallCoincidence: a frozen cycle never carries a tensor "
     // measurement rather than derived, and it has to be re-measured whenever
     // either period moves — including when the freeze itself moves, as it
     // does under the registered writeback stall, whose frozen cycle is one
-    // past the arbitration cycle. Measured coincidence counts across the
-    // sweep: 0 yields 7; 13, 17, 18 and 28 yield 1 each; 14, 16 and 20 yield
-    // 9 each; 19 yields 6; and 5, 10, 15, 21, 22, 24, 26 and 30 yield none.
-    // 20 is taken because it is a peak whose neighbour at 19 is also strongly
-    // non-zero, so it is not a knife edge — the claim needs only one
-    // coincidence, and nine of them is margin against phase drift.
-    constexpr int32_t kTensorPhasePrologue = 20;
+    // past the arbitration cycle, and the tensor array's in-array latency,
+    // which sets where in the window each completion falls. Measured
+    // coincidence counts across a 0..100 sweep are non-zero only at 10 (1),
+    // 25 (3), 34 (1), 39 (3), 41 (3), 43 (1), 49 (2), 52 (2), 54 (2), 56 (2),
+    // 58 (2), 59 (1), 61 (3), 73 (3), 77 (2), 78 (3), 81 (2), 84 (3), 93 (3)
+    // and 95 (4). 58 is taken because it sits in the densest band, 52..61,
+    // where its neighbours at 56 and 59 are also non-zero, so it is not a
+    // knife edge — the claim needs only one coincidence.
+    constexpr int32_t kTensorPhasePrologue = 58;
 
     SimConfig config;
     config.num_warps = 4;

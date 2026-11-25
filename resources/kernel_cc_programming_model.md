@@ -29,7 +29,7 @@ once) pays a larger gap — see Performance guidance below.
 >    *performance* choice rather than a correctness requirement — see
 >    "Performance guidance."
 > 2. **Weight-stationary tensor core, not a per-lane accumulator file.** A 16x16
->    systolic array computes 16x16x16 INT8xINT8->INT32 tile matmuls directly out
+>    dot-product array computes 16x16x16 INT8xINT8->INT32 tile matmuls directly out
 >    of the shared-memory scratchpad, accumulating into a dedicated SM-global
 >    Tensor Memory (TMEM) — not the GPRs, not per-lane. `gpu_tmma_lo`/
 >    `gpu_tmma_hi` enqueue one tile-matmul each; `gpu_tmemrd` reads a full TMEM
@@ -332,7 +332,7 @@ accidental divergence in a kernel you expect to stay uniform.
 
 ### The tensor core
 
-A weight-stationary 16x16 systolic array computes 16x16x16 INT8xINT8->INT32
+A weight-stationary 16x16 dot-product array computes 16x16x16 INT8xINT8->INT32
 tile matmuls directly out of shared memory, accumulating into TMEM (a
 dedicated SM-global memory, distinct from the GPRs and from shared memory).
 `row` is a compile-time literal 0..4095 in every call below (encoded as a

@@ -291,7 +291,7 @@ TEST_CASE("SmemStreamArbitration: a bank-conflict-heavy SHLD delays a following 
 // at the TMMA's full completion (spec sec 4.6.1/5.7). A lone TMMA followed
 // immediately by an SHLD: ownership releases once the operand staging
 // buffer's fill has finished -- long before the stream itself finishes, let
-// alone the full ~3*array_dim+mac_pipe-cycle completion latency -- so the queued
+// alone the full array_dim + L + rmw_pipe completion latency -- so the queued
 // SHLD retires (drains through SharedMemoryUnit) BEFORE the TMMA's
 // completion fires.
 //

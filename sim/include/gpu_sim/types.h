@@ -20,8 +20,8 @@ static constexpr uint32_t NUM_REGS = 32;
 // Tensor Memory (TMEM) column count == warp size: TMEM column c always maps
 // 1:1 to GPRF/SMEM lane c for every TMEM<->GPRF/SMEM movement (spec sec 7.1).
 static constexpr uint32_t TMEM_BANKS = 32;
-// Weight-stationary systolic array dimension: K = M = N = this value (square 16x16x16
-// tile matmuls only, spec sec 2.2).
+// Tensor array dimension: K = M = N = this value (square 16x16x16 tile matmuls only,
+// spec sec 2.2).
 static constexpr uint32_t TENSOR_ARRAY_DIM = 16;
 
 using WarpData = std::array<Word, WARP_SIZE>;

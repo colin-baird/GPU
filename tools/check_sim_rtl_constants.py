@@ -543,6 +543,7 @@ struct TensorSchedule {{
     uint64_t array_dim_;
     uint64_t mac_pipeline_depth_;
     uint64_t array_input_stage_depth_;
+    uint64_t sum_pipeline_depth_;
     uint64_t rmw_pipeline_depth_;
     uint64_t array_latency() const {{ {lat} }}
     uint64_t tmma_completion_offset() const {{ {tmma} }}
@@ -552,6 +553,7 @@ inline TensorSchedule tensor_schedule(const SimConfig& c) {{
     t.array_dim_ = c.tensor_array_dim;
     t.mac_pipeline_depth_ = c.tensor_mac_pipeline_depth;
     t.array_input_stage_depth_ = c.tensor_array_input_stage_depth;
+    t.sum_pipeline_depth_ = c.tensor_sum_pipeline_depth;
     t.rmw_pipeline_depth_ = c.tmem_rmw_pipeline_depth;
     return t;
 }}
@@ -803,6 +805,7 @@ PAIRS = [
          "tensor_pkg::TENSOR_ARRAY_DIM", headers=(H_TYPES,)),
     _cfg("tensor_mac_pipeline_depth", "tensor_pkg::TENSOR_MAC_PIPE"),
     _cfg("tensor_array_input_stage_depth", "tensor_pkg::TENSOR_ARRAY_IN_STAGE"),
+    _cfg("tensor_sum_pipeline_depth", "tensor_pkg::TENSOR_SUM_PIPE"),
     _cfg("tmem_rmw_pipeline_depth", "tensor_pkg::TMEM_RMW_PIPE"),
     Pair("tensor_array_latency", "probe::tensor_schedule(cfg).array_latency()",
          (F_TENSOR_CPP, r"\bTensorUnit::array_latency\s*\("), "tensor_pkg::TENSOR_ARRAY_LAT",

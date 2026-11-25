@@ -53,7 +53,9 @@ void TensorBoundaryTraceWriter::begin(uint64_t real_cycle,
          << " rmw_pipeline_depth=" << config_.rmw_pipeline_depth
          << " tensor_fifo_depth=" << config_.tensor_fifo_depth
          << " shared_mem_banks=" << config_.shared_mem_banks
-         << " num_warps=" << config_.num_warps << "\n"
+         << " num_warps=" << config_.num_warps
+         << " array_in_stage=" << config_.array_in_stage
+         << " sum_pipeline_depth=" << config_.sum_pipeline_depth << "\n"
          << "ANCHOR real=" << real_cycle << " logical=" << logical_cycle
          << "\n";
 }

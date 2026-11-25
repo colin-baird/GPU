@@ -3,16 +3,18 @@
 // DUT boundary driven:   the ARRIVAL HEAD (seq_valid_q / seq_cmd_q) from the
 //                        capture's OP_ACCEPT stream with a greedy handoff
 //                        emulating tensor_cmd_fe, `str_take` at the capture's
-//                        own op START cycles, the read-out index port on the
-//                        stream schedule those starts imply, the scratchpad
+//                        own op START cycles, the activation read-out index
+//                        port on the stream schedule those starts imply, the
+//                        scratchpad
 //                        return from the seeded operand generator, and
 //                        `smem_port_busy_q` reconstructed from the capture's
 //                        own ownership stream.
 // DUT boundary observed: the whole SMEM side — smem_req, smem_acquire,
 //                        smem_owned_q, smem_rd_en and smem_rd_addr — compared
 //                        against the capture's SMEM_EVENT stream cycle for
-//                        cycle and address for address, plus the read-out
-//                        ports against the operand oracle.
+//                        cycle and address for address, plus the read-out port
+//                        and, on each tile's weight-commit cycle, its weight
+//                        plane against the operand oracle.
 //
 // WHY THIS IS THE STRONGEST CHECK IN THE ROUND. The SMEM_EVENT stream was
 // recorded from the timing model's OWN fill engine — `compute_fill_read()` and
@@ -30,9 +32,9 @@
 //     rather than an independent one — and it is called out as such — while
 //     GRANT_REQUEST, RELEASE and every READ address stay fully independent
 //     expectations.
-//   * `str_take` is the future stream sequencer's, which does not exist yet.
-//     The capture's start cycles are used directly (a TMMA's weight-stream
-//     start, a TMEMLD/TMEMZ's execute cycle), which is the schedule the timing
+//   * `str_take` is the stream sequencer's, which this replay does not
+//     include. The capture's start cycles are used directly (a TMMA's start,
+//     a TMEMLD/TMEMZ's execute cycle), which is the schedule the timing
 //     model itself ran — so a unit that cannot present a ready operand at one
 //     of them is reported, rather than being handed a slower schedule it could
 //     meet.
@@ -115,17 +117,13 @@ uint64_t pack_cmd(uint32_t op, uint32_t warp, uint32_t row, bool hi,
 // The registered outputs this replay holds across a frozen cycle.
 struct RegSample {
     bool owned = false;
-    bool w_valid = false;
     bool a_valid = false;
     bool burst_valid = false;
-    std::array<uint8_t, DIM> w_data{};
     std::array<uint8_t, DIM> a_data{};
 
     bool matches(const RegSample& o) const {
-        return owned == o.owned && w_valid == o.w_valid &&
-               a_valid == o.a_valid && burst_valid == o.burst_valid &&
-               (!w_valid || w_data == o.w_data) &&
-               (!a_valid || a_data == o.a_data);
+        return owned == o.owned && a_valid == o.a_valid &&
+               burst_valid == o.burst_valid && (!a_valid || a_data == o.a_data);
     }
 };
 
@@ -140,8 +138,7 @@ struct CombSample {
     bool seq_take = false;
     bool str_valid = false;
     bool str_ready = false;
-    unsigned w_slot = 0;
-    unsigned a_slot = 0;
+    unsigned slot = 0;
 };
 
 struct Dut {
@@ -151,11 +148,7 @@ struct Dut {
         core.seq_valid_q = valid ? 1 : 0;
         core.seq_cmd_q = cmd;
     }
-    void drive_index(bool w_en, unsigned w_slot, unsigned w_row, bool a_en,
-                     unsigned a_slot, unsigned a_row) {
-        core.w_rd_en = w_en ? 1 : 0;
-        core.w_rd_slot = static_cast<uint8_t>(w_slot);
-        core.w_rd_row = static_cast<uint8_t>(w_row);
+    void drive_index(bool a_en, unsigned a_slot, unsigned a_row) {
         core.a_rd_en = a_en ? 1 : 0;
         core.a_rd_slot = static_cast<uint8_t>(a_slot);
         core.a_rd_row = static_cast<uint8_t>(a_row);
@@ -179,21 +172,22 @@ struct Dut {
         c.seq_take = core.seq_take != 0;
         c.str_valid = core.str_valid != 0;
         c.str_ready = core.str_ready != 0;
-        c.w_slot = static_cast<unsigned>(core.str_w_slot);
-        c.a_slot = static_cast<unsigned>(core.str_a_slot);
+        c.slot = static_cast<unsigned>(core.str_slot);
         return c;
+    }
+
+    // Byte c of logical row r of slot s's weight plane, as the flops hold it.
+    uint8_t plane_byte(unsigned s, unsigned r, unsigned c) const {
+        const unsigned word = (s * DIM + r) * (DIM / 4) + c / 4;
+        return static_cast<uint8_t>((core.w_plane_q[word] >> (8 * (c % 4))) & 0xFFu);
     }
 
     RegSample sample() const {
         RegSample s;
         s.owned = core.smem_owned_q != 0;
-        s.w_valid = core.w_rd_valid_q != 0;
         s.a_valid = core.a_rd_valid_q != 0;
         s.burst_valid = core.burst_data_valid_q != 0;
         for (unsigned i = 0; i < DIM; i++) {
-            s.w_data[i] =
-                static_cast<uint8_t>((core.w_rd_data_q[i / 4] >> (8 * (i % 4))) &
-                                     0xFFu);
             s.a_data[i] =
                 static_cast<uint8_t>((core.a_rd_data_q[i / 4] >> (8 * (i % 4))) &
                                      0xFFu);
@@ -210,9 +204,6 @@ std::string hex(uint64_t value) {
 
 // One driven read-out index.
 struct IndexDrive {
-    bool w_en = false;
-    unsigned w_row = 0;
-    size_t w_op = 0;
     bool a_en = false;
     unsigned a_row = 0;
     size_t a_op = 0;
@@ -318,12 +309,12 @@ int main(int argc, char** argv) {
         }
         Driven entry;
         entry.available = accept.cycle + 1;
-        // A TMMA's start is its weight-stream start; an overwrite op's is its
+        // A TMMA's start is its own start cycle S; an overwrite op's is its
         // single execute cycle, MOVE_COMPLETION before the row write the uniform
         // completion rule puts its completion on (S+1 drives tensor_mem's
         // overwrite port, S+2 presents the write).
         entry.start = op.type == TraceOpType::TMMA
-                          ? op.weight_start
+                          ? op.tmma_start
                           : op.completion_cycle - MOVE_COMPLETION;
         entry.packed = pack_cmd(op_code(op.type), op.warp, op.effective_row,
                                 op.tmma_hi, op.a_base, op.b_base);
@@ -403,50 +394,41 @@ int main(int argc, char** argv) {
     //
     // The unit allocates ONE pair slot round-robin on every fill; both stores
     // of that slot are written by the same fill. Deriving it here rather than
-    // sampling str_w_slot makes it an EXPECTATION: the tile-row oracle below
-    // reads the slot this says, so a unit that allocated differently returns
-    // another op's tile, and the take-cycle cross-check catches it directly.
+    // sampling str_slot makes it an EXPECTATION: the tile-row and plane oracles
+    // below read the slot this says, so a unit that allocated differently
+    // returns another op's tile, and the take-cycle cross-check catches it
+    // directly.
     const unsigned slots = SimConfigDefaults::pair_slots();
-    std::vector<unsigned> w_slot_of(driven.size(), 0);
-    std::vector<unsigned> a_slot_of(driven.size(), 0);
+    std::vector<unsigned> slot_of(driven.size(), 0);
     {
         unsigned alloc = 0;
         for (size_t i = 0; i < driven.size(); i++) {
             if (driven[i].type != TraceOpType::TMMA) continue;
-            w_slot_of[i] = alloc;
-            a_slot_of[i] = alloc;
+            slot_of[i] = alloc;
             alloc = (alloc + 1u) % slots;
         }
     }
 
-    // ---- the read-out index schedule ---------------------------------------
+    // ---- the read-out index schedule and the weight commits -----------------
     //
-    // The RD_LEAD-deep read-out obliges the sequencer to lead: weight beat r of
-    // a tile starting at S is indexed at S+r-RD_LEAD and activation beat i at
-    // S+i-RD_LEAD+1.
+    // The RD_LEAD-deep read-out obliges the sequencer to lead: activation beat
+    // i of a tile starting at S is indexed at S+i-RD_LEAD+1. tensor_array reads
+    // the slot's weight plane on S + 1 + array_in_stage, so the plane must hold
+    // the tile then.
     std::map<uint64_t, IndexDrive> index_at;
+    std::map<uint64_t, size_t> commit_at;
     for (size_t i = 0; i < driven.size(); i++) {
         if (driven[i].type != TraceOpType::TMMA) continue;
         const uint64_t S = driven[i].start;
         // Its lead precedes the anchor.
         if (S < trace.anchor_logical + RD_LEAD) continue;
-        for (unsigned r = 0; r < DIM; r++) {
-            IndexDrive& slot = index_at[S + r - RD_LEAD];
-            if (slot.w_en) {
-                std::cerr << "replay_tensor_stage: two weight runs want the "
-                             "same index cycle -- the capture's starts are "
-                             "closer together than a tile stream\n";
-                return 2;
-            }
-            slot.w_en = true;
-            slot.w_row = r;
-            slot.w_op = i;
-        }
+        commit_at[S + 1 + trace.config.array_in_stage] = i;
         for (unsigned k = 0; k < DIM; k++) {
             IndexDrive& slot = index_at[S + k - RD_LEAD + 1];
             if (slot.a_en) {
                 std::cerr << "replay_tensor_stage: two activation runs want the "
-                             "same index cycle\n";
+                             "same index cycle -- the capture's starts are "
+                             "closer together than a tile stream\n";
                 return 2;
             }
             slot.a_en = true;
@@ -507,7 +489,7 @@ int main(int argc, char** argv) {
     dut.core.smem_port_busy_q = 0;
     dut.core.str_take = 0;
     dut.drive_command(false, 0);
-    dut.drive_index(false, 0, 0, false, 0, 0);
+    dut.drive_index(false, 0, 0);
     std::array<uint8_t, 128> zero_row{};
     dut.drive_row(zero_row, banks);
     for (int i = 0; i < 2; i++) {
@@ -545,9 +527,8 @@ int main(int argc, char** argv) {
         const auto index = index_at.find(logical);
         IndexDrive drive_index;
         if (index != index_at.end()) drive_index = index->second;
-        dut.drive_index(drive_index.w_en, w_slot_of[drive_index.w_op],
-                        drive_index.w_row, drive_index.a_en,
-                        a_slot_of[drive_index.a_op], drive_index.a_row);
+        dut.drive_index(drive_index.a_en, slot_of[drive_index.a_op],
+                        drive_index.a_row);
         dut.drive_row(pending_row, banks);
         rtl_replay::drive_stall(dut.core, freeze);
 
@@ -620,19 +601,34 @@ int main(int argc, char** argv) {
             // The slot allocation, cross-checked where the admitted view is
             // guaranteed to be the op about to start.
             if (take_now && driven[next_start].type == TraceOpType::TMMA) {
-                if (comb.w_slot != w_slot_of[next_start]) {
+                if (comb.slot != slot_of[next_start]) {
                     return report_divergence(
-                        {real, logical, "str_w_slot (pair-slot round robin)",
-                         std::to_string(w_slot_of[next_start]),
-                         std::to_string(comb.w_slot)});
+                        {real, logical, "str_slot (pair-slot round robin)",
+                         std::to_string(slot_of[next_start]),
+                         std::to_string(comb.slot)});
                 }
-                if (comb.a_slot != a_slot_of[next_start]) {
-                    return report_divergence(
-                        {real, logical,
-                         "str_a_slot (activation-store round robin)",
-                         std::to_string(a_slot_of[next_start]),
-                         std::to_string(comb.a_slot)});
+            }
+
+            // The weight plane on its tile's commit cycle, against the oracle.
+            const auto commit = commit_at.find(logical);
+            if (commit != commit_at.end()) {
+                const size_t op = commit->second;
+                const Tile8 tile = generated_tile(options.seed, driven[op].b_base);
+                for (unsigned r = 0; r < DIM; r++) {
+                    for (unsigned c = 0; c < DIM; c++) {
+                        const uint8_t want = static_cast<uint8_t>(tile[r][c]);
+                        const uint8_t got = dut.plane_byte(slot_of[op], r, c);
+                        if (got != want) {
+                            return report_divergence(
+                                {real, logical,
+                                 "w_plane_q slot " + std::to_string(slot_of[op]) +
+                                     " row " + std::to_string(r) + " byte " +
+                                     std::to_string(c) + " (on its commit cycle)",
+                                 hex(want), hex(got)});
+                        }
+                    }
                 }
+                rows_checked += DIM;
             }
         }
 
@@ -656,26 +652,6 @@ int main(int argc, char** argv) {
         // once cycle X + RD_LEAD - 1 has been driven.
         const auto indexed = index_at.find(logical - (RD_LEAD - 1));
         if (indexed != index_at.end()) {
-            if (indexed->second.w_en) {
-                if (!now.w_valid) {
-                    return report_divergence({real, logical, "w_rd_valid_q",
-                                              "1", "0"});
-                }
-                const Tile8 tile =
-                    generated_tile(options.seed, driven[indexed->second.w_op].b_base);
-                for (unsigned c = 0; c < DIM; c++) {
-                    const uint8_t want =
-                        static_cast<uint8_t>(tile[indexed->second.w_row][c]);
-                    if (now.w_data[c] != want) {
-                        return report_divergence(
-                            {real, logical,
-                             "w_rd_data_q[" + std::to_string(c) + "] (weight row " +
-                                 std::to_string(indexed->second.w_row) + ")",
-                             hex(want), hex(now.w_data[c])});
-                    }
-                }
-                rows_checked++;
-            }
             if (indexed->second.a_en) {
                 if (!now.a_valid) {
                     return report_divergence({real, logical, "a_rd_valid_q",

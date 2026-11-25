@@ -1,0 +1,13 @@
+{
+  "checks": {
+    "impl_status": {"eq": "Successful"},
+    "dsp": {"eq": 256},
+    "bram_tile": {"eq": 0},
+    "uram": {"eq": 0},
+    "lut_mem": {},
+    "lut": {},
+    "ff": {"le": 6700},
+    "worst_setup_slack_ns": {}
+  },
+  "note": "V15, the dot-product-unit array at 4.000 ns: 256 multipliers, one DSP48E2 each, no block RAM. The ff bound catches tap registers leaving the blocks: round 0 measured 6,642 flops (1,642 in the array, the rest probe harness), and 2,048 weight registers in fabric would break it. LUT, LUTRAM/SRL and slack are census. Record and reasons: README.md, probe V15."
+}

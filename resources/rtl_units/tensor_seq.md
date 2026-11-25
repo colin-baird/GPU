@@ -8,11 +8,11 @@ Sim mirror: `TensorUnit` (`sim/src/timing/tensor_unit.cpp`): `compute_pipeline_e
 ## Contract
 
 The unit decides when the op at `tensor_stage`'s admitted head starts, and drives the
-operand beat runs that feed `tensor_array` once a TMMA has started. It holds no storage:
-two beat counters, two order countdowns, a descriptor register and three short shift
-chains (`tmma_take_sr_q`, `done_pipe_q`, `ld_lag_q`).
+activation beat run that feeds `tensor_array` once a TMMA has started. It holds no storage:
+one beat counter, two order countdowns, a descriptor register, three short shift chains
+(`tmma_take_sr_q`, `done_pipe_q`, `ld_lag_q`) and the run's slot delay line.
 
-**Admitted-op view in** (`str_valid`, `str_cmd`, slots, `str_ready_next3`): REGISTERED
+**Admitted-op view in** (`str_valid`, `str_cmd`, `str_slot`, `str_ready_next3`): REGISTERED
 forward, show-ahead, except that for an op on `tensor_stage`'s same-cycle head bypass
 `str_valid` is its admission cone (the data are still flops). `str_ready_next3` is the
 start gate `TENSOR_RD_LEAD` cycles early. `str_queued` is `str_valid` without the bypass.
@@ -26,9 +26,12 @@ take is gated here.
 **Read-out index out** (COMBINATIONAL forward): captured by `tensor_stage`'s index-capture
 registers at the end of the cycle; data returns `TENSOR_RD_LEAD` cycles later.
 
-**Array streams out**: `tensor_stage`'s read-port outputs wired straight through. This unit
-is the only driver of those read ports and drives them on beat cycles alone, so
-`w_rd_valid_q` is already the beat valid, aligned to its data and frozen by the same wire.
+**Array stream out**: `tensor_stage`'s activation read-port outputs wired straight through.
+This unit is the only driver of that read port and drives it on beat cycles alone, so
+`a_rd_valid_q` is already the beat valid, aligned to its data and frozen by the same wire.
+`a_row_slot_q` (REGISTERED forward) is the run's pair slot register delayed
+`TENSOR_RD_LEAD` cycles under the freeze enable, so each beat carries the slot of the
+index that fetched it; `tensor_array` selects that slot's weight plane at its commit.
 
 **Descriptor out** (REGISTERED forward, to `tensor_drain`): one pulse per started op, in
 start order, at most one per cycle, plus the separate `desc_done_q` wire.
@@ -49,7 +52,7 @@ The start cycle S of the op at the head is the later of two bounds.
 
 | Case | Bound | Counter |
 |---|---|---|
-| TMMA after TMMA | S ≥ prev_S + DIM (weight runs abut) | `cad_cnt_q` |
+| TMMA after TMMA | S ≥ prev_S + DIM (activation runs abut) | `cad_cnt_q` |
 | move after TMMA, anything after a move | S ≥ prev_C | `comp_cnt_q` |
 
 prev_C is the previous op's chain point (§4.6.1): a TMMA's completion,
@@ -57,14 +60,14 @@ S + `TENSOR_TMMA_LAT`; S + `TENSOR_MOVE_LAT` for a `TMEMZ`; S + `TENSOR_TMEMLD_B
 a `TMEMLD`, whose scratchpad window is its whole burst. A move retires one cycle after its
 chain point, when the drain presents its write.
 
-**(b) The start gate**: a TMMA's weight run begins only once both operands are resident
+**(b) The start gate**: a TMMA starts only once both operands are resident
 (`str_ready_next3`). Moves read no staging slot and are not bound by it.
 
 **Commit lead follows physical binding.** A start is committed at or before S:
 
 | Op | Binds on its take | Commit | Take |
 |---|---|---|---|
-| TMMA | staging read ports; beat 0 on the array at S | S - `TENSOR_RD_LEAD` | S (`tmma_take_sr_q`) |
+| TMMA | staging read port; activation beat 0 on the array at S + 1 | S - `TENSOR_RD_LEAD` | S (`tmma_take_sr_q`) |
 | TMEMZ | nothing | max(head-visible, S - `TENSOR_RD_LEAD`) | commit |
 | TMEMLD | scratchpad port; first burst read on the take cycle | S | S |
 
@@ -76,14 +79,12 @@ drives its row write at A+2 and has it presented at A+3. The clamp delays the co
 
 **Index and data.** An index driven at X is on the read port at X + `TENSOR_RD_LEAD`:
 
-| Port | Beat | Index cycle | Data = array beat |
-|---|---|---|---|
-| W | r = 0..DIM-1 | S + r - `TENSOR_RD_LEAD` | S + r |
-| A | i = 0..DIM-1 | S + i + 1 - `TENSOR_RD_LEAD` | S + i + 1 |
+| Beat | Index cycle | Data = array beat |
+|---|---|---|
+| i = 0..DIM-1 | S + i + 1 - `TENSOR_RD_LEAD` | S + i + 1 |
 
-Both index runs are DIM cycles and the A run is the W run delayed by one, so the array's
-+1 rule holds by construction. The next back-to-back commit falls one cycle after this run's
-last W index, so runs abut on both ports.
+The index run is DIM cycles from commit + 1. The next back-to-back commit falls on this
+run's last index cycle, so runs abut.
 
 **Descriptor cycle P = commit + 1:**
 
@@ -116,15 +117,15 @@ Named properties are in `rtl/formal/tensor_seq_sva.sv`.
    exclude it (`CAD_LOAD` is far above the lead); `tmma_pend` makes it hold for any DIM.
    `p_no_double_take` checks that no command word is taken twice in a row; a second TMMA
    commit inside the lead takes the op behind, which that property misses, but it breaks
-   `p_w_row_in_order` and `p_desc_tracks_commit`. The TB and SVA run at DIM = 16 only, so
+   `p_a_row_in_order` and `p_desc_tracks_commit`. The TB and SVA run at DIM = 16 only, so
    the `tmma_pend` arm itself is unchecked.
 2. **A TMMA takes exactly `TENSOR_RD_LEAD` after its commit.** Checked by
    `p_tmma_take_at_lead`, `p_tmma_take_is_due`.
 3. **A `TMEMLD` takes only under the grant.** Checked by `p_tmemld_take_owns_port`.
-4. **Runs.** DIM beats in order, the A run one cycle behind the W run, slots stable, and
-   a run only behind a satisfied gate. Checked by `p_w_row_in_order`, `p_w_run_unbroken`,
-   `p_a_row_in_order`, `p_a_run_unbroken`, `p_a_follows_w`, `p_a_only_after_w`,
-   `p_w_slot_stable`, `p_a_slot_stable`, `p_run_needs_gate`.
+4. **Run.** DIM beats in order from commit + 1, the slot stable, and a run only behind a
+   satisfied gate. Checked by `p_a_row_in_order`, `p_a_run_unbroken`, `p_a_slot_stable`,
+   `p_run_needs_gate`; the run's offset from the commit by `p_tmma_take_at_lead` and
+   `p_tmma_take_is_due`, whose shadow counts from the run's first index.
 5. **One descriptor per cycle, one completion per cycle.** At most one op commits per
    cycle. `desc_done_q` is a wire of its own because a `TMEMZ`'s descriptor rides its
    commit and its chain point comes r + 1 cycles later. Holding the descriptor back to C
@@ -150,8 +151,9 @@ Named properties are in `rtl/formal/tensor_seq_sva.sv`.
 
 ## Why this shape
 
-**Commit lead by binding, not class.** A TMMA must have weight beat 0 on the array at S
-through a `TENSOR_RD_LEAD`-deep read-out. A `TMEMZ` moves no data and claims no slot or
+**Commit lead by binding, not class.** A TMMA must have activation beat 0 on the array at
+S + 1 through a `TENSOR_RD_LEAD`-deep read-out, so its first index is at
+S + 1 - `TENSOR_RD_LEAD` and its commit one cycle earlier. A `TMEMZ` moves no data and claims no slot or
 port; `tensor_stage`'s take for it is a queue pop, so it takes the same lead. A `TMEMLD`'s
 first burst read is presented on the take cycle under the grant, so it cannot lead.
 
@@ -183,10 +185,10 @@ request and acquire the grant early, and since its start gate is the grant, star
   since the grant register and `smem_acquire` are freeze-gated, but it is a real-time
   disagreement with the model, which recomputes the condition every evaluate.
 
-**Counter-direct index legs.** `w_rd_row` / `a_rd_row` are the beat counters, which idle
-at 0, beat 0's value, so the first index needs no mux. The slot legs are at most one 2:1
-mux. The leg crosses a module boundary into `tensor_stage`'s capture registers, so it is
-kept to a counter and a mux.
+**Counter-direct index legs.** `a_rd_row` is the beat counter, which idles at 0, beat 0's
+value, so the first index needs no mux, and `a_rd_slot` is a register loaded at the commit.
+The leg crosses a module boundary into `tensor_stage`'s capture registers, so it is kept to
+a counter and a register.
 
 **No descriptor buffering.** At most one op commits per cycle and the descriptor is
 consumed as a stream, so one payload register carries it. No numeric timing field is

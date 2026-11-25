@@ -99,6 +99,8 @@ module synth_probe_tensor_stage (
     // Number of 128-bit partial folds over it: a wide XOR tree in one stage is
     // harness critical path, even off a registered output.
     localparam int HOLD_PARTS = HOLD_W / CHUNK_W;                  // 4
+    // The weight planes, folded per 128-bit row for the same reason.
+    localparam int PLANE_ROWS = SLOTS * DIM;                       // 32
     // The §4.7 freeze replica bank the cluster drives this unit from: one copy
     // per tile store — weight and activation, per pair slot — plus one for the
     // control state (the unit's FREEZE map holds the assignment).
@@ -106,7 +108,7 @@ module synth_probe_tensor_stage (
 
     // ---- stimulus ---------------------------------------------------------
     // One 512-bit shift register supplies the fill return (all distinct
-    // bits), the command record, and the read indices; a small control shifter
+    // bits), the command record, and the read index; a small control shifter
     // supplies the handshake requests.
     logic [FILL_W-1:0] data_q;
     logic [7:0]        ctrl_q;
@@ -126,9 +128,6 @@ module synth_probe_tensor_stage (
     // Registered stimulus decode: every DUT input below is a flop output.
     logic                seq_valid_q;
     logic                inflight_full_q;
-    logic                w_rd_en;
-    logic [SLOT_W-1:0]   w_rd_slot;
-    logic [ROW_W-1:0]    w_rd_row;
     logic                a_rd_en;
     logic [SLOT_W-1:0]   a_rd_slot;
     logic [ROW_W-1:0]    a_rd_row;
@@ -141,20 +140,16 @@ module synth_probe_tensor_stage (
         if (!rst_n) begin
             seq_valid_q      <= 1'b0;
             inflight_full_q  <= 1'b0;
-            w_rd_en          <= 1'b0;
             a_rd_en          <= 1'b0;
             smem_port_busy_q <= 1'b0;
             stall <= '0;
             take_en_q        <= 1'b0;
             start_gap        <= 1'b0;
-            w_rd_slot        <= '0;
             a_rd_slot        <= '0;
-            w_rd_row         <= '0;
             a_rd_row         <= '0;
         end else begin
             seq_valid_q      <= ctrl_q[0];
             inflight_full_q  <= ctrl_q[1] && data_q[3];
-            w_rd_en          <= ctrl_q[2];
             a_rd_en          <= ctrl_q[3];
             smem_port_busy_q <= ctrl_q[4] && data_q[5];
             // Stall storm: bursty, and REAL. The term must actually go high
@@ -164,9 +159,7 @@ module synth_probe_tensor_stage (
             stall <= {STALL_REPL{ctrl_q[5] && data_q[7]}};
             take_en_q        <= ctrl_q[6];
             start_gap        <= ctrl_q[7] && data_q[13];
-            w_rd_slot        <= data_q[CMD_W +: SLOT_W];
             a_rd_slot        <= data_q[CMD_W+SLOT_W +: SLOT_W];
-            w_rd_row         <= data_q[CMD_W+2*SLOT_W +: ROW_W];
             a_rd_row         <= data_q[CMD_W+2*SLOT_W+ROW_W +: ROW_W];
         end
     end
@@ -175,15 +168,13 @@ module synth_probe_tensor_stage (
     logic                str_valid;
     logic                str_queued;
     tensor_pkg::tensor_cmd_t str_cmd;
-    logic [SLOT_W-1:0]   str_w_slot;
-    logic [SLOT_W-1:0]   str_a_slot;
+    logic [SLOT_W-1:0]   str_slot;
     logic                str_uses_slot;
     logic                str_ready;
     logic                str_ready_next3;
-    logic                w_rd_valid_q;
-    logic [CHUNK_W-1:0]  w_rd_data_q;
     logic                a_rd_valid_q;
     logic [CHUNK_W-1:0]  a_rd_data_q;
+    logic [PLANE_ROWS*CHUNK_W-1:0] w_plane_q;
     logic                smem_rd_en;
     logic [ADDR_W-1:0]   smem_rd_addr;
     logic                burst_data_valid_q;
@@ -211,21 +202,16 @@ module synth_probe_tensor_stage (
         .str_valid         (str_valid),
         .str_queued        (str_queued),
         .str_cmd           (str_cmd),
-        .str_w_slot        (str_w_slot),
-        .str_a_slot        (str_a_slot),
+        .str_slot          (str_slot),
         .str_uses_slot     (str_uses_slot),
         .str_ready         (str_ready),
         .str_ready_next3   (str_ready_next3),
-        .w_rd_en           (w_rd_en),
-        .w_rd_slot         (w_rd_slot),
-        .w_rd_row          (w_rd_row),
         .a_rd_en           (a_rd_en),
         .a_rd_slot         (a_rd_slot),
         .a_rd_row          (a_rd_row),
-        .w_rd_valid_q      (w_rd_valid_q),
-        .w_rd_data_q       (w_rd_data_q),
         .a_rd_valid_q      (a_rd_valid_q),
         .a_rd_data_q       (a_rd_data_q),
+        .w_plane_q         (w_plane_q),
         .smem_rd_en        (smem_rd_en),
         .smem_rd_addr      (smem_rd_addr),
         .smem_rd_data_q    (data_q),
@@ -250,12 +236,12 @@ module synth_probe_tensor_stage (
     // probe's own fold tree on top of the DUT's combinational cone. Folding
     // them in the same cycle added 2-3 ALM levels of pure harness artifact,
     // which is what the second P9 pass measured on the admission cone.
-    localparam int CTL_W = 4 + ADDR_W + 2 + CMD_W + 2*SLOT_W + 3;   // str_valid + str_queued
+    localparam int CTL_W = 4 + ADDR_W + 2 + CMD_W + SLOT_W + 3;   // str_valid + str_queued
     logic [CTL_W-1:0] ctl_cap_q;
 
     // Registered outputs and the wide data buses keep the partial-fold form:
     // they are already flop-to-flop, so no capture stage is owed.
-    logic                  fold_w_q;
+    logic [PLANE_ROWS-1:0] fold_w_q;
     logic                  fold_a_q;
     logic                  fold_reg_q;
     logic [HOLD_PARTS-1:0] fold_hold_q;
@@ -263,26 +249,27 @@ module synth_probe_tensor_stage (
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             ctl_cap_q   <= '0;
-            fold_w_q    <= 1'b0;
+            fold_w_q    <= '0;
             fold_a_q    <= 1'b0;
             fold_reg_q  <= 1'b0;
             fold_hold_q <= '0;
             fold_q      <= 1'b0;
         end else begin
             ctl_cap_q  <= {seq_take, smem_acquire, smem_req, smem_rd_en,
-                           smem_rd_addr, str_valid, str_queued, str_cmd, str_w_slot,
-                           str_a_slot, str_uses_slot, str_ready,
-                           str_ready_next3};
-            fold_w_q   <= ^w_rd_data_q;
+                           smem_rd_addr, str_valid, str_queued, str_cmd, str_slot,
+                           str_uses_slot, str_ready, str_ready_next3};
+            for (int unsigned k = 0; k < PLANE_ROWS; k++) begin
+                fold_w_q[k] <= ^w_plane_q[k*CHUNK_W +: CHUNK_W];
+            end
             fold_a_q   <= ^a_rd_data_q;
             // Every stall replica is folded in as well: a replica the
             // fitter could sweep is a replica this probe did not price.
-            fold_reg_q <= ^{w_rd_valid_q, a_rd_valid_q, burst_data_valid_q,
-                            smem_owned_q, stall};
+            fold_reg_q <= ^{a_rd_valid_q, burst_data_valid_q, smem_owned_q,
+                            stall};
             for (int unsigned k = 0; k < HOLD_PARTS; k++) begin
                 fold_hold_q[k] <= ^burst_hold_q[k*CHUNK_W +: CHUNK_W];
             end
-            fold_q     <= fold_w_q ^ fold_a_q ^ fold_reg_q ^ (^ctl_cap_q)
+            fold_q     <= (^fold_w_q) ^ fold_a_q ^ fold_reg_q ^ (^ctl_cap_q)
                         ^ (^fold_hold_q);
         end
     end

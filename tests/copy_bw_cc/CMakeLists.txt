@@ -2,7 +2,7 @@
 # into the scratchpad through the async copy engine with no consumer, so the
 # achieved read bandwidth is bounded by the engine's outstanding-read budget and
 # external memory rather than by a downstream unit's drain rate. Its reason for
-# existing is that a matmul cannot answer that question: there the systolic
+# existing is that a matmul cannot answer that question: there the tensor
 # array paces the fetcher, and the bandwidth observed is demand-limited.
 add_gpu_kernel(copy_bw_cc_kernel OPT -O1
     SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/copy_bw_kernel.c)

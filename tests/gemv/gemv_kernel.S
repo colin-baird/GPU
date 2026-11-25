@@ -2,7 +2,7 @@
 
     # ============================================================================
     # Tensor-core GEMV: y[row] = sum_k W[row][k] * x[k], via the weight-stationary
-    # 16x16 systolic array (TMMA). Each warp produces 32 output rows (one LO/HI
+    # 16x16 tensor array (TMMA). Each warp produces 32 output rows (one LO/HI
     # TMEM row pair) reducing K=256 in sixteen 16-wide tiles.
     #
     # GEMV maps onto the tensor core by forcing the activation tile's row

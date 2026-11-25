@@ -28,11 +28,12 @@ synchronous RAM address-port shape).
 |---|---|---|
 | cmd_fe -> stage | `seq_valid_q`, `seq_cmd_q`, `inflight_full_q` | R |
 | stage -> cmd_fe | `seq_take` | C |
-| stage -> seq | `str_valid`, `str_queued`, `str_cmd`, `str_w_slot`, `str_a_slot`, `str_ready_next3` | R |
+| stage -> seq | `str_valid`, `str_queued`, `str_cmd`, `str_slot`, `str_ready_next3` | R |
 | seq -> stage | `str_take`, `start_gap` | C |
-| seq -> stage | `w_rd_en/slot/row`, `a_rd_en/slot/row` | C-fwd |
-| stage -> seq | `w_rd_valid_q/data_q`, `a_rd_valid_q/data_q`, `smem_owned_q` | R |
-| seq -> array | `w_row_valid_q/data_q`, `a_row_valid_q/data_q` | R |
+| seq -> stage | `a_rd_en/slot/row` | C-fwd |
+| stage -> seq | `a_rd_valid_q/data_q`, `smem_owned_q` | R |
+| seq -> array | `a_row_valid_q/data_q`, `a_row_slot_q` | R |
+| stage -> array | `w_plane_q`, the weight stores' flops | R |
 | seq -> drain | `desc_valid_q`, `desc_op_q`, `desc_row_q`, `desc_hi_q`, `desc_done_q` | R |
 | drain -> tensor_mem | `acc_valid_q`, `acc_row_q`, `acc_half_q`, `acc_last_q`, `ovw_valid_q`, `ovw_row_q` | R |
 | array -> tensor_mem | `out_row_data_q`, sign-extended per lane to `acc_data_q` | R |
@@ -62,7 +63,13 @@ producers exchange no signal, so the alignment rests on their schedules.
 The two meet at S + 1 + i + L, at `TENSOR_RD_LEAD` = 3 only. The sequencer's side follows
 the constant, but `tensor_drain`'s port chain is three registers and its lead
 delay does not track it (`tensor_drain.sv` invariant 7; `tensor_drain.md`
-invariant 9).
+invariant 9). The drain also needs L > `TENSOR_RD_LEAD` (`tensor_drain.md`
+invariant 4, guarded at elaboration).
+
+**Stage -> array weight commit.** `tensor_array` reads slot `a_row_slot_q`'s plane on
+S + 1 + `TENSOR_ARRAY_IN_STAGE`, the cycle after row 0's beat; `tensor_stage` holds the
+slot from its fill's decide cycle through S + DIM and the tile's last weight row is in the
+store by then (`tensor_stage.md` invariant 3), so the plane is the tile on that cycle.
 
 **TMEMLD overwrite.**
 
@@ -80,7 +87,7 @@ held beats in ascending order with the live beat on top.
 
 | Index | Consumer |
 |---|---|
-| `[DIM-1:0]` | `tensor_array`, one per PE row |
+| `[DIM-1:0]` | `tensor_array`, one per dot-product unit; bit 0 also the array's input stage and valid pipe |
 | `DIM` | `tensor_cmd_fe` |
 | `DIM+1` .. `DIM+TS_STALL_REPL` | `tensor_stage`: one per tile store (weight and activation per pair slot) and one for control |
 | next | `tensor_seq` |
@@ -116,6 +123,16 @@ held beats in ascending order with the live beat on top.
    every replica with one level).
 6. `INFLIGHT_DEPTH` never limits admission. Unchecked; the sizing argument is
    below.
+7. `tensor_array` finds row 0 with its own modulo-`DIM` beat counter (`cnt_q`)
+   and commits the weight plane there. The counter is in phase with the
+   sequencer's runs because `tensor_seq`, `tensor_stage` and `tensor_array`
+   share one reset, none has a flush or abort input, and a committed run is
+   always exactly `DIM` beats. The weight registers have no reset and are
+   defined because the first beat after reset is a row 0. Broken, every later
+   tile commits its weights on the wrong row. No property checks it; the
+   array testbench (`rtl/tb/tensor_array/tb_tensor_array.cpp`) and the
+   array and cluster lockstep (`lockstep_tensor_array.cpp`,
+   `lockstep_tensor_cluster.cpp`) exercise it indirectly.
 
 ## Why this shape
 

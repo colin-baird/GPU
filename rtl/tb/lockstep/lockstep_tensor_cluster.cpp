@@ -81,8 +81,8 @@
 // statements about ABSOLUTE cycle counts, and a lockstep against the sim cannot
 // pin them: if both sides were wrong the same way the comparison would still
 // pass. They are therefore also measured at the cluster's edges from nothing
-// but the spec's constants — the S+55 completion offset, the DIM-cycle
-// steady-state cadence, the two move-interleave bubbles (40 and 45), and a
+// but the spec's constants — the S+25 completion offset, the DIM-cycle
+// steady-state cadence, the two move-interleave bubbles (10 and 20), and a
 // move's own S+2 completion offset — in probe_schedule_invariants() below.
 //
 // ---------------------------------------------------------------------
@@ -140,7 +140,7 @@
 #include <vector>
 
 // The cluster takes the §4.7 freeze as TC_STALL_REPL identical replicas --
-// one per freeze-domain consumer, the array's PE rows included (the RTL's
+// one per freeze-domain consumer, the array's dot-product units included (the RTL's
 // FREEZE map). Every replica carries the same level and all must be driven.
 template <>
 struct rtl_replay::StallReplicas<Vtensor_core_cluster> {
@@ -172,14 +172,14 @@ constexpr uint32_t TILE_BYTES = DIM * DIM;                       // 256
 constexpr uint32_t TMEM_ROWS = 512;
 constexpr uint32_t FIFO_DEPTH = 128;
 constexpr uint32_t SMEM_BYTES = 32u * 1024u;
-constexpr unsigned MAC_PIPE = 3;
 constexpr unsigned RMW_PIPE = 3;
-// The beat-bus input register at the array's own edge (tensor_array.sv, "THE
-// BEAT-BUS INPUT REGISTER"): a term of the in-array latency measured at the
-// PORT, not a correction on top of one.
+// The in-array latency at the array's PORT (tensor_array.sv): the activation
+// input register, the multiplier pipe and the adder-tree ranks.
 constexpr uint64_t ARRAY_IN_STAGE = 1;
-constexpr uint64_t ARRAY_LAT = 2ull * DIM + MAC_PIPE + ARRAY_IN_STAGE;  // 36
-constexpr uint64_t TMMA_LAT = DIM + ARRAY_LAT + RMW_PIPE;              // 55
+constexpr uint64_t MAC_PIPE = 3;
+constexpr uint64_t SUM_PIPE = 2;
+constexpr uint64_t ARRAY_LAT = ARRAY_IN_STAGE + MAC_PIPE + SUM_PIPE;   // 6
+constexpr uint64_t TMMA_LAT = DIM + ARRAY_LAT + RMW_PIPE;              // 25
 constexpr uint64_t MOVE_LAT = 1;
 // tensor_stage's read-out depth, and the lead the sequencer therefore commits
 // a TMMA and a TMEMZ with.
@@ -965,7 +965,7 @@ ProbeReport probe_schedule_invariants(uint32_t seed) {
     // ---- S + TENSOR_TMMA_LAT, measured at the edges ------------------------
     // A lone TMMA into an idle cluster. Its fill is the only scratchpad traffic
     // there is, so the fill start F and its length n are read straight off
-    // smem_rd_en; the start gate puts the weight-stream start at S = F + n
+    // smem_rd_en; the start gate puts the tile's start at S = F + n
     // (operands fully resident, spec §4.6.1), and the uniform completion rule
     // puts the completion at S + TENSOR_TMMA_LAT. A cluster that completed in
     // zero cycles, or that started its stream before the fill finished, misses
@@ -993,7 +993,7 @@ ProbeReport probe_schedule_invariants(uint32_t seed) {
             run.read_cycles.front() + run.read_cycles.size();
         report.tmma_offset = run.completions[0].first - start;
         if (report.tmma_offset != TMMA_LAT) {
-            return fail("TMMA completion offset from its weight-stream start",
+            return fail("TMMA completion offset from its start",
                         std::to_string(TMMA_LAT),
                         std::to_string(report.tmma_offset));
         }
@@ -1001,7 +1001,7 @@ ProbeReport probe_schedule_invariants(uint32_t seed) {
 
     // ---- the DIM-cycle steady-state cadence --------------------------------
     // Three TMMAs sharing an activation tile, arriving as fast as the dispatch
-    // port allows. Their weight streams abut, so their completions land exactly
+    // port allows. Their activation streams abut, so their completions land exactly
     // DIM apart -- the property the staging buffer's second pair slot exists to
     // buy. A cluster that serialized fill behind stream would space them by the
     // fill length as well.
@@ -1066,13 +1066,13 @@ ProbeReport probe_schedule_invariants(uint32_t seed) {
     // Three arms over one base schedule: two TMMAs sharing an activation tile,
     // with nothing / a TMEMZ / a TMEMLD interposed. A move breaks the cadence
     // chain -- the second tile chains on the move's COMPLETION instead of on
-    // the previous weight start -- and pays the whole tile latency again.
+    // the previous tile's start -- and pays the whole tile latency again.
     //
     // TMEMZ. It starts at the first tile's C and completes at C + MOVE_LAT, and
     // the tile behind it is ORDER-bound there (a TMEMZ blocks no fill, so its
     // operands have been resident for tens of cycles). The last completion
     // therefore moves from S0 + DIM + TMMA_LAT to C + MOVE_LAT + TMMA_LAT:
-    //     TMMA_LAT + MOVE_LAT - DIM = 55 + 1 - 16 = 40.
+    //     TMMA_LAT + MOVE_LAT - DIM = 25 + 1 - 16 = 10.
     //
     // TMEMLD. It starts at the first tile's C too, but no beat of its burst may
     // overlap a fill, so the tile behind it cannot even DECIDE its fill until
@@ -1081,7 +1081,7 @@ ProbeReport probe_schedule_invariants(uint32_t seed) {
     // there. So the last completion moves to
     // C + BURST_BEATS + FILL_READS + 1 + TMMA_LAT:
     //     TMMA_LAT + BURST_BEATS + FILL_READS + 1 - DIM
-    //     = 55 + 2 + 8 + 1 - 16 = 50.
+    //     = 25 + 2 + 8 + 1 - 16 = 20.
     // Equivalently, and this is the form the sequencer's header derives it in,
     // the lookahead asserts from read index max(FILL_READS - RD_LEAD, 0) and the
     // start is RD_LEAD after that -- the same cycle whenever the clamp is

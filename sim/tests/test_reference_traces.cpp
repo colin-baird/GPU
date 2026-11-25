@@ -701,11 +701,11 @@ TEST_CASE("RefTrace E1 (Group E sec 'single TMMA from idle'): TMMA completion "
     // bank-row reads run on cycles 11..14 (a 256-B tile is two 128-B aligned
     // bank-row reads, and A and B are fetched on SEPARATE cycles; this is a
     // COLD start so the A tile is not resident and both operands are fetched)
-    // -> operands resident, weight-stream start S = 15
-    // (sec 4.6.1's start gate: the stream begins only once both operands are
+    // -> operands resident, tile start S = 15
+    // (sec 4.6.1's start gate: the tile starts only once both operands are
     // fully resident) -> completion = S + array_dim +
-    // (array_input_stage_depth + 2*array_dim + mac_pipeline_depth)
-    // + tmem_rmw_pipeline_depth = S+55 = 70 (= A + 62: the whole chain past
+    // (array_input_stage_depth + mac_pipeline_depth + sum_pipeline_depth)
+    // + tmem_rmw_pipeline_depth = S+25 = 40 (= A + 32: the whole chain past
     // the accept is independent of the issue stage's depth)
     // (sec 4.6.1's pinned formula, array_dim=16; completion fires the cycle
     // the op's FINAL TMEM WRITE IS PRESENTED, and TMMA's `+=` writeback is a
@@ -717,7 +717,7 @@ TEST_CASE("RefTrace E1 (Group E sec 'single TMMA from idle'): TMMA completion "
     auto c = tmma_completion_cycle({TMMA_LO(0, 0, 5), TWAIT(), ECALL()}, 1, 0);
     REQUIRE(c.has_value());
     CAPTURE(*c);
-    CHECK(*c == 70);
+    CHECK(*c == 40);
 }
 
 TEST_CASE("RefTrace E2 (Group E sec 'TMEMRD: ungated, ordinary ALU offset-8'): "
@@ -747,14 +747,14 @@ TEST_CASE("RefTrace E2 (Group E sec 'TMEMRD: ungated, ordinary ALU offset-8'): "
     CHECK(ug->commit_cycle - ug->issue_cycle == 4);
     CHECK(ug->issue_cycle == 9);
     // The read really did happen with the TMMA still in flight (had a gate
-    // survived, this would be 0 and issue_cycle would sit ~30 cycles later).
+    // survived, this would be 0 and issue_cycle would sit at completion + 6).
     CHECK(ungated.stats.tmemrd_issued_nonzero_count == 1);
     CHECK(ungated.stats.tmemrd_hazard_violations == 0);
     // The one STRUCTURAL gate a TMEMRD does carry (sec 4.3/7.1's row-parity
     // TMEM read port) is inert here: the port is claimed in the ALU's first
     // stage, EX0 = cycle 9 (the SELECT at 6 queries the drain's parity with
     // lookahead 3 = that cycle), and the TMMA's accumulate-read window is
-    // [completion-18, completion-3] = [52, 67]. Nothing was deferred, so the
+    // [completion-18, completion-3] = [22, 37]. Nothing was deferred, so the
     // ungated issue cycle above is the unqualified one.
     CHECK(ungated.stats.tmemrd_parity_gate_cycles == 0);
 

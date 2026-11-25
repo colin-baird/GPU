@@ -76,8 +76,11 @@ completion(TMMA) = S + tensor_array_dim + L + tmem_rmw_pipeline_depth = S + 25  
   counting the output-row register. Baseline: one rank after the second adder level,
   one after the fourth.
 
-All three are parameters in RTL and `SimConfig` knobs in the simulator, so a fit round
-that changes a depth is a constant change on both sides.
+All three are `SimConfig` knobs in the simulator. In RTL the sum depth is a package
+parameter the dot-product unit builds from; the input stage and the multiplier's three
+registers are fixed by the array and its DSP wrapper, and the package constants are
+checked against them at elaboration. A fit round that changes the sum depth is a
+constant change on both sides; one that changes the multiplier depth needs a new wrapper.
 
 **Weight commit cycle.** With the defaults the plane is read during cycle
 `S + 1 + tensor_array_input_stage_depth` = `S + 2`, well inside the slot's hold window
@@ -168,11 +171,20 @@ slack alone. Whole-SM runs at `VIVADO_THREADS=1`, launched detached.
 
 1. `tensor_sum_pipeline_depth` 2 -> 1 or 3 (registers against tree timing).
 2. `tensor_mac_pipeline_depth` 3 -> 2.
-3. First adder level inside the DSP48E2 (a two-multiplier sum wrapper on the
-   `PCIN` cascade), removing 128 seventeen-bit fabric adders.
+3. Sum inside the DSP48E2 cascade: taps chained `PCOUT` -> `PCIN` in groups of 2, 4, 8
+   or 16, each tap's activation delayed by its position in the chain and its weight
+   commit staggered to match, with the fabric tree summing only the chain outputs. A
+   chain of 2 removes 128 seventeen-bit fabric adders; a chain of 16 removes the tree
+   and adds 15 cycles of latency (a skewed broadcast). The plane is then read on
+   `chain length` consecutive cycles, still inside the slot's hold window.
 4. Ternary-adder tree form (16 -> 6 -> 2 -> 1).
 5. Broadcast fan-out shape: replicas of the activation input stage and of the slot
    select per DPU group.
+6. Slot select and weight hold inside the DSP48E2: slot 0's weight on the `A` port,
+   slot 1's on the `D` port, the pre-adder's dynamic `INMODE` gating as the 2:1 select
+   and `ADREG` as the committed weight register. Removes the 2,048-bit fabric slot
+   select. Needs an explicitly instantiated primitive in the wrapper and is specific
+   to two slots.
 
 **Pre-registered expectations (hypotheses; a fit decides):**
 
@@ -188,6 +200,21 @@ slack alone. Whole-SM runs at `VIVADO_THREADS=1`, launched detached.
   DSP inputs), 4,096 staging flops pulled toward the DSP columns while the fill write
   still reaches them from the scratchpad read data, and adder-tree congestion beside
   the DSP columns.
+
+**Revised after the cluster baseline, before any converted fit (2026-11-25).**
+`vv-tensor-cluster-base` shows the systolic array at 1,333 logic LUTs, 2,048 LUTRAM,
+128 SRL and 3,432 registers: Vivado packs every multiply, its 20-bit add and its
+partial-sum register into the DSP48E2 (262 blocks, 221 CARRY8 in the whole cluster).
+The array's adders are therefore free today, and a fabric adder tree is new cost:
+
+- Round 0 (binary fabric tree, fabric slot select) is expected roughly LUT-neutral to
+  +1.5K in the cluster: about +4.3K of tree and +1-2K of slot select in the array,
+  against -2,048 LUTRAM and the weight read-out leaving the staging buffer (an
+  estimated 1.5-2K of its 5,371). Registers still fall, by about 2K rather than 10K.
+- An area win on this fabric has to come from levers 3 and 6, which move the sum and
+  the slot select back inside the DSP48E2. They go first in the lever order.
+- The latency result (36 -> 6, or 36 -> about 21 with a full cascade) and the removal
+  of the weight stream do not depend on any of this.
 
 **Stop rule.** The campaign ends when the three verdicts are clear (routes or not;
 LUT/FF/DSP against baseline; whether a tensor family leads the failing endpoints at
@@ -229,13 +256,48 @@ Filled in as phases complete.
 
 ### 8.1 Simulated performance (branch against `main`)
 
-| Benchmark | `main` cycles | Branch cycles | Delta |
-|---|---|---|---|
+`tests/run_workload_benchmarks.sh`, all 28 entries passing on both trees, `main` at
+`32909efb` against the branch's performance model (array latency 6). The single-SM
+entries are on the suite's default DRAMSim3 backend, with the fixed-latency delta
+beside them; the 6-SM entries run on `hbm_f2` in both sweeps. 13 entries (the
+normalization, softmax, embedding, epilog and residual kernels) are cycle-identical.
+
+| Benchmark | `main` cycles | Branch cycles | Delta | Fixed-latency delta |
+|---|---|---|---|---|
+| `gpt2_prefill_cc` | 1,134,953 | 1,133,788 | -0.10% | -0.11% |
+| `gpt2_decode_gen_cc` | 2,128,118 | 2,127,722 | -0.02% | -0.03% |
+| `gpt2_decode_batch_cc` | 3,815,573 | 3,811,771 | -0.10% | -0.09% |
+| `gpt2_prefill_cc_sms6` | 609,984 | 608,354 | -0.27% | same run |
+| `gpt2_decode_gen_cc_sms6` | 1,634,623 | 1,632,840 | -0.11% | same run |
+| `gpt2_decode_batch_cc_sms6` | 2,764,281 | 2,757,839 | -0.23% | same run |
+| `gemv_cc` | 12,204 | 11,567 | -5.22% | -5.96% |
+| `mlp_forward_cc` | 46,974 | 46,325 | -1.38% | -1.73% |
+| `matmul_shared_cc` | 17,899 | 17,834 | -0.36% | +0.63% |
+| `attention_head_cc` | 90,947 | 90,910 | -0.04% | -0.07% |
+| `fused_linear_activation_cc` | 6,717 | 6,763 | +0.69% | -5.23% |
+| `matmul` / `matmul_shared` (`.S`) | 55,119 | 55,027 | -0.17% | -0.17% |
+| `gemv` (`.S`) | 11,954 | 12,384 | +3.60% | -4.47% |
+| `fused_linear_activation` (`.S`) | 6,479 | 6,084 | -6.10% | -4.20% |
+
+Reading: the 30-cycle latency cut is paid back once per drained run of tiles, so the
+flagships move by 0.02-0.27% and only kernels a few thousand cycles long move by
+percents. The three positive deltas are one-backend phase effects on short kernels
+(each is negative on the other backend), not a cost of the array.
 
 ### 8.2 Fits
 
-| Job | Tree | LUT | LUTRAM | FF | DSP | BRAM | Setup slack at 4.000 ns | Failing endpoints | Verdict |
+| Job | Tree | LUT | LUTRAM+SRL | FF | DSP | BRAM tiles | Setup slack at 4.000 ns | Failing endpoints | Verdict |
 |---|---|---|---|---|---|---|---|---|---|
+| `vv-tensor-cluster-base` | `9acecf21` (systolic) | 11,974 | 2,384 | 17,613 | 262 | 33 | +0.257 | 0 | Baseline. Array 3,509 LUT / 3,432 FF; staging buffer 5,371 / 9,502; TMEM 2,500 / 3,476. Leaders: the freeze replica fan-in and the activation read-out mux |
+| `vv-sm-top-dp-base` | `9acecf21` (systolic) | 86,705 | 6,244 | 80,826 | 282 | 137 | +0.148 | 0 | Whole-SM baseline: routes and closes the gate period. Tensor cluster inside it 11,490 LUT / 17,149 FF / 262 DSP (array 3,674 / 3,492; staging buffer 4,792 / 9,430; TMEM 2,613 / 3,781). Leader: the multiply unit's result select, not the tensor cluster |
+| `vv-mult8-s-p3` | array worktree (uncommitted) | 1 | 0 | 0 | 1 | 0 | +3.068 | 0 | Wrapper as predicted: operand, weight, multiply and product registers all inside the DSP48E2, the separately enabled weight register included; the one LUT is the enable gate |
+| `vv-tensor-array-dp` | array worktree (uncommitted), round 0 | 3,113 (array 3,019) | 5 | 6,642 (array 1,642; the rest is the probe harness) | 256 | 0 | +0.699 | 0 | Routes and closes alone. Against the systolic array (3,509 LUT incl. 2,048 LUTRAM / 3,432 FF / 262 DSP): -490 LUT, -1,790 FF, -6 DSP. Vivado folded the first adder level into the DSPs unasked (half the taps map as `C+(A''*B'')'`), so the fabric holds three tree levels (336 CARRY8) and the 2,048-bit slot select (2,052 LUT3). Leader: the single activation input bank to the DSP inputs |
+| `vv-tensor-array-dp-s1` | round 0 with `TENSOR_SUM_PIPE` = 1 (latency 5) | array 3,019 | 5 | array 489 | 256 | 0 | +0.286 | 0 | Screen (array probe only, lint-clean, not simulated). The three fabric tree levels fit in one stage behind the DSP's unregistered sum: -1,152 FF and one cycle, for 0.41 ns of the standalone margin |
+| `vv-tensor-array-dp-s3` | round 0 with `TENSOR_SUM_PIPE` = 3 (latency 7) | array 3,019 | 5 | array 2,251 | 256 | 0 | +0.726 | 0 | Screen. A third rank buys 0.03 ns: the tree is not the array's limiting path, the activation broadcast is |
+| `vv-tensor-array-dp-r4` | round 0 with 4 activation input banks | array 3,019 | 5 | array 2,026 | 256 | 0 | +0.883 | 0 | Screen. +0.18 ns for 384 registers; the leader is still an input bank to DSP inputs, now at fan-out 4 units per bit |
+| `vv-tensor-array-dp-r16` | round 0 with 16 activation input banks | array 3,019 | 5 | array 3,562 | 256 | 0 | +0.776 | 0 | Screen. Worse than 4 banks: the fan-out moves upstream, to the flop that feeds the 16 banks. Four banks is the useful setting if the broadcast binds in the whole SM |
+| `vv-tensor-cluster-dp0` | converted cluster, uncommitted tree (early look) | 9,289 | 9 | 15,882 | 256 | 33 | +0.447 | 0 | Routes and closes. Against the systolic cluster: -2,685 LUT (-22%), -1,731 FF (-10%), -6 DSP, LUTRAM 2,384 -> 9, and 0.19 ns more slack. By unit: array 1,982 LUT / 1,636 FF (was 3,509 / 3,432); staging buffer 4,473 / 9,334 (was 5,371 / 9,502, and it now carries the plane's slot select); TMEM 2,318 / 3,796 (was 2,500 / 3,476: its LUTRAM delay lines became flops at the short latency); drain 151 / 189. Leader: the activation broadcast, one input-bank flop to 16 DSP inputs with no logic and 3.2 ns of route |
+| `vv-sm-top-dp0` | converted whole SM, uncommitted tree (early look) | 83,948 | 3,901 | 78,741 | 276 | 137 | +0.066 | 0 | Routes and closes the gate period. Against the systolic SM: -2,757 LUT (-3.2%), -2,085 FF (-2.6%), -6 DSP, LUTRAM 6,244 -> 3,901; tensor cluster inside it 9,168 LUT / 15,083 FF / 256 DSP (was 11,490 / 17,149 / 262). Slack is 0.08 ns lower: the leader is an ALU skid capture at +0.066, and the activation broadcast into the DSP inputs is level with it at +0.068. Routing is harder: the placer's estimated congestion regions double in size (south long-wire region 16x16 against 8x8), rip-up-and-reroute takes 32 iterations and 28 min against 19 and 10, and global routing utilization rises from 16.9% / 18.5% to 18.4% / 19.7% (vertical / horizontal) on fewer cells |
 
 ### 8.3 Verdict
 

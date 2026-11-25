@@ -8,7 +8,7 @@
  * (`copy_engine_max_inflight`, which bounds RESIDENT lines -- a buffer is held
  * until its row is written) and the external memory, never by a downstream
  * unit's ability to drain. That is what separates a supply-side bandwidth
- * measurement from a demand-limited one: in a real matmul the systolic array
+ * measurement from a demand-limited one: in a real matmul the tensor array
  * paces the fetcher, and the bandwidth observed there says more about the array
  * than about memory.
  *

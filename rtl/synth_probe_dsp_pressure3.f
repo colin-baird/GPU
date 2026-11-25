@@ -6,13 +6,13 @@
 # no wire in the probe top.
 core/dispatch_pkg.sv
 core/tensor_pkg.sv
-prim/prim_mult8_s_p2.sv
+prim/prim_mult8_s_p3.sv
 prim/prim_mult33_s_p3.sv
 prim/prim_mult18x2_s_p2.sv
 prim/prim_ram_sdp.sv
 prim/prim_ram_mlab.sv
 common/pipe_delay.sv
-core/tensor_pe.sv
+core/tensor_dpu.sv
 core/tensor_array.sv
 core/multiply_unit.sv
 core/sfu_unit.sv

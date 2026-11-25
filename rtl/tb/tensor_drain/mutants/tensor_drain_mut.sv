@@ -94,7 +94,7 @@
 //                        lookahead alignment slips.
 
 module tensor_drain_mut #(
-    // Systolic array dimension: spec §4.6.1's tensor_array_dim. Sets the
+    // Tensor array dimension: spec §4.6.1's tensor_array_dim. Sets the
     // output-row run length; the package's latency constants are derived from
     // the package dimension, not from this parameter (tensor_seq's precedent).
     parameter int unsigned DIM        = tensor_pkg::TENSOR_ARRAY_DIM,
@@ -187,6 +187,15 @@ module tensor_drain_mut #(
 `else
     localparam int DONE_D = RMW - 1;
 `endif
+
+    // Elaboration guard: invariant 4 needs L > TENSOR_RD_LEAD (design note); the lead pipe needs
+    // LEAD_D >= 2.
+    localparam int BAD_LAT = (ARRAY_LAT <= tensor_pkg::TENSOR_RD_LEAD || LEAD_D < 2) ? 1 : 0;
+    generate
+    if (BAD_LAT != 0) begin : g_lat_guard
+        tensor_drain_needs_array_latency_above_read_out_lead u_static_assert ();
+    end
+    endgenerate
 
     // Sized constants are formed through an int localparam and a part-select:
     // a bare `(DIM - 1)` is a 32-bit expression and truncating it silently is

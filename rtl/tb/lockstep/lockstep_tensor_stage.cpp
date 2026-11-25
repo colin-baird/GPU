@@ -112,12 +112,11 @@ Op op_of(ArrivalKind kind) {
 // The stream sequencer, emulated.
 //
 // It decides off str_ready_next3 — the rd_lead-cycle lookahead the three-stage
-// read-out obliges it to lead on — and the tile's weight stream then begins at
-// S = C + rd_lead, with weight beat r indexed at S+r-rd_lead and activation
-// beat i at S+i-rd_lead+1. `str_take` is asserted at S, which is where the unit
-// loads that slot's stream countdown. Weight streams of consecutive TMMAs run
-// back to back (spec section 4.6.1), which is what makes the pair-slot pressure
-// real rather than nominal.
+// read-out obliges it to lead on — and the tile starts at S = C + rd_lead, with
+// activation beat i indexed at S+i-rd_lead+1. `str_take` is asserted at S,
+// which is where the unit loads that slot's stream countdown. Activation streams
+// of consecutive TMMAs run back to back (spec section 4.6.1), which is what
+// makes the pair-slot pressure real rather than nominal.
 //
 // It also emulates `start_gap`: every take here IS its op's start cycle, so the
 // window is the single take cycle — and a TMEMLD is deliberately excluded, as
@@ -147,9 +146,7 @@ public:
                 uses_slot_ = view.str_uses_slot;
                 op_ = view.str_cmd.op;
                 if (uses_slot_) {
-                    w_slot_ = view.str_w_slot;
-                    a_slot_ = view.str_a_slot;
-                    w_left_ = p_.dim;
+                    a_slot_ = view.str_slot;
                     a_delay_ = 1;
                     a_left_ = p_.dim;
                     take_in_ = p_.rd_lead;
@@ -169,11 +166,6 @@ public:
         }
         in.str_take = armed_ && take_in_ == 0;
         in.start_gap = in.str_take && op_ != Op::TMEMLD;
-        if (w_left_ > 0) {
-            in.w_rd_en = true;
-            in.w_rd_slot = w_slot_;
-            in.w_rd_row = p_.dim - w_left_;
-        }
         if (a_delay_ == 0 && a_left_ > 0) {
             in.a_rd_en = true;
             in.a_rd_slot = a_slot_;
@@ -183,7 +175,6 @@ public:
 
     // Advances one LOGICAL cycle, after `in` has been committed.
     void advance(const Inputs& in) {
-        if (in.w_rd_en) w_left_--;
         if (a_delay_ > 0) {
             a_delay_--;
         } else if (in.a_rd_en) {
@@ -199,7 +190,7 @@ public:
         if (cadence_ > 0) cadence_--;
     }
 
-    bool idle() const { return !armed_ && w_left_ == 0 && a_left_ == 0; }
+    bool idle() const { return !armed_ && a_left_ == 0; }
     uint64_t takes() const { return takes_; }
     uint64_t streams() const { return streams_; }
 
@@ -211,9 +202,7 @@ private:
     Op op_ = Op::TMMA;
     unsigned take_in_ = 0;
     unsigned cadence_ = 0;
-    unsigned w_slot_ = 0;
     unsigned a_slot_ = 0;
-    unsigned w_left_ = 0;
     unsigned a_delay_ = 0;
     unsigned a_left_ = 0;
     uint64_t takes_ = 0;
@@ -316,10 +305,10 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
     using Harness = LockstepHarness<Vtensor_stage, Inputs>;
     Harness::Config config;
     config.combinational_names = {
-        "str_valid",   "str_cmd",  "str_w_slot", "str_a_slot", "str_uses_slot",
+        "str_valid",   "str_cmd",  "str_slot",   "str_uses_slot",
         "str_ready",   "str_ready_next3",        "smem_rd_en", "smem_rd_addr",
         "smem_req",    "seq_take", "smem_acquire"};
-    // Three of the twelve fold the global freeze — the outgoing pulses. The
+    // Three of the eleven fold the global freeze — the outgoing pulses. The
     // show-ahead view and the request LEVEL deliberately do NOT (the request is
     // a pure function of committed state, matching the timing model, where only
     // the grant register is gated), so they are declined on frozen cycles
@@ -328,11 +317,10 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
         SignalValue::dont_care(), SignalValue::dont_care(),
         SignalValue::dont_care(), SignalValue::dont_care(),
         SignalValue::dont_care(), SignalValue::dont_care(),
+        SignalValue::flag(false), SignalValue::dont_care(),
         SignalValue::dont_care(), SignalValue::flag(false),
-        SignalValue::dont_care(), SignalValue::dont_care(),
-        SignalValue::flag(false), SignalValue::flag(false)};
-    config.registered_names = {"smem_owned_q",  "w_rd_valid_q", "w_rd_data_q",
-                               "a_rd_valid_q",  "a_rd_data_q",
+        SignalValue::flag(false)};
+    config.registered_names = {"smem_owned_q", "a_rd_valid_q", "a_rd_data_q",
                                "burst_data_valid_q"};
     config.seed = seed;
     config.mutation = mutation;
@@ -392,11 +380,6 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
                 "lockstep_tensor_stage: the sequencer tried to take without an "
                 "admitted view, or to burst a TMEMLD without a committed grant");
         }
-        if (in.w_rd_en && !reference.w_read_defined(in)) {
-            throw std::logic_error(
-                "lockstep_tensor_stage: a weight read was aimed at a slot whose "
-                "section 2.2 key no fill has established");
-        }
         if (in.a_rd_en && !reference.a_read_defined(in)) {
             throw std::logic_error(
                 "lockstep_tensor_stage: an activation read was aimed at a slot "
@@ -419,7 +402,7 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
         if (in.inflight_full && in.seq_valid && !view.seq_take) {
             ++result.inflight_blocks;
         }
-        if (view.smem_rd_en || view.seq_take || in.str_take || in.w_rd_en) {
+        if (view.smem_rd_en || view.seq_take || in.str_take || in.a_rd_en) {
             stalls.mark_event();
         }
         return in;
@@ -429,9 +412,6 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
         dut.seq_valid_q = in.seq_valid ? 1 : 0;
         dut.seq_cmd_q = in.seq_cmd.packed();
         dut.inflight_full_q = in.inflight_full ? 1 : 0;
-        dut.w_rd_en = in.w_rd_en ? 1 : 0;
-        dut.w_rd_slot = static_cast<uint8_t>(in.w_rd_slot);
-        dut.w_rd_row = static_cast<uint8_t>(in.w_rd_row);
         dut.a_rd_en = in.a_rd_en ? 1 : 0;
         dut.a_rd_slot = static_cast<uint8_t>(in.a_rd_slot);
         dut.a_rd_row = static_cast<uint8_t>(in.a_rd_row);
@@ -455,23 +435,20 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
         // what they carry without one.
         comb[1] = c.str_valid ? SignalValue::scalar(c.str_cmd.packed())
                               : SignalValue::dont_care();
-        comb[2] = c.str_valid ? SignalValue::scalar(c.str_w_slot)
+        comb[2] = c.str_valid ? SignalValue::scalar(c.str_slot)
                               : SignalValue::dont_care();
-        comb[3] = (c.str_valid && c.str_uses_slot)
-                      ? SignalValue::scalar(c.str_a_slot)
-                      : SignalValue::dont_care();
-        comb[4] = c.str_valid ? SignalValue::flag(c.str_uses_slot)
+        comb[3] = c.str_valid ? SignalValue::flag(c.str_uses_slot)
                               : SignalValue::dont_care();
-        comb[5] = c.str_valid ? SignalValue::flag(c.str_ready)
+        comb[4] = c.str_valid ? SignalValue::flag(c.str_ready)
                               : SignalValue::dont_care();
-        comb[6] = c.str_valid ? SignalValue::flag(c.str_ready_next3)
+        comb[5] = c.str_valid ? SignalValue::flag(c.str_ready_next3)
                               : SignalValue::dont_care();
-        comb[7] = SignalValue::flag(c.smem_rd_en);
-        comb[8] = c.smem_rd_en ? SignalValue::scalar(c.smem_rd_addr)
+        comb[6] = SignalValue::flag(c.smem_rd_en);
+        comb[7] = c.smem_rd_en ? SignalValue::scalar(c.smem_rd_addr)
                                : SignalValue::dont_care();
-        comb[9] = SignalValue::flag(c.smem_req);
-        comb[10] = SignalValue::flag(c.seq_take);
-        comb[11] = SignalValue::flag(c.smem_acquire);
+        comb[8] = SignalValue::flag(c.smem_req);
+        comb[9] = SignalValue::flag(c.seq_take);
+        comb[10] = SignalValue::flag(c.smem_acquire);
 
         // The arrival head advances on the admit, which is what seq_take means.
         if (c.seq_take) held_valid = false;
@@ -480,15 +457,11 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
         reference.step(in, /*stall=*/false);
         const RegOut& r = reference.out();
         expect[0] = SignalValue::flag(r.smem_owned);
-        expect[1] = SignalValue::flag(r.w_rd_valid);
-        expect[2] = (r.w_rd_valid && r.w_rd_data_known)
-                        ? SignalValue::words32(r.w_rd_data.data(), p.dim)
-                        : SignalValue::dont_care();
-        expect[3] = SignalValue::flag(r.a_rd_valid);
-        expect[4] = (r.a_rd_valid && r.a_rd_data_known)
+        expect[1] = SignalValue::flag(r.a_rd_valid);
+        expect[2] = (r.a_rd_valid && r.a_rd_data_known)
                         ? SignalValue::words32(r.a_rd_data.data(), p.dim)
                         : SignalValue::dont_care();
-        expect[5] = SignalValue::flag(r.burst_data_valid);
+        expect[3] = SignalValue::flag(r.burst_data_valid);
 
         // The scratchpad answers one cycle later, from the address-keyed
         // generator: the bytes the DUT is driven with and the bytes the
@@ -507,42 +480,35 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
         got[0] = SignalValue::flag(str_valid);
         got[1] = str_valid ? SignalValue::scalar(dut.str_cmd)
                            : SignalValue::dont_care();
-        got[2] = str_valid ? SignalValue::scalar(dut.str_w_slot)
+        got[2] = str_valid ? SignalValue::scalar(dut.str_slot)
                            : SignalValue::dont_care();
-        got[3] = (str_valid && uses_slot) ? SignalValue::scalar(dut.str_a_slot)
-                                          : SignalValue::dont_care();
-        got[4] = str_valid ? SignalValue::flag(uses_slot)
+        got[3] = str_valid ? SignalValue::flag(uses_slot)
                            : SignalValue::dont_care();
-        got[5] = str_valid ? SignalValue::flag(dut.str_ready != 0)
+        got[4] = str_valid ? SignalValue::flag(dut.str_ready != 0)
                            : SignalValue::dont_care();
-        got[6] = str_valid ? SignalValue::flag(dut.str_ready_next3 != 0)
+        got[5] = str_valid ? SignalValue::flag(dut.str_ready_next3 != 0)
                            : SignalValue::dont_care();
         const bool rd_en = dut.smem_rd_en != 0;
-        got[7] = SignalValue::flag(rd_en);
-        got[8] = rd_en ? SignalValue::scalar(dut.smem_rd_addr)
+        got[6] = SignalValue::flag(rd_en);
+        got[7] = rd_en ? SignalValue::scalar(dut.smem_rd_addr)
                        : SignalValue::dont_care();
-        got[9] = SignalValue::flag(dut.smem_req != 0);
-        got[10] = SignalValue::flag(dut.seq_take != 0);
-        got[11] = SignalValue::flag(dut.smem_acquire != 0);
+        got[8] = SignalValue::flag(dut.smem_req != 0);
+        got[9] = SignalValue::flag(dut.seq_take != 0);
+        got[10] = SignalValue::flag(dut.smem_acquire != 0);
     };
 
     callbacks.sample_registered = [&](const Vtensor_stage& dut, Sample& got) {
-        const bool w_valid = dut.w_rd_valid_q != 0;
         const bool a_valid = dut.a_rd_valid_q != 0;
         got[0] = SignalValue::flag(dut.smem_owned_q != 0);
-        got[1] = SignalValue::flag(w_valid);
-        got[2] = w_valid ? SignalValue::words32(row_of(dut.w_rd_data_q).data(),
+        got[1] = SignalValue::flag(a_valid);
+        got[2] = a_valid ? SignalValue::words32(row_of(dut.a_rd_data_q).data(),
                                                 p.dim)
                          : SignalValue::dont_care();
-        got[3] = SignalValue::flag(a_valid);
-        got[4] = a_valid ? SignalValue::words32(row_of(dut.a_rd_data_q).data(),
-                                                p.dim)
-                         : SignalValue::dont_care();
-        got[5] = SignalValue::flag(dut.burst_data_valid_q != 0);
+        got[3] = SignalValue::flag(dut.burst_data_valid_q != 0);
     };
 
     callbacks.active = [](const Inputs& in) {
-        return in.seq_valid || in.str_take || in.w_rd_en || in.a_rd_en;
+        return in.seq_valid || in.str_take || in.a_rd_en;
     };
 
     Harness harness(config, callbacks, stalls);
