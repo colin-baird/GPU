@@ -1,8 +1,8 @@
 # Tensor core as an array of dot-product units: experiment plan
 
-**Status:** open, 2026-11-24. Branch `tensor-dp-array`, cut from `main` at `32909efb`.
-Nothing here is adopted. `main` keeps the systolic array; the branch is dropped if the
-results do not justify adoption, and merging it is the user's decision.
+**Status:** experiment complete, 2026-11-25; verdict in §8.3. Branch `tensor-dp-array`, cut
+from `main` at `32909efb`. Nothing here is adopted: `main` keeps the systolic array, and
+merging the branch is the user's decision.
 
 ## 1. Question
 
@@ -244,7 +244,7 @@ LUT/FF/DSP against baseline; whether a tensor family leads the failing endpoints
 | Review | adversarial reviewer on §6; consolidation reviewer on the full diff | findings confirmed before acting |
 | Commit | orchestrator | one atomic commit: spec, simulator, RTL, docs |
 | D. Fits | orchestrator | §5 |
-| E. Closeout | orchestrator | §8 filled in; `resources/project_status.md` only if adopted |
+| E. Closeout | orchestrator | §8 filled in; `resources/project_status.md` carries the verdicts and the fit numbers on the branch |
 
 Between phases B and C2 the RTL-coupled tests (lockstep, replay, the constants check,
 the end-to-end differentials) are red by construction, because the simulator leads the
@@ -304,6 +304,9 @@ percents. The three positive deltas are one-backend phase effects on short kerne
 | `vv-tensor-cluster-dp-r4s1` | converted cluster with 4 input banks and `TENSOR_SUM_PIPE` = 1 (combined screen, uncommitted; latency 5) | 9,287 | 9 | 15,113 | 256 | 33 | +0.302 | 0 | Both levers together: -769 registers against round 0 and one cycle less. The headline path is a probe-harness stall replica; the first real one is a one-stage sum tree at +0.330 (27 tree endpoints in the worst 300), so with the broadcast gone the one-stage tree is the cluster's leader, about 0.24 ns behind the two-stage shape with four banks |
 | `vv-sm-top-dp-r4` | converted whole SM with 4 activation input banks (lever round, uncommitted) | 83,947 | 3,901 | 79,162 | 276 | 137 | +0.065 | 0 | The tensor cluster leaves the SM's leading paths: no tensor endpoint in the worst 300 (the 300th is at +0.321), its worst is +0.379 (the staging buffer's activation read-out), and the array has 10 endpoints in the worst 5,000 against 1,003 in round 0. The SM's worst path is one register-file block-RAM input at +0.065; the next is +0.149. Route 11.5 min, 22 rip-up iterations, routing utilization 18.1% / 19.2%. Cost against round 0: +421 registers |
 | `vv-sm-top-dp-r4s1` | converted whole SM with 4 input banks and `TENSOR_SUM_PIPE` = 1 (lever round, uncommitted; latency 5) | 83,947 | 3,901 | 78,242 | 276 | 137 | +0.003 | 0 | Routes and still meets the period, with nothing to spare: the one-stage sum tree is the SM's worst path (+0.003, 23 tensor endpoints under +0.2), and Vivado pulled 272 tap registers out of the DSP blocks into fabric to get there. -920 registers and one cycle against four banks alone. Not adopted: the two-stage tree keeps the tensor cluster's worst at +0.379 |
+| `vv-tensor-array` | `2d7e3ebd` (array probe, four input banks; in the tracked index) | 3,113 (array 3,019) | 5 | 7,026 (array 2,026) | 256 | 0 | +0.883 | 0 | The shipped array alone. Identical to the uncommitted four-bank screen; the one-bank array at `d5c28a6c` measured 6,642 registers and +0.699 |
+| `vv-tensor-cluster` | `2d7e3ebd` (cluster probe, four input banks; in the tracked index) | 9,298 | 9 | 16,266 | 256 | 33 | +0.571 | 0 | The shipped cluster. Against the systolic cluster: -2,676 LUT (-22%), -1,347 FF (-8%), -6 DSP, LUTRAM 2,384 -> 9, +0.31 ns of slack. The one-bank cluster at `d5c28a6c` measured 9,289 / 15,882 / +0.447 |
+| `vv-sm-top-dp4` | `2d7e3ebd` (whole SM, four input banks; in the tracked index) | 83,947 | 3,901 | 79,162 | 276 | 137 | +0.065 | 0 | The shipped whole SM, identical to the uncommitted four-bank round. No tensor endpoint in the worst 300 (the 300th is at +0.321), the tensor cluster's worst +0.379; route 10.3 min with 22 rip-up iterations, routing utilization 18.1% / 19.2% |
 
 **Near-critical endpoint census, whole SM** (worst path per endpoint, the 5,000 worst endpoints of each routed design):
 
@@ -323,6 +326,64 @@ slice columns 15-111: one unit per column, so the activation broadcast and the w
 the width of the die. That is where the extra routed wire and the 3.2 ns broadcast routes come from.
 
 ### 8.3 Verdict
+
+**Feasible on timing, area and routing on the single-SM xcku5p at 4.000 ns, and smaller than the
+systolic core.** The shape on the branch (`2d7e3ebd`) is 16 dot-product units, four activation
+input banks and a two-stage sum tree: array latency 6, TMMA completion `S + 25`.
+
+| Whole SM at 4.000 ns | Systolic (`9acecf21`) | Dot-product units (`2d7e3ebd`) | Change |
+|---|---|---|---|
+| LUT | 86,705 | 83,947 | -2,758 (-3.2%) |
+| Registers | 80,826 | 79,162 | -1,664 (-2.1%) |
+| DSP | 282 | 276 | -6 |
+| LUTRAM + SRL | 6,244 | 3,901 | -2,343 |
+| Block-RAM tiles | 137 | 137 | 0 |
+| Worst setup slack | +0.148 | +0.065 | set by a register-file path, not the tensor cluster |
+| Tensor cluster worst slack | +0.346 | +0.379 | |
+| Tensor endpoints in the worst 5,000 | 2,938 | 867 (10 of them in the array, against 332) | |
+| Unrouted nets | 0 | 0 | |
+| Route time, rip-up iterations | 12.1 min, 19 | 10.3 min, 22 | |
+| Tensor cluster inside the SM (LUT / FF / DSP) | 11,490 / 17,149 / 262 | 9,181 / 15,468 / 256 | |
+
+- **Timing.** With four input banks the tensor cluster is not among the SM's 300 worst paths and
+  its own worst slack is slightly better than the systolic cluster's. The SM's headline slack is
+  one register-file block-RAM input; the other units' leading paths move by about 0.1 ns from one
+  placement to the next, so the difference from +0.148 is not a cost of the conversion. With one
+  bank (round 0) the broadcast was level with the SM's worst path, so four banks is part of the
+  shape, not an option.
+- **Area.** The saving is the array (the per-PE weight slots and the skew and de-skew ranks go,
+  and Vivado folds the first adder level into the DSP blocks) and the staging buffer's weight
+  read-out. The cluster alone is 22% smaller in LUTs and 8% in registers.
+- **Routing.** Routes with no congestion window at the tool's reporting level and in the same
+  route time. It does use more wire on fewer cells (global routing utilization about one point
+  higher), because Vivado lays the array out one unit per DSP column across the width of the die.
+- **Performance model.** All 28 benchmarks pass on both trees; the GPT-2 entries are 0.02% to
+  0.27% faster and `gemv_cc` 5.2% (§8.1). Throughput is unchanged by construction: one tile per
+  16 cycles on the same 256 multipliers.
+- **Levers.** Adopted: four activation input banks (+421 registers). Declined on measurement:
+  sixteen banks (worse than four), a one-stage sum tree (the SM's worst path at +0.003), a
+  three-stage tree (0.03 ns). Not run, under the stop rule, because no remaining path family
+  called for them: a two-register multiplier (needs another wrapper), in-DSP cascade sums, a
+  ternary tree, and the slot select inside the DSP pre-adder.
+
+**What this does not establish.**
+
+- **The deployed shape.** Placement of six SMs on the VU47P is an F2-build question. The array
+  now spreads across the die's DSP columns where the systolic array sat in a block, which could
+  matter in a two-SM-per-SLR floorplan; nothing here measures it.
+- **The verification ladder.** The conversion was made in an exploration window: tier 1 is green
+  and two reviews found no behavioural defect, but the array has no new directed suite, SVA or
+  mutation arm, and three invariants are argued, not gated (`UNTESTED.md`, top entry). The
+  rebuild is owed before this is relied on.
+- **Two leads the adversarial review raised that predate the conversion and are independent of
+  it**, neither confirmed: an accumulate update lost when two consecutive tiles' TMEM base rows
+  differ by 13, 14 or 15 (the accumulate path has no forwarding and the spec states no
+  restriction; shipped kernels use 16-aligned tiles), and the outstanding-counter decrement
+  landing on different real cycles in the simulator and the RTL when a completion's cycle begins
+  frozen (the cluster lockstep cannot see it by construction).
+
+**Decision left to the user:** whether to merge `tensor-dp-array`. The measurements support it;
+the costs are the ladder rebuild and the unmeasured VU47P floorplan.
 
 ## 9. Out of scope, noted for later
 
