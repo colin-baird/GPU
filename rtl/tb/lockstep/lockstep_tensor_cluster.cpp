@@ -425,7 +425,8 @@ struct Scenario {
 // mixed-warp traffic is visible to the cluster as interleaved row streams.
 // Bases are quantized to DIM: a drain walks DIM consecutive rows one per cycle,
 // so two drains whose ranges PARTIALLY overlap could revisit a row inside
-// tensor_mem's interlock-free RMW pipe, which its port contract forbids.
+// tensor_mem's RMW pipe, which has neither forwarding nor an interlock; the
+// partially overlapping case is rtl/tb/tensor_core_cluster/'s to hold.
 // Operand bases are bank-row aligned, which is spec §4.6.1's C1 rule enforced
 // at issue (PANIC_TENSOR_OPERAND_ALIGN).
 std::vector<Op> generate_ops(const Scenario& scenario, uint32_t seed) {

@@ -8,9 +8,9 @@
 // sections 4.6.1 / 5.7 and the sim's cycle-accounting functions
 // (compute_stage_fetch_cycles / compute_stage_slots_in_use /
 // compute_stage_fill_startable / compute_needs_smem_request / fill_read_at),
-// not from the RTL: the model carries the buffer as a flat array of physical
-// chunks and applies the section 2.2 un-permutation at read-out, so a DUT that
-// swizzled anywhere else agrees with it only by being right.
+// not from the RTL: the model applies the section 2.2 un-permutation on its own
+// fill write, by group and position, so a DUT that normalized anywhere else, or
+// differently, agrees with it only by being right.
 //
 // The legality model lives in the stimulus generator: an admitted view before a
 // take, a committed grant before a TMEMLD burst, an established swizzle key
@@ -37,6 +37,9 @@
 //   * Frozen-cycle HOLD of every registered output and SUPPRESSION of the three
 //     outgoing pulses, checked by the harness on every frozen real cycle rather
 //     than at the handful of points a directed freeze test visits.
+//   * THE WEIGHT PLANES, row by row, on every cycle the reference knows a row's
+//     fill -- every commit cycle included, which the run asserts it saw -- and
+//     held across every frozen cycle whether known or not.
 #include "Vtensor_stage.h"
 #include "verilated.h"
 
@@ -45,17 +48,20 @@
 #include "lockstep_support.h"
 #include "stall_pin.h"
 
+#include "boundary_trace.h"
 #include "replay_support.h"
 #include "tensor_stage_model.h"
 
 #include <algorithm>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <iostream>
 #include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 // tensor_stage takes the §4.7 freeze as one replica per tile store plus one for
@@ -245,6 +251,7 @@ struct ScenarioResult {
     uint64_t slots_full = 0;
     uint64_t inflight_blocks = 0;
     uint64_t takes = 0;
+    uint64_t plane_commits = 0;
     bool mutation_fired = false;
 };
 
@@ -294,6 +301,12 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
     // The bank row a fill or a burst addressed last logical cycle, presented on
     // smem_rd_data_q this one.
     tensor_stage_tb::BankRow pending_row{};
+    // The plane commit each take owes, as (logical cycle whose reference step
+    // predicts the commit cycle's plane, slot): a take at S is committed on
+    // S + 1 + TENSOR_ARRAY_IN_STAGE, whose plane is the flops after S +
+    // TENSOR_ARRAY_IN_STAGE.
+    std::deque<std::pair<uint64_t, unsigned>> commits;
+    uint64_t logical_now = 0;
     unsigned busy_left = 0;
     size_t next_arrival = 0;
     Cmd held_cmd;
@@ -322,6 +335,14 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
         SignalValue::flag(false)};
     config.registered_names = {"smem_owned_q", "a_rd_valid_q", "a_rd_data_q",
                                "burst_data_valid_q"};
+    // One signal per weight plane row, after the four above.
+    for (unsigned s = 0; s < p.slots; s++) {
+        for (unsigned r = 0; r < p.dim; r++) {
+            config.registered_names.push_back("w_plane_q[slot " +
+                                              std::to_string(s) + " row " +
+                                              std::to_string(r) + "]");
+        }
+    }
     config.seed = seed;
     config.mutation = mutation;
 
@@ -330,6 +351,7 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
     callbacks.stimulus = [&](std::mt19937& rng, uint64_t logical) -> Inputs {
         std::uniform_real_distribution<double> unif(0.0, 1.0);
         Inputs in;
+        logical_now = logical;
 
         // The arrival head: an op is presented from its start cycle and HELD
         // until the unit admits it, which is tensor_cmd_fe's show-ahead
@@ -394,6 +416,10 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
         }
         if (in.str_take && view.str_valid && view.str_cmd.op == Op::TMEMLD) {
             ++result.bursts;
+        }
+        if (in.str_take && view.str_valid && view.str_uses_slot) {
+            commits.push_back(
+                {logical + rtl_replay::kTensorArrayInStage, view.str_slot});
         }
         if (view.smem_req && !reference.owns_port() && in.smem_port_busy) {
             ++result.busy_denials;
@@ -462,6 +488,36 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
                         ? SignalValue::words32(r.a_rd_data.data(), p.dim)
                         : SignalValue::dont_care();
         expect[3] = SignalValue::flag(r.burst_data_valid);
+        // A plane row is predicted wherever the reference knows its fill: from
+        // the edge its bank row is written until its slot's next fill decision.
+        for (unsigned s = 0; s < p.slots; s++) {
+            for (unsigned row = 0; row < p.dim; row++) {
+                expect[4 + s * p.dim + row] =
+                    reference.w_row_known(s, row)
+                        ? SignalValue::words32(reference.w_row(s, row).data(),
+                                               p.dim)
+                        : SignalValue::dont_care();
+            }
+        }
+        // On a commit cycle the whole plane must be predicted, or the compare
+        // the array depends on would be declined exactly where it matters.
+        while (!commits.empty() && commits.front().first <= logical_now) {
+            const unsigned slot = commits.front().second;
+            if (commits.front().first < logical_now) {
+                throw std::logic_error(
+                    "lockstep_tensor_stage: a plane commit check was skipped");
+            }
+            for (unsigned row = 0; row < p.dim; row++) {
+                if (!reference.w_row_known(slot, row)) {
+                    throw std::logic_error(
+                        "lockstep_tensor_stage: the reference does not know "
+                        "the weight plane on a tile's commit cycle, so the "
+                        "plane compare there would be vacuous");
+                }
+            }
+            ++result.plane_commits;
+            commits.pop_front();
+        }
 
         // The scratchpad answers one cycle later, from the address-keyed
         // generator: the bytes the DUT is driven with and the bytes the
@@ -505,6 +561,19 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
                                                 p.dim)
                          : SignalValue::dont_care();
         got[3] = SignalValue::flag(dut.burst_data_valid_q != 0);
+        // Every plane row, every cycle: the reference declines what it does not
+        // know, and the frozen-cycle hold check compares all of them.
+        for (unsigned s = 0; s < p.slots; s++) {
+            for (unsigned row = 0; row < p.dim; row++) {
+                Row bytes{};
+                const unsigned word0 = (s * p.dim + row) * (p.dim / 4u);
+                for (unsigned i = 0; i < p.dim; i++) {
+                    bytes[i] = static_cast<uint8_t>(
+                        (dut.w_plane_q[word0 + i / 4] >> (8 * (i % 4))) & 0xFFu);
+                }
+                got[4 + s * p.dim + row] = SignalValue::words32(bytes.data(), p.dim);
+            }
+        }
     };
 
     callbacks.active = [](const Inputs& in) {
@@ -650,6 +719,7 @@ int main(int argc, char** argv) {
             totals.slots_full += result.slots_full;
             totals.inflight_blocks += result.inflight_blocks;
             totals.takes += result.takes;
+            totals.plane_commits += result.plane_commits;
             mutation_fired = mutation_fired || result.mutation_fired;
             if (result.divergence.has_value()) {
                 std::cout << "SCENARIO " << scenario.name << " seed=0x"
@@ -672,14 +742,16 @@ int main(int argc, char** argv) {
     if (options.mutation == Mutation::NONE) {
         if (totals.fills == 0 || totals.bursts == 0 ||
             totals.slots_full == 0 || totals.busy_denials == 0 ||
-            totals.inflight_blocks == 0 || totals.frozen == 0) {
+            totals.inflight_blocks == 0 || totals.frozen == 0 ||
+            totals.plane_commits == 0) {
             std::cerr << "lockstep_tensor_stage: the sweep never reached a fill ("
                       << totals.fills << "), a TMEMLD burst (" << totals.bursts
                       << "), full pair slots (" << totals.slots_full
                       << "), a denied grant (" << totals.busy_denials
                       << "), an admit blocked by the in-flight gate ("
-                      << totals.inflight_blocks << ") or a frozen cycle ("
-                      << totals.frozen << ")\n";
+                      << totals.inflight_blocks << "), a frozen cycle ("
+                      << totals.frozen << ") or a checked plane commit ("
+                      << totals.plane_commits << ")\n";
             return 2;
         }
     }
@@ -693,6 +765,7 @@ int main(int argc, char** argv) {
               << " fills=" << totals.fills
               << " bursts=" << totals.bursts << " reads=" << totals.reads
               << " takes=" << totals.takes
+              << " plane_commits=" << totals.plane_commits
               << " slots_full_cycles=" << totals.slots_full
               << " grant_denied_cycles=" << totals.busy_denials
               << " inflight_blocked_cycles=" << totals.inflight_blocks

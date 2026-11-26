@@ -1,0 +1,23 @@
+// Observation probes for tb_tensor_core_cluster and its mutation gate.
+//
+// The cluster's claims live on its internal edges: the take on the stage->seq edge, the beat
+// and slot at the array's own port, the array's commit marker and beat counter, the drain's
+// accumulate drive and tensor_mem's write presentation. None has a pin on the cluster, so
+// they are made readable here, in the testbench builds only, through a Verilator
+// configuration file rather than an edit to the RTL: nothing under rtl/core/ changes and the
+// synthesized design is untouched. The module glob covers the mutant copy's name too. The
+// cluster checker's hit counters (rtl/formal/tensor_core_cluster_sva.sv) are the evidence that
+// its covers were reached.
+`verilator_config
+public_flat_rd -module "tensor_core_cluster*" -var "str_take"
+public_flat_rd -module "tensor_core_cluster*" -var "str_valid"
+public_flat_rd -module "tensor_core_cluster*" -var "str_cmd"
+public_flat_rd -module "tensor_core_cluster*" -var "str_slot"
+public_flat_rd -module "tensor_core_cluster*" -var "acc_valid_q"
+public_flat_rd -module "tensor_array" -var "a_row_valid_q"
+public_flat_rd -module "tensor_array" -var "a_row_slot_q"
+public_flat_rd -module "tensor_array" -var "commit_q"
+public_flat_rd -module "tensor_array" -var "cnt_q"
+public_flat_rd -module "tensor_array" -var "out_row_valid_q"
+public_flat_rd -module "tensor_mem" -var "acc_commit_valid_q"
+public_flat_rd -module "tensor_core_cluster_sva" -var "hit_*"

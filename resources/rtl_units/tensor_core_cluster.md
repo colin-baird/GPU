@@ -69,7 +69,14 @@ invariant 4, guarded at elaboration).
 **Stage -> array weight commit.** `tensor_array` reads slot `a_row_slot_q`'s plane on
 S + 1 + `TENSOR_ARRAY_IN_STAGE`, the cycle after row 0's beat; `tensor_stage` holds the
 slot from its fill's decide cycle through S + DIM and the tile's last weight row is in the
-store by then (`tensor_stage.md` invariant 3), so the plane is the tile on that cycle.
+store by then (`tensor_stage.md` invariant 3), so the plane is the tile on that cycle. Three
+checks state that argument. The plane's content, row by row from the scratchpad return, is
+`tensor_stage`'s (`p_plane_row_is_fill`, `p_plane_whole_at_commit` in
+`rtl/formal/tensor_stage_sva.sv`). The cluster checker (`rtl/formal/tensor_core_cluster_sva.sv`)
+adds that the slot's weight store has taken its fill's writes and none since, and that the slot
+is held and unwritten from the take through the run's last beat (`p_plane_is_the_fill`,
+`p_slot_held_through_run`), and that the slot on every beat is the one the staging buffer
+presented for the op (`p_take_slot_is_fill_slot`, `p_slot_constant_in_run`).
 
 **TMEMLD overwrite.**
 
@@ -97,16 +104,18 @@ held beats in ascending order with the live beat on top.
 ## Invariants
 
 1. For every row i of a TMMA, `acc_data_q` and the drain's row/half/last drive
-   are presented on the same cycle, with no adapter register. Checked by the
+   are presented on the same cycle, with no adapter register. Checked by
+   `p_acc_pairs_array` / `p_acc_last_pairs_array` in the cluster checker, the
    cycle comparison and TMEM readback in `rtl/tb/lockstep/lockstep_tensor_cluster.cpp`
    and the TMEM image in `rtl/tb/replay/replay_tensor_cluster.cpp`.
 2. For a TMEMLD, `ovw_valid_q` and `burst_data_valid_q` are high on the same
-   cycle, so the composed row is that TMEMLD's burst. Checked by the TMEMLD
+   cycle, so the composed row is that TMEMLD's burst. Checked by
+   `p_tmemld_drive_meets_burst` / `p_burst_has_drive` and the TMEMLD
    readback in `lockstep_tensor_cluster.cpp`.
 3. `burst_data_valid_q` is never high on a TMEMZ's drive cycle: moves start in
    order, so a TMEMZ behind a TMEMLD started at S1 starts no earlier than
    S1 + B and drives at S1 + B + 1 or later, after the burst's last return.
-   Unchecked by a direct assertion.
+   Checked by `p_tmemz_drive_no_burst`.
 4. Both alignments survive a freeze: the array holds `out_row_valid_q`, the
    drain holds `acc_valid_q` and `ovw_valid_q`, the burst FSM and
    `desc_done_q` are stall-enabled, and `tensor_mem` accepts only on
@@ -114,13 +123,16 @@ held beats in ascending order with the live beat on top.
    because the scratchpad is exempt from the freeze but `smem_bank_array`
    updates it only on a read enable: `tensor_stage` gates `smem_rd_en` with
    its control replica, and the held grant keeps `SHLD` off the read port.
-   Checked by the stall-storm scenarios of `lockstep_tensor_cluster.cpp` and
-   the capture's stall stream re-injected in `replay_tensor_cluster.cpp`.
+   Checked by the freeze matrix of `rtl/tb/tensor_core_cluster/` (a freeze on
+   row 0's beat, on the commit cycle, across both, on a tile boundary and
+   during the other slot's fill), the stall-storm scenarios of
+   `lockstep_tensor_cluster.cpp` and the capture's stall stream re-injected in
+   `replay_tensor_cluster.cpp`.
 5. `TC_STALL_REPL` = DIM + 5 + `TS_STALL_REPL`, every replica carries the same
    bit, and no contract depends on the count. The count is checked by the
    elaboration guard `g_tc_stall_repl_guard`; that the replicas are equal is
-   the driver's obligation and is unchecked in RTL (the testbenches drive
-   every replica with one level).
+   the driver's obligation, asserted in testbench builds by the cluster
+   checker's `a_stall_uniform`.
 6. `INFLIGHT_DEPTH` never limits admission. Unchecked; the sizing argument is
    below.
 7. `tensor_array` finds row 0 with its own modulo-`DIM` beat counter (`cnt_q`)
@@ -129,10 +141,13 @@ held beats in ascending order with the live beat on top.
    share one reset, none has a flush or abort input, and a committed run is
    always exactly `DIM` beats. The weight registers have no reset and are
    defined because the first beat after reset is a row 0. Broken, every later
-   tile commits its weights on the wrong row. No property checks it; the
-   array testbench (`rtl/tb/tensor_array/tb_tensor_array.cpp`) and the
-   array and cluster lockstep (`lockstep_tensor_array.cpp`,
-   `lockstep_tensor_cluster.cpp`) exercise it indirectly.
+   tile commits its weights on the wrong row. Checked from the sequencer's
+   side by the cluster checker (`p_beat0_follows_take`, `p_phase_at_run_start`,
+   `p_phase_in_run`, `p_no_stray_beat`, `p_commit_after_beat0`,
+   `p_commit_only_then`) and at the array's own port by
+   `rtl/formal/tensor_array_sva.sv` (`p_cnt_in_phase`, `p_reset_row0`), over
+   the gap sweep (every idle gap 0 to DIM + 1) and reset scenarios of
+   `rtl/tb/tensor_core_cluster/`.
 
 ## Why this shape
 

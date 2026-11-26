@@ -121,7 +121,8 @@ Named properties are in `rtl/formal/tensor_stage_sva.sv`.
    The fill length, not the read-out depth, sets these margins: with the lookahead clamp
    inactive the activation margin is `FETCH_PER_TILE` - 2 - `GRD_SWZ`. The plane must also
    be read before the release at S+`DIM`, a margin of `DIM` - 1 - `TENSOR_ARRAY_IN_STAGE`.
-   Checked at elaboration by `g_rdw_guard`, which recomputes all three from the parameters.
+   Checked at elaboration by `g_rdw_guard`, which recomputes all three from the parameters;
+   each weight row's landing tick by `p_plane_row_is_fill`, the plane by `p_plane_whole_at_commit`.
 4. **The request has no hole.** The decide cycle is covered by clause (d), the
    first-read cycle and every run cycle by clause (c), a burst's take cycle by
    clause (a) and its later beats by clause (b), so the grant is never released
@@ -138,16 +139,17 @@ Named properties are in `rtl/formal/tensor_stage_sva.sv`.
 6. **The allocation pointer names a free slot.** The startability gate reads
    the busy count; the fill lands at `w_alloc_q`. Slots are claimed in
    admission order and released in start order, each stream `DIM` cycles long,
-   so the busy slots are always the ones just behind the pointer. Unchecked.
+   so the busy slots are always the ones just behind the pointer. Checked for the weight
+   planes by `p_no_fill_into_held_slot` and `p_plane_stable_while_held`.
 7. **`ADMIT_DEPTH` ≥ `FILL_READS` + 2 never moves a start.** With the queue
    full and its head starting at T, the op admitted in its place decides at
    T+1, reads from T+2 and is resident at T+2+`FILL_READS`, while the
    `ADMIT_DEPTH`-1 ops ahead of it take distinct start cycles, so it cannot
    start before T+`ADMIT_DEPTH` anyway. Unchecked.
-8. **Freeze.** Checked by `p_frozen_no_pulses`; `p_frozen_holds_state` covers only the grant
-   and the valid outputs, and the testbench cases "a freeze burst is indistinguishable from
-   no freeze" and "a frozen data return keeps its capture pending" the rest. The replicas
-   carry one level (`a_stall_uniform`); `g_ts_stall_repl_guard` fixes their count.
+8. **Freeze.** Checked by `p_frozen_no_pulses`; `p_frozen_holds_state` covers the grant and the
+   valid outputs, `p_plane_frozen_holds` the weight planes, and the testbench cases "a freeze
+   burst is indistinguishable from no freeze" and "a frozen data return keeps its capture
+   pending" the rest. Replicas: one level (`a_stall_uniform`), count by `g_ts_stall_repl_guard`.
 9. **Read-out latency equals `TENSOR_RD_LEAD`.** The three read-out ranks are
    written out, not generated from the constant. Checked by `p_a_rd_latency`.
 10. **`DIM` = 16.** The crossbar's key split is written for a 4-bit row index. Unchecked

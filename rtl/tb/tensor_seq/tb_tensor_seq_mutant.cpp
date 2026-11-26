@@ -3,9 +3,10 @@
 // tb/tensor_seq/mutants/tensor_seq_mut.sv.
 //
 // Each mutation arm is registered as an expect-fail CTest naming the scenario
-// that must catch it (rtl/CMakeLists.txt); the no-define build of the same file
-// is registered as an ordinary passing test, which is what says a failure is
-// the injected defect rather than drift between the copy and the unit.
+// that must catch it (rtl/cmake/tensor_smem.cmake); the no-define build of the
+// same file is registered as an ordinary passing test, which is what says a
+// failure is the injected defect rather than drift between the copy and the
+// unit.
 //
 // One parameterization only -- the shipped default. A mutation that a second
 // parameterization would catch and the default would not is a mutation aimed at
@@ -69,6 +70,14 @@ TEST_CASE("TensorSeq: a completion and the next descriptor share a cycle "
 TEST_CASE("TensorSeq: an interleaved move costs a bubble the cadence does not "
           "(mutant)", "[rtl][tensor][seq]") {
     scenario_move_interleave_bubble<Vtensor_seq_mut>(defaults());
+}
+TEST_CASE("TensorSeq: the run's slot changes on the next run's first beat and "
+          "not before (mutant)", "[rtl][tensor][seq]") {
+    scenario_slot_changeover<Vtensor_seq_mut>(defaults());
+}
+TEST_CASE("TensorSeq: a freeze at the slot changeover keeps every beat on its "
+          "slot (mutant)", "[rtl][tensor][seq]") {
+    scenario_slot_changeover_freeze<Vtensor_seq_mut>(defaults());
 }
 TEST_CASE("TensorSeq: a frozen cycle is not a cycle (mutant)",
           "[rtl][tensor][seq]") {

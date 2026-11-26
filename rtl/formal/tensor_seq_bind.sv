@@ -18,6 +18,7 @@ bind tensor_seq tensor_seq_sva #(
     .a_rd_slot      (a_rd_slot),
     .a_rd_row       (a_rd_row),
     .a_row_valid_q  (a_row_valid_q),
+    .a_row_slot_q   (a_row_slot_q),
     .desc_valid_q   (desc_valid_q),
     .desc_op_q      (desc_op_q),
     .desc_warp_q    (desc_warp_q),

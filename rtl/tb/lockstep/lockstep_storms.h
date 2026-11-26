@@ -120,8 +120,8 @@ struct ArrivalStormConfig {
     // Granularity of a TMMA's effective row. A drain walks array_dim
     // consecutive rows one per cycle, so two drains whose row ranges PARTIALLY
     // overlap can revisit a row far sooner than their start cycles are apart --
-    // and tensor_mem.sv's accumulate pipe is interlock-free precisely because a
-    // row never recurs sooner than the array's tile cadence. Quantizing the base
+    // and tensor_mem.sv's accumulate pipe has neither forwarding nor an interlock,
+    // so a row revisited inside it loses an update. Quantizing the base
     // to the tile stride makes any two ranges identical or disjoint, so a shared
     // row recurs exactly as far apart as the two drains started.
     uint32_t row_align = 16;

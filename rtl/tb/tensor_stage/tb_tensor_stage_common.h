@@ -63,6 +63,7 @@
 #include <deque>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace tensor_stage_tb {
@@ -1155,7 +1156,10 @@ class StreamDriver {
         if (stim.take) {
             take_armed_ = false;
             takes_++;
-            if (uses_slot_) streams_++;
+            if (uses_slot_) {
+                streams_++;
+                slot_takes_.push_back({tb_->cycles() - 1, a_slot_});
+            }
         } else if (take_armed_ && take_in_ > 0) {
             take_in_--;
         }
@@ -1167,6 +1171,10 @@ class StreamDriver {
     }
     uint64_t takes() const { return takes_; }
     uint64_t streams() const { return streams_; }
+    // Every TMMA take as (driven cycle, slot): the tile's start S.
+    const std::vector<std::pair<uint64_t, unsigned>>& slot_takes() const {
+        return slot_takes_;
+    }
 
  private:
     Tb<Dut>* tb_;
@@ -1181,6 +1189,7 @@ class StreamDriver {
     unsigned a_left_ = 0;
     uint64_t takes_ = 0;
     uint64_t streams_ = 0;
+    std::vector<std::pair<uint64_t, unsigned>> slot_takes_;
 };
 
 // A long mixed run under the emulated sequencer, with take-side backpressure
@@ -1325,6 +1334,176 @@ void scenario_freeze_data_return(const Params& p) {
         REQUIRE(std::equal(want.begin(), want.begin() + p.dim,
                            tb.w_plane_row(0, r).begin()));
     }
+}
+
+// ---------------------------------------------------------------------------
+// The weight planes against spec section 4.6.1's schedule, stated here in
+// absolute cycles rather than through the reference model.
+//
+// A fill decided at F presents weight read g at F+1+g; its bank row is on the
+// return bus during F+2+g and written at the end of that cycle, so the logical
+// rows it carries are on the plane from F+3+g. The harness holds what the flops
+// hold after a driven cycle, so after driving F+k a row landed by read g shows
+// the new tile exactly when k >= 2+g. A slot is held from F through S+DIM, its
+// plane is read on S+1+TENSOR_ARRAY_IN_STAGE, and no fill may be decided into
+// it before S+DIM+1.
+// ---------------------------------------------------------------------------
+
+// The fill read whose bank row carries logical weight row r of the tile at
+// b_base: spec section 2.2 puts the row at physical chunk
+// (tensor_tile_row_addr(b_base, r) - b_base) / dim, and weight read g carries
+// chunks g*chunks_per_fetch .. (g+1)*chunks_per_fetch - 1.
+inline unsigned weight_landing_read(const Params& p, uint32_t b_base,
+                                    unsigned r) {
+    const uint32_t chunk =
+        (gpu_sim::isa::tensor_tile_row_addr(b_base, r) - b_base) / p.dim;
+    return chunk / p.chunks_per_fetch();
+}
+
+inline bool rows_equal(const Row& a, const Row& b, unsigned dim) {
+    return std::equal(a.begin(), a.begin() + dim, b.begin());
+}
+
+// Slot 0 refilled while slot 1 streams, under the emulated sequencer. Tiles
+// 0..slots-1 fill slots 0..slots-1 and tile `slots` refills slot 0, which it
+// may first be decided into on S0 + DIM + 1, the cycle after tile 0's hold ends
+// (later when the fill engine or the read-port grant binds). The weight bases
+// carry distinct section 2.2 keys, so the refill both remaps groups and moves
+// every row.
+//
+// What is pinned, cycle by cycle:
+//   * the refill decide lands on exactly that cycle and not one earlier, so the
+//     plane tile 0 streams from is never refilled under it;
+//   * every refilled row shows the OLD tile on every cycle before its read's
+//     landing and the NEW tile from it on -- the plane is NOT whole one cycle
+//     earlier than the schedule says, and a row written late shows the old
+//     tile on the cycle it was due;
+//   * every other slot's plane is unchanged throughout (a fill into one slot
+//     never touches another), and a slot's plane is constant from the cycle it
+//     is whole through the end of its hold, commit cycle included.
+// With `freeze`, the data-return cycles of weight reads 0 and 2 are each
+// preceded by a three-cycle freeze, with the write pending on the bus: a frozen
+// cycle writes no weight store, so the plane may not move on any of them, and
+// the pending row lands once, on the unfrozen cycle that follows.
+template <class Dut>
+void scenario_plane_refill_schedule(const Params& p, bool freeze) {
+    Tb<Dut> tb(p, freeze ? 0x91A4EF00u : 0x91A4E000u);
+    StreamDriver<Dut> driver(tb, p);
+    const unsigned tiles = p.slots + 1u;
+    std::vector<uint32_t> b(tiles);
+    for (unsigned i = 0; i < tiles; i++) {
+        b[i] = 0x1000u + 0x100u * ((3u + 5u * i) % 8u) + 0x0800u * i;
+        tb.enqueue(tmma(i, 0x5000u + 0x100u * i, b[i]));
+    }
+    INFO("the refill and the tile it replaces carry distinct section 2.2 keys");
+    REQUIRE(swizzle_key(b[0]) != swizzle_key(b[tiles - 1]));
+
+    // The slot each fill lands in, and its decide cycle.
+    std::vector<uint64_t> decide;
+    // Plane of slot s as the schedule says it stands after a driven cycle, for
+    // every slot whose tile is whole: checked after every step below.
+    const auto check_whole_slots = [&](const char* what) {
+        const uint64_t c = tb.cycles() - 1;
+        for (unsigned i = 0; i + 1 < tiles && i < decide.size(); i++) {
+            // Whole after driving F + 2 + (fetch_per_tile - 1).
+            if (c < decide[i] + 1u + p.fetch_per_tile()) continue;
+            // Slot 0 is refilled; its first row may change after F_r + 2.
+            if (i == 0 && decide.size() == tiles &&
+                c >= decide[tiles - 1] + 2u) {
+                continue;
+            }
+            for (unsigned r = 0; r < p.dim; r++) {
+                INFO(what << ": slot " << i << " row " << r << " after cycle "
+                     << c << ", tile decided at " << decide[i]);
+                REQUIRE(rows_equal(tb.w_plane_row(i, r), tb.tile_row(b[i], r),
+                                   p.dim));
+            }
+        }
+    };
+
+    unsigned guard = 0;
+    while (decide.size() < tiles && guard < 400) {
+        const uint64_t fills = tb.fill_starts();
+        driver.step(false, false, "fill the slots");
+        if (tb.fill_starts() != fills) decide.push_back(tb.cycles() - 1);
+        check_whole_slots("before the refill");
+        guard++;
+    }
+    REQUIRE(guard < 400);
+    REQUIRE(!driver.slot_takes().empty());
+    REQUIRE(driver.slot_takes().front().second == 0u);
+    const uint64_t s0 = driver.slot_takes().front().first;
+    const uint64_t f_r = decide[tiles - 1];
+    const uint64_t prev_last_read = decide[tiles - 2] + p.fill_reads();
+    const uint64_t release_bound = s0 + p.dim + 1u;
+    INFO("tile 0 started at " << s0 << "; its hold ends at S0 + DIM = "
+         << (s0 + p.dim) << "; the previous fill's last read is at "
+         << prev_last_read);
+    // A refill the fill engine holds back is decided on the previous fill's
+    // last read, under the grant that fill still holds. A refill the hold holds
+    // back finds the grant released after that last read (spec section 5.7),
+    // so the slot's release cycle stages the acquire and the decide lands one
+    // cycle later.
+    const uint64_t want_f_r = release_bound > prev_last_read
+                                  ? release_bound + 1u
+                                  : prev_last_read;
+    REQUIRE(f_r == want_f_r);
+    REQUIRE(f_r >= release_bound);
+    if (p.slots == 2) {
+        // At two slots the hold, not the fill engine, is what binds the
+        // refill: deciding it before S0 + DIM + 1 would claim a slot still
+        // streaming.
+        REQUIRE(release_bound > prev_last_read);
+    }
+
+    // Slot 0 still holds tile 0 on the refill's decide cycle; the refill's
+    // rows must differ from it, or the negative space below is blind.
+    for (unsigned r = 0; r < p.dim; r++) {
+        REQUIRE(rows_equal(tb.w_plane_row(0, r), tb.tile_row(b[0], r), p.dim));
+        REQUIRE_FALSE(rows_equal(tb.tile_row(b[0], r),
+                                 tb.tile_row(b[tiles - 1], r), p.dim));
+    }
+
+    // After driving F_r + k: row r shows the refill iff k >= 2 + its read.
+    const auto check_refill = [&](unsigned k_done, const char* what) {
+        for (unsigned r = 0; r < p.dim; r++) {
+            const unsigned g = weight_landing_read(p, b[tiles - 1], r);
+            const bool landed = k_done >= 2u + g;
+            const Row want = tb.tile_row(landed ? b[tiles - 1] : b[0], r);
+            INFO(what << ": refilled row " << r << " lands from read " << g
+                 << ", F_r + " << k_done << " driven, expecting the "
+                 << (landed ? "new" : "old") << " tile");
+            REQUIRE(rows_equal(tb.w_plane_row(0, r), want, p.dim));
+        }
+    };
+
+    const unsigned last_landing = 2u + p.fetch_per_tile() - 1u;
+    for (unsigned k = 1; k <= last_landing + 1u; k++) {
+        if (freeze && (k == 2u || k == 4u)) {
+            for (int f = 0; f < 3; f++) {
+                driver.step(true, false, "frozen weight write");
+                check_refill(k - 1u, "frozen cycle");
+                check_whole_slots("frozen cycle");
+            }
+        }
+        driver.step(false, false, "refill");
+        check_refill(k, "refill");
+        check_whole_slots("refill");
+    }
+
+    // The refill is whole; it must hold through its commit and its whole
+    // stream, and every other slot with it.
+    guard = 0;
+    while ((driver.slot_takes().size() < tiles ||
+            tb.cycles() <= driver.slot_takes()[tiles - 1].first + p.dim + 2u) &&
+           guard < 200) {
+        driver.step(false, false, "refill held");
+        check_refill(last_landing + 1u, "refill held");
+        check_whole_slots("refill held");
+        guard++;
+    }
+    REQUIRE(guard < 200);
+    REQUIRE(driver.slot_takes()[tiles - 1].second == 0u);
 }
 
 }  // namespace tensor_stage_tb

@@ -99,6 +99,24 @@
 //                        S + 1 its own completion sits on. The mirror image of
 //                        the decrement arm: the chain slides one cycle BACKWARD
 //                        and every op behind a move pays it.
+//   MUT_ROW_SLOT_SHORT   The run's slot delayed RD_LEAD - 1 stages instead of
+//                        RD_LEAD, so the slot runs one beat ahead of its data:
+//                        right on every beat but the last of a run abutting a
+//                        run on another slot, which carries the next tile's.
+//   MUT_ROW_SLOT_LONG    The slot delayed RD_LEAD + 1 stages: the next run's
+//                        beat 0 carries the previous tile's slot.
+//   MUT_ROW_SLOT_NO_FREEZE
+//                        The slot delay line clocked through the freeze, so a
+//                        frozen cycle shifts the slot against the frozen beats.
+//                        Invisible while the slot is constant; a freeze inside
+//                        the read-out window of a slot change misaligns it.
+//   MUT_ROW_SLOT_LIVE    The slot delay line fed from the live str_slot instead
+//                        of the commit-captured register, so once the head
+//                        advances past the take the run's later beats carry
+//                        the next op's slot.
+//   MUT_SLOT_AT_TAKE     The run's slot register loaded at the take S instead of
+//                        the commit S - RD_LEAD: the first RD_LEAD indices of a
+//                        run, and their beats, carry the previous tile's slot.
 
 module tensor_seq_mut #(
     // Tile-pair slots: spec §4.6.1's tensor_stage_pair_slots. Must be >= 2,
@@ -386,7 +404,11 @@ module tensor_seq_mut #(
 
     // no-reset: consumed only during the run (a_start_q / a_run_q), loaded by its commit.
     always_ff @(posedge clk) begin
+`ifdef MUT_SLOT_AT_TAKE
+        if (tick_en && tmma_take) begin
+`else
         if (tick_en && tmma_commit) begin
+`endif
             a_slot_q <= str_slot;
         end
     end
@@ -405,6 +427,47 @@ module tensor_seq_mut #(
 
     // The slot, delayed by the read-out depth: each beat carries its index's slot (no-reset:
     // read only under a_row_valid_q).
+`ifdef MUT_ROW_SLOT_SHORT
+    pipe_delay #(
+        .WIDTH(SLOT_W),
+        .DEPTH(RD_LEAD - 1)
+    ) u_row_slot (
+        .clk(clk),
+        .en (tick_en),
+        .d  (a_slot_q),
+        .q  (a_row_slot_q)
+    );
+`elsif MUT_ROW_SLOT_LONG
+    pipe_delay #(
+        .WIDTH(SLOT_W),
+        .DEPTH(RD_LEAD + 1)
+    ) u_row_slot (
+        .clk(clk),
+        .en (tick_en),
+        .d  (a_slot_q),
+        .q  (a_row_slot_q)
+    );
+`elsif MUT_ROW_SLOT_NO_FREEZE
+    pipe_delay #(
+        .WIDTH(SLOT_W),
+        .DEPTH(RD_LEAD)
+    ) u_row_slot (
+        .clk(clk),
+        .en (1'b1),
+        .d  (a_slot_q),
+        .q  (a_row_slot_q)
+    );
+`elsif MUT_ROW_SLOT_LIVE
+    pipe_delay #(
+        .WIDTH(SLOT_W),
+        .DEPTH(RD_LEAD)
+    ) u_row_slot (
+        .clk(clk),
+        .en (tick_en),
+        .d  (str_slot),
+        .q  (a_row_slot_q)
+    );
+`else
     pipe_delay #(
         .WIDTH(SLOT_W),
         .DEPTH(RD_LEAD)
@@ -414,6 +477,7 @@ module tensor_seq_mut #(
         .d  (a_slot_q),
         .q  (a_row_slot_q)
     );
+`endif
 
     // ---- descriptor handoff ------------------------------------------------
     logic desc_push;

@@ -40,7 +40,9 @@
 //     module header's r = 1 collision proof lives in.
 //   * Frozen-cycle HOLD of every registered output and SUPPRESSION of the
 //     outgoing pulses, checked by the harness on every frozen real cycle rather
-//     than at the handful of points a directed freeze test visits.
+//     than at the handful of points a directed freeze test visits. The run's
+//     slot is among the held outputs, so a slot delay that shifts through a
+//     freeze diverges on the frozen cycle itself.
 #include "Vtensor_seq.h"
 #include "verilated.h"
 
@@ -189,8 +191,13 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
     config.combinational_names = {"str_take",      "a_rd_en",       "a_rd_slot",
                                   "a_rd_row",      "a_row_valid_q", "a_row_data_q",
                                   "a_row_slot_q"};
+    // a_row_slot_q is compared per beat in the group above; here it is only
+    // held: the reference declines a prediction, so the one check that applies
+    // is the harness's frozen-cycle hold, on every frozen cycle whether a beat
+    // is on the port or not.
     config.registered_names = {"desc_valid_q", "desc_op_q",  "desc_warp_q",
-                               "desc_row_q",   "desc_hi_q",  "desc_done_q"};
+                               "desc_row_q",   "desc_hi_q",  "desc_done_q",
+                               "a_row_slot_q"};
     // Every outgoing PULSE folds the global freeze (module header, FREEZE), so
     // the group's frozen value is declared rather than predicted. The index
     // legs mean nothing without their enable, and the array-facing stream is
@@ -310,6 +317,7 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
         expect[4] = r.desc_valid ? SignalValue::flag(r.desc_hi)
                                  : SignalValue::dont_care();
         expect[5] = SignalValue::flag(r.desc_done);
+        expect[6] = SignalValue::dont_care();
         if (r.desc_valid && r.desc_done) ++result.done_desc_clash;
 
         // The read-out answers RD_LEAD cycles later, from the index the unit
@@ -361,6 +369,7 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
         got[4] = valid ? SignalValue::flag(dut.desc_hi_q != 0)
                        : SignalValue::dont_care();
         got[5] = SignalValue::flag(dut.desc_done_q != 0);
+        got[6] = SignalValue::scalar(dut.a_row_slot_q);
     };
 
     callbacks.active = [](const Inputs& in) {

@@ -203,9 +203,9 @@ module tensor_mem (
 
     // ---- accumulate RMW pipeline (depth TMEM_RMW_PIPE) --------------------
     // c0 read address presented; c1 slice data captured; c2 HALF wrapping adds registered;
-    // c3 write presented and completion fires. One beat per cycle. A row recurs no sooner
-    // than the DIM-cycle tile cadence, longer than the pipe, so a later beat's read is
-    // accepted after the earlier beat's write and needs no interlock.
+    // c3 write presented and completion fires. One beat per cycle. No forwarding, no
+    // interlock: an abutting same-half tile based 13 to 15 rows above the previous one reads
+    // their shared rows inside the pipe and loses the earlier update.
     logic [RMW-1:0] acc_vld_q;   // [0] live in c1, [1] in c2, [2] in c3
     always_ff @(posedge clk) begin
         if (!rst_n) begin

@@ -95,6 +95,14 @@ Params params_of(unsigned slots, unsigned admit_depth) {
               TAG, "[rtl][tensor][stage]") {                                  \
         scenario_freeze_data_return<MODEL>(params_of(S, D));                  \
     }                                                                         \
+    TEST_CASE("TensorStage: a refilled weight plane lands on schedule and "   \
+              "holds through its stream " TAG, "[rtl][tensor][stage]") {      \
+        scenario_plane_refill_schedule<MODEL>(params_of(S, D), false);        \
+    }                                                                         \
+    TEST_CASE("TensorStage: a frozen cycle does not move the weight plane "   \
+              TAG, "[rtl][tensor][stage]") {                                  \
+        scenario_plane_refill_schedule<MODEL>(params_of(S, D), true);         \
+    }                                                                         \
     TEST_CASE("TensorStage: mixed traffic under backpressure and freezes "    \
               TAG, "[rtl][tensor][stage]") {                                  \
         const unsigned n = soak_ops(120);                                     \

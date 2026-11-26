@@ -33,5 +33,7 @@ bind tensor_stage tensor_stage_sva #(
     .seq_take          (seq_take),
     .smem_acquire      (smem_acquire),
     .str_take          (str_take),
-    .stall             (stall)
+    .stall             (stall),
+    .smem_rd_data_q    (smem_rd_data_q),
+    .w_plane_q         (w_plane_q)
 );

@@ -78,8 +78,8 @@ endforeach()
 # construct collapsed to its `else arm, must equal core/<unit>.sv character for
 # character, so an arm that fails is failing for the defect it injects.
 if(Python3_Interpreter_FOUND)
-    foreach(_unit IN ITEMS tensor_cmd_fe tensor_stage tensor_seq tensor_drain
-                          mem_bus_wrapper lsu_mem_if mem_port_splitter)
+    foreach(_unit IN ITEMS tensor_array tensor_cmd_fe tensor_stage tensor_seq tensor_drain
+                          tensor_core_cluster mem_bus_wrapper lsu_mem_if mem_port_splitter)
         add_test(NAME rtl_mutant_drift_${_unit}
                  COMMAND ${Python3_EXECUTABLE} ${RTL_ROOT}/tb/mutant_drift_guard.py
                          --unit ${_unit}

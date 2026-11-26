@@ -21,6 +21,11 @@
 // aligned bank rows on consecutive cycles from its take, and the row exists one
 // cycle after the LAST of them.
 //
+// THE PLANE SHADOW is the same idea on the weight store: every weight row is
+// rebuilt from the fill shadow and the bank-row return bus through spec section
+// 2.2's row map, and the plane is compared row by row, with its movement,
+// isolation, hold and commit-cycle claims stated against the same shadow.
+//
 // THE SHADOW CARRIES THE DECIDE/ACT SPLIT. An op is ADMITTED at cycle F and the
 // fill it decided presents its FIRST read at F+1, so the shadow has a staging
 // flop of its own: `sh_go_q`. The decide cycle itself must present no read at
@@ -72,7 +77,12 @@ module tensor_stage_sva #(
     input logic                                    seq_take,
     input logic                                    smem_acquire,
     input logic                                    str_take,
-    input logic [TS_STALL_REPL-1:0]                stall
+    input logic [TS_STALL_REPL-1:0]                stall,
+
+    // The weight planes and the bank-row return bus that fills them: the plane
+    // shadow below rebuilds every weight row from the bus alone.
+    input logic [BANKS*32-1:0]                     smem_rd_data_q,
+    input logic [SLOTS*DIM*DIM*tensor_pkg::TENSOR_ACT_W-1:0] w_plane_q
 );
 
     localparam int ADDR_W    = tensor_pkg::SMEM_ADDR_W;
@@ -420,6 +430,299 @@ module tensor_stage_sva #(
         stall_level |=> ($stable(smem_owned_q) && $stable(a_rd_valid_q) &&
                    $stable(burst_data_valid_q)));
 
+    // ---- the weight planes ---------------------------------------------------
+    // THE PLANE SHADOW. Every weight row the unit presents is rebuilt here from
+    // the fill shadow above and the bank-row return bus alone, with no view of
+    // the unit's stores or crossbar. Read k of a fill returns on smem_rd_data_q
+    // one tick after its address. For a weight read, chunk p of that bank row is
+    // physical tile chunk c = k*CH_PER_FILL + p, and spec section 2.2 places
+    // logical row r at physical chunk (r & 8) | ((r & 7) ^ T),
+    // T = (base >> 8) & 7. The map is an involution on the low three bits, so
+    // chunk c carries logical row (c & 8) | ((c & 7) ^ T). A shadow row is
+    // written on the tick the bus is consumed and is KNOWN from then until its
+    // slot's next fill decision.
+    //
+    // Five claims are stated against it (spec section 4.6.1, "The weight tile
+    // has no read-out port", "Capacity"; section 4.7):
+    //   * a known plane row equals the shadow row (content, and the exact tick it
+    //     lands: a row written a cycle late still holds the old tile there);
+    //   * a plane row changes only across a tick on which the shadow wrote that
+    //     row of that slot (no early write, no write on a frozen cycle, no write
+    //     into another slot, no write outside a fill);
+    //   * no fill is decided into a slot still held, which runs from its fill's
+    //     decision through S + DIM;
+    //   * a slot's plane does not move from the tick its last weight row landed
+    //     through the end of its hold;
+    //   * the plane is whole on the tile's commit cycle S + 1 + IN_STAGE.
+    //
+    // The section 2.2 row map is written for DIM = 16 (a 4-bit row index and a
+    // 3-bit key), the only DIM the unit elaborates.
+    localparam int PROW_W      = DIM * tensor_pkg::TENSOR_ACT_W;
+    localparam int CH_PER_FILL = ROW_BYTES / DIM;
+    localparam int PIDX_W      = $clog2(DIM);
+    localparam int IN_STAGE    = tensor_pkg::TENSOR_ARRAY_IN_STAGE;
+    // The plane is read on S + COMMIT_D, S being the take.
+    localparam int COMMIT_D    = 1 + IN_STAGE;
+    // A fill decided at F permits a start no earlier than F + TIGHT_S.
+    localparam int LEAD_IDX    = (FILL_LEN > RD_LEAD) ? (FILL_LEN - RD_LEAD) : 0;
+    localparam int TIGHT_S     = 1 + LEAD_IDX + RD_LEAD;
+    localparam int AGE_MAX     = TIGHT_S + COMMIT_D + 1;
+    localparam int AGE_W       = $clog2(AGE_MAX + 1);
+    localparam int STRM_W      = $clog2(DIM);
+    localparam logic [AGE_W-1:0]  AGE_ONE   = {{(AGE_W-1){1'b0}}, 1'b1};
+    localparam logic [AGE_W-1:0]  AGE_SAT   = AGE_MAX[AGE_W-1:0];
+    localparam logic [AGE_W-1:0]  AGE_TIGHT = TIGHT_S[AGE_W-1:0];
+    localparam int TIGHT_COMMIT_I = TIGHT_S + COMMIT_D;
+    localparam logic [AGE_W-1:0]  AGE_TIGHT_COMMIT = TIGHT_COMMIT_I[AGE_W-1:0];
+    localparam int STRM_LAST_I = DIM - 1;
+    localparam logic [STRM_W-1:0] STRM_LAST = STRM_LAST_I[STRM_W-1:0];
+    localparam logic [STRM_W-1:0] STRM_ONE  = {{(STRM_W-1){1'b0}}, 1'b1};
+    localparam logic [31:0] FETCH_LAST_W = FETCH_PER_TILE - 1;
+
+    // Logical row carried by chunk p of the weight bank row at phase index
+    // `phase`, under the landing tile's key.
+    function automatic logic [PIDX_W-1:0] sh_logical_row(
+        input logic [31:0] phase, input int unsigned p, input logic [2:0] key);
+        // UNUSEDSIGNAL waiver: the chunk index is formed at 32 bits and used at
+        // the row-index width.
+        /* verilator lint_off UNUSEDSIGNAL */
+        logic [31:0]       c32;
+        /* verilator lint_on UNUSEDSIGNAL */
+        logic [PIDX_W-1:0] c;
+        c32 = phase * CH_PER_FILL + p;
+        c   = c32[PIDX_W-1:0];
+        return {c[PIDX_W-1:3], c[2:0] ^ key};
+    endfunction
+
+    // The fill-write descriptor: what the bank row on the bus this tick is.
+    logic [SLOT_W-1:0] sh_fill_slot_q;
+    logic              sh_wr_valid_q;
+    logic              sh_wr_is_a_q;
+    logic [31:0]       sh_wr_phase_q;
+    logic [2:0]        sh_wr_key_q;
+    logic [SLOT_W-1:0] sh_wr_slot_q;
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            sh_wr_valid_q <= 1'b0;
+        end else if (tick) begin
+            sh_wr_valid_q <= sh_run;
+        end
+    end
+    // no-reset: consumed only under sh_run / sh_wr_valid_q, which reset.
+    always_ff @(posedge clk) begin
+        if (tick && fill_decide_now) begin
+            sh_fill_slot_q <= sh_w_alloc_q;
+        end
+        if (tick && sh_run) begin
+            sh_wr_is_a_q  <= sh_is_a;
+            sh_wr_phase_q <= sh_phase_idx;
+            sh_wr_key_q   <= sh_tile_base[8 +: 3];
+            sh_wr_slot_q  <= sh_fill_slot_q;
+        end
+    end
+
+    // A weight bank row is consumed on this tick.
+    logic sh_w_land;
+    assign sh_w_land = tick && sh_wr_valid_q && !sh_wr_is_a_q;
+
+    // Per-row write enables, flattened s*DIM + r.
+    logic [SLOTS*DIM-1:0] sh_w_we;
+    always_comb begin
+        sh_w_we = '0;
+        if (sh_w_land) begin
+            for (int unsigned p = 0; p < CH_PER_FILL; p++) begin
+                sh_w_we[{sh_wr_slot_q, sh_logical_row(sh_wr_phase_q, p,
+                                                      sh_wr_key_q)}] = 1'b1;
+            end
+        end
+    end
+
+    logic [PROW_W-1:0] sh_w_row_q   [SLOTS][DIM];
+    logic              sh_w_known_q [SLOTS][DIM];
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            for (int unsigned s = 0; s < SLOTS; s++) begin
+                for (int unsigned r = 0; r < DIM; r++) begin
+                    sh_w_known_q[s][r] <= 1'b0;
+                end
+            end
+        end else begin
+            if (tick && fill_decide_now) begin
+                for (int unsigned r = 0; r < DIM; r++) begin
+                    sh_w_known_q[sh_w_alloc_q][r] <= 1'b0;
+                end
+            end
+            if (sh_w_land) begin
+                for (int unsigned p = 0; p < CH_PER_FILL; p++) begin
+                    sh_w_known_q[sh_wr_slot_q]
+                                [sh_logical_row(sh_wr_phase_q, p, sh_wr_key_q)]
+                        <= 1'b1;
+                end
+            end
+        end
+    end
+    // no-reset: a shadow row is read only while its known bit (reset) is set,
+    // and the tick that sets the bit writes the row.
+    always_ff @(posedge clk) begin
+        if (sh_w_land) begin
+            for (int unsigned p = 0; p < CH_PER_FILL; p++) begin
+                sh_w_row_q[sh_wr_slot_q]
+                          [sh_logical_row(sh_wr_phase_q, p, sh_wr_key_q)]
+                    <= smem_rd_data_q[p*PROW_W +: PROW_W];
+            end
+        end
+    end
+
+    // ---- the slot hold and the commit cycle --------------------------------
+    // A slot is held from its fill's decision; its stream starts on its take S
+    // and ends at S + DIM, the last held cycle. WHOLE runs from the tick after
+    // its fill's last weight row landed to the end of the hold.
+    logic take_slot_now;
+    assign take_slot_now = tick && str_take && str_valid && str_uses_slot;
+
+    logic [SLOTS-1:0]  sh_held_q;
+    logic [SLOTS-1:0]  sh_whole_q;
+    logic [SLOTS-1:0]  sh_strm_q;
+    logic [STRM_W-1:0] sh_strm_cnt_q [SLOTS];
+    logic [AGE_W-1:0]  sh_age_q [SLOTS];
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            sh_held_q  <= '0;
+            sh_whole_q <= '0;
+            sh_strm_q  <= '0;
+            for (int unsigned s = 0; s < SLOTS; s++) begin
+                sh_strm_cnt_q[s] <= '0;
+                sh_age_q[s]      <= AGE_SAT;
+            end
+        end else if (tick) begin
+            for (int unsigned s = 0; s < SLOTS; s++) begin
+                if (sh_strm_q[s]) begin
+                    if (sh_strm_cnt_q[s] == '0) begin
+                        sh_strm_q[s]  <= 1'b0;
+                        sh_held_q[s]  <= 1'b0;
+                        sh_whole_q[s] <= 1'b0;
+                    end else begin
+                        sh_strm_cnt_q[s] <= sh_strm_cnt_q[s] - STRM_ONE;
+                    end
+                end
+                if (sh_age_q[s] != AGE_SAT) begin
+                    sh_age_q[s] <= sh_age_q[s] + AGE_ONE;
+                end
+            end
+            if (fill_decide_now) begin
+                sh_held_q[sh_w_alloc_q]  <= 1'b1;
+                sh_whole_q[sh_w_alloc_q] <= 1'b0;
+                sh_age_q[sh_w_alloc_q]   <= AGE_ONE;
+            end
+            if (take_slot_now) begin
+                sh_strm_q[str_slot]     <= 1'b1;
+                sh_strm_cnt_q[str_slot] <= STRM_LAST;
+            end
+            if (sh_w_land && (sh_wr_phase_q == FETCH_LAST_W)) begin
+                sh_whole_q[sh_wr_slot_q] <= 1'b1;
+            end
+        end
+    end
+
+    // The commit cycle: the take delayed COMMIT_D ticks.
+    logic [COMMIT_D-1:0] sh_cm_v_q;
+    logic [SLOT_W-1:0]   sh_cm_slot_q [COMMIT_D];
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            sh_cm_v_q <= '0;
+        end else if (tick) begin
+            sh_cm_v_q[0] <= take_slot_now;
+            for (int unsigned i = 1; i < COMMIT_D; i++) begin
+                sh_cm_v_q[i] <= sh_cm_v_q[i-1];
+            end
+        end
+    end
+    // no-reset: read only under sh_cm_v_q (reset).
+    always_ff @(posedge clk) begin
+        if (tick) begin
+            sh_cm_slot_q[0] <= str_slot;
+            for (int unsigned i = 1; i < COMMIT_D; i++) begin
+                sh_cm_slot_q[i] <= sh_cm_slot_q[i-1];
+            end
+        end
+    end
+    logic              sh_commit_now;
+    logic [SLOT_W-1:0] sh_commit_slot;
+    assign sh_commit_now  = sh_cm_v_q[COMMIT_D-1];
+    assign sh_commit_slot = sh_cm_slot_q[COMMIT_D-1];
+
+    logic [SLOTS-1:0] sh_known_all;
+    always_comb begin
+        for (int unsigned s = 0; s < SLOTS; s++) begin
+            sh_known_all[s] = 1'b1;
+            for (int unsigned r = 0; r < DIM; r++) begin
+                sh_known_all[s] = sh_known_all[s] && sh_w_known_q[s][r];
+            end
+        end
+    end
+
+    // Last cycle's plane, write enables and WHOLE flags, sampled on every edge.
+    logic [$bits(w_plane_q)-1:0] plane_prev_q;
+    logic [SLOTS*DIM-1:0]        w_we_prev_q;
+    logic [SLOTS-1:0]            whole_prev_q;
+    logic                        prev_ok_q;
+    always_ff @(posedge clk) begin
+        plane_prev_q <= w_plane_q;
+        w_we_prev_q  <= sh_w_we;
+        whole_prev_q <= sh_whole_q;
+        prev_ok_q    <= rst_n;
+    end
+
+    // Content and the exact landing tick: a known row is the shadow's.
+    // Movement: a row changes only across a tick that wrote it in the shadow.
+    genvar gps;
+    genvar gpr;
+    generate
+    for (gps = 0; gps < SLOTS; gps++) begin : g_plane_slot
+        localparam int SBASE = gps * DIM * PROW_W;
+        for (gpr = 0; gpr < DIM; gpr++) begin : g_plane_row
+            localparam int RLO = SBASE + gpr * PROW_W;
+            p_plane_row_is_fill: assert property (@(posedge clk) disable iff (!rst_n)
+                sh_w_known_q[gps][gpr] |->
+                    (w_plane_q[RLO +: PROW_W] == sh_w_row_q[gps][gpr]));
+            p_plane_row_moves_only_on_its_write: assert property (@(posedge clk)
+                disable iff (!rst_n)
+                (prev_ok_q &&
+                 (w_plane_q[RLO +: PROW_W] != plane_prev_q[RLO +: PROW_W])) |->
+                    w_we_prev_q[gps*DIM + gpr]);
+        end
+        // A fill into another slot never touches this plane: the plane changes
+        // only across a tick that landed a weight row of THIS slot.
+        p_plane_isolated: assert property (@(posedge clk) disable iff (!rst_n)
+            (prev_ok_q && (w_plane_q[SBASE +: DIM*PROW_W] !=
+                           plane_prev_q[SBASE +: DIM*PROW_W])) |->
+                (|w_we_prev_q[gps*DIM +: DIM]));
+        // Once whole, the plane holds through the end of the hold, S + DIM:
+        // the edge leaving every WHOLE cycle leaves the plane unchanged.
+        p_plane_stable_while_held: assert property (@(posedge clk)
+            disable iff (!rst_n)
+            (prev_ok_q && whole_prev_q[gps]) |->
+                (w_plane_q[SBASE +: DIM*PROW_W] ==
+                 plane_prev_q[SBASE +: DIM*PROW_W]));
+    end
+    endgenerate
+
+    // A frozen cycle writes no weight store.
+    p_plane_frozen_holds: assert property (@(posedge clk) disable iff (!rst_n)
+        stall_level |=> $stable(w_plane_q));
+    // No fill is decided into a slot whose hold has not ended (spec section
+    // 4.6.1, "Capacity"): its plane would move under the tile's commit or
+    // stream.
+    p_no_fill_into_held_slot: assert property (@(posedge clk) disable iff (!rst_n)
+        fill_decide_now |-> !sh_held_q[sh_w_alloc_q]);
+    // The plane is whole on the tile's commit cycle (with the content property,
+    // whole AND equal to the fill's tile).
+    p_plane_whole_at_commit: assert property (@(posedge clk) disable iff (!rst_n)
+        sh_commit_now |-> sh_known_all[sh_commit_slot]);
+
     // ---- X discipline --------------------------------------------------------
     p_ctrl_no_x: assert property (@(posedge clk) disable iff (!rst_n)
         !$isunknown({str_valid, smem_rd_en, smem_req, smem_owned_q, seq_take,
@@ -447,6 +750,21 @@ module tensor_stage_sva #(
     c_fill_blocked_by_burst: cover property (@(posedge clk) disable iff (!rst_n)
         seq_valid_q && (seq_cmd_q.op == tensor_pkg::TENSOR_OP_TMMA) &&
         str_valid && (str_cmd.op == tensor_pkg::TENSOR_OP_TMEMLD) && !seq_take);
+
+    // The plane's antecedents. A freeze on a tick that would land a weight row;
+    // a take at the tightest lead the start gate allows, and the plane commit
+    // that follows it; a weight row landing in one slot while another streams;
+    // a plane row that moves at all.
+    c_freeze_on_w_write: cover property (@(posedge clk) disable iff (!rst_n)
+        stall_level && sh_wr_valid_q && !sh_wr_is_a_q);
+    c_tightest_lead_take: cover property (@(posedge clk) disable iff (!rst_n)
+        take_slot_now && (sh_age_q[str_slot] == AGE_TIGHT));
+    c_tightest_lead_commit: cover property (@(posedge clk) disable iff (!rst_n)
+        tick && sh_commit_now && (sh_age_q[sh_commit_slot] == AGE_TIGHT_COMMIT));
+    c_fill_while_other_streams: cover property (@(posedge clk) disable iff (!rst_n)
+        sh_w_land && ((sh_strm_q & ~(SLOTS'(1) << sh_wr_slot_q)) != '0));
+    c_plane_moves: cover property (@(posedge clk) disable iff (!rst_n)
+        prev_ok_q && (w_plane_q != plane_prev_q));
 
     // Signals, or the parts of them, that no property reads, sunk here for
     // the UNUSEDSIGNAL lint.

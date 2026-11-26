@@ -1,8 +1,8 @@
 # Tensor core as an array of dot-product units: experiment plan
 
-**Status:** experiment complete, 2026-11-25; verdict in §8.3. Branch `tensor-dp-array`, cut
-from `main` at `32909efb`. Nothing here is adopted: `main` keeps the systolic array, and
-merging the branch is the user's decision.
+**Status:** experiment complete and adopted, 2026-11-25; verdict in §8.3, the test rebuild
+that preceded the merge in §8.4. Developed on branch `tensor-dp-array`, cut from `main` at
+`32909efb`, and merged to `main` on the user's decision.
 
 ## 1. Question
 
@@ -382,8 +382,43 @@ input banks and a two-stage sum tree: array latency 6, TMMA completion `S + 25`.
   landing on different real cycles in the simulator and the RTL when a completion's cycle begins
   frozen (the cluster lockstep cannot see it by construction).
 
-**Decision left to the user:** whether to merge `tensor-dp-array`. The measurements support it;
-the costs are the ladder rebuild and the unmeasured VU47P floorplan.
+**Decision:** the user chose to rebuild the cluster's tests on the branch and then merge it
+(2026-11-25). §8.4 is that rebuild; the VU47P floorplan stays unmeasured.
+
+### 8.4 The test rebuild before the merge
+
+Three authoring passes ran in parallel against the settled shape, each written from the spec's
+cycle table and the units' port contracts, not from observed behaviour.
+
+- **The array** (`tensor_array`, `tensor_dpu`, the multiplier wrapper): the directed suite grew
+  from 8 to 14 scenarios and runs at four parameter shapes; six properties state the commit and
+  slot contract on a shadow derived from the port; the array got its first mutation gate, 21
+  arms across the array and the dot-product unit, all killed; the array's lockstep and replay
+  now drive garbage on every weight plane on every cycle but a run's unfrozen commit.
+- **The staging buffer and the sequencer** (`tensor_stage`, `tensor_seq`): a checker shadow
+  that rebuilds every weight-plane row from the scratchpad return alone and pins each row's
+  landing tick, its isolation, its hold through S + DIM and its freeze; a slot shadow that pins
+  `a_row_slot_q` to the commit-sampled slot on every beat; directed refill, frozen-plane and
+  slot-changeover scenarios at two and four slots; eleven new mutation arms, all killed; the
+  staging buffer's lockstep compares the weight planes again.
+- **The composition** (`tensor_core_cluster`): a directed testbench of ten scenarios, a cluster
+  checker of 21 properties for the three arguments §8.3 listed as argued and not gated (the
+  row-counter phase, the plane's residency at the commit, the slot's agreement across units),
+  every unit's bound checker in the same build, and 10 wiring mutation arms, all killed.
+
+**No defect was found in the conversion.** The plane's residency at the commit has five cycles
+of front margin at the default geometry: delaying the plane by five cycles at the array still
+passes every scenario, and six fails.
+
+**The first of the two review leads in §8.3 is confirmed as an RTL bug.** Two abutting
+same-half TMMAs whose base rows are 13, 14 or 15 apart lose the earlier tile's accumulate on
+the rows they share: 3, 2 and 1 rows. At 13 the read and the write of one row land on the same
+cycle, which the RAM wrapper leaves undefined on the device. Distances 12 and 16 are clean. It
+is in `tensor_mem`'s read-modify-write pipe, exists on `main` before this work, and does not
+depend on the array's latency. It is not fixed: the remedy (forwarding, a start interlock, or a
+base-row restriction in the spec) is a design decision. The repro is kept as a hidden scenario
+in the cluster testbench and the bug is recorded in `resources/project_status.md`, Standing
+Caveats. The second lead (the completion decrement on a frozen cycle) was not examined.
 
 ## 9. Out of scope, noted for later
 

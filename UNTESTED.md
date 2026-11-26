@@ -17,20 +17,29 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 > **Reading `SYNTH-PENDING` entries.** The RTL fit gate is Vivado on the synthesis worker (`rtl/CLAUDE.md` tier 2); a new entry names the Vivado probe that will clear it. Entries written before 2026-11-16 name Quartus jobs on the Cyclone V, a flow that is now shelved: **those jobs are not owed.** Read such an entry as "this change has no fit result on the F2 gate yet"; the next harvested Vivado probe that contains the changed unit (its own, or the whole-SM / `soc_top` / `cl_core` probe) clears it, and the entry's targeted-test half stands as written.
 
-### The tensor cluster after the dot-product-array conversion has no new directed tests, SVA or mutation arms: its ladder rebuild is owed (fits harvested 2026-11-25)
+### `tensor_mem` loses an accumulate at base-row distances 13 to 15: the repro is registered hidden and the fix is undecided
 
 - **Date:** 2026-11-25
-- **Commit:** `d5c28a6c` (the conversion), `2d7e3ebd` (four activation input banks)
-- **What changed:** the tensor core's systolic array is replaced by 16 dot-product units on a broadcast activation row and a weight tile committed once per tile from a parallel plane (`tensor_array`, new `tensor_dpu`, new wrapper `prim_mult8_s_p3`; `tensor_pe` deleted; in-array latency `L` 36 → 6, `TENSOR_TMMA_LAT` 55 → 25). `tensor_stage` loses its weight read-out port and its index/select/mux pipeline and exports the weight stores as `w_plane_q`; `tensor_seq` loses the weight index run and gains `a_row_slot_q`; one `str_slot` replaces `str_w_slot`/`str_a_slot`; `tensor_drain` gains an elaboration guard `TENSOR_ARRAY_LAT > TENSOR_RD_LEAD`; the simulator validates the same latency floor and `tensor_array_input_stage_depth < tensor_array_dim`.
-- **Covered now:** tier 1 as adapted — the array oracle TB and wrapper TB, the stage/sequencer/drain unit suites and mutation gates (weight read-out properties and scenarios removed or moved to the plane), replay and lockstep of every tensor unit and both clusters against the updated timing model, the SM/SoC/CL harness smokes, the end-to-end differentials and the synthetic-weight GPT-2 `--rtl`/`--rtl-cl` chains.
-- **Why untested:** the conversion was made inside an exploration window (`rtl/CLAUDE.md` § Test-authoring timing), so no directed suite, SVA or mutation arm was authored for the dot-product array, the plane commit or `a_row_slot_q`. The window is closed as of 2026-11-25: the shape is settled (four activation input banks, a two-stage sum tree, `TENSOR_ARRAY_LAT` 6), it closes 4.000 ns, and the simulator and the RTL are on the same schedule. The ladder rebuild (directed L1 suites and mutation gates for the array, recaptured L2, the L3 gaps below) is the owed work item.
-- **Fits (SYNTH-PENDING cleared 2026-11-25):** `mult8_s_p3` (V14) at `d5c28a6c`; `tensor_array` (V15), `tensor_cluster` (V13) and the whole SM (`vv-sm-top-dp4`) at `2d7e3ebd`; all PASS at 4.000 ns. Numbers and reading: `rtl/synth/vivado/README.md` rows V2, V13, V14, V15 and `rtl/synth/vivado/results_index.tsv`.
-- **Coverage that changed:**
-  1. The staging buffer's lockstep no longer observes the weight store: it compared the weight read-out, and `w_plane_q` is not compared. The store stays covered by the staging buffer's directed freeze scenario, the replay's full-plane compare on every commit cycle, and the cluster lockstep's TMEM image.
-  2. The array replay and lockstep hold each slot's plane correct from the previous commit + 1 through the commit cycle, so an early plane read is caught only through the previous tile's last row when tiles abut. The array's directed testbench drives garbage on every non-commit cycle.
-  3. No property guards the row-counter phase (`tensor_core_cluster` design note, invariant 7), plane stability on the commit cycle, or `a_row_slot_q` being constant within a run at the array port.
-  4. Nothing pins which DSP-internal registers carry the multiplier ranks beyond the `ff` bounds in the `tensor_array` and `tensor_cluster` probes' `expected.json`.
-- **Test priority:** high at adoption (the commit alignment across a freeze and the plane residency at the commit are argued, not gated).
+- **Commit:** (this change; the defect predates it and is on every earlier tree)
+- **What it is:** two abutting `TMMA`s into the same TMEM half whose base rows are 13, 14 or 15 apart lose the earlier tile's update on the rows they share, because the later tile reads each shared row inside `tensor_mem`'s 3-deep read-modify-write pipe and the pipe has no forwarding or interlock; at 13 the read and the write of one row also share a cycle, which `prim_ram_sdp` leaves undefined on the device. The spec places no restriction on base rows. Full statement: `resources/project_status.md`, Standing Caveats.
+- **Covered now:** the repro is `rtl/tb/tensor_core_cluster/`, scenario "abutting accumulates at base-row distances 13 to 15", tagged `[.]` so the registered suite stays green; distances 12 and 16 run registered as passing controls. No shipped kernel is exposed (every one accumulates into 16-aligned rows).
+- **Why parked:** the remedy is a design decision — forwarding in the pipe (a fit question on the accumulate adder path), a start interlock in `tensor_seq` (a cycle change on both the RTL and the simulator), or a base-row restriction in the spec with an issue-stage check. When one lands, the hidden scenario is un-hidden or rewritten as the check of the refusal, and `tensor_mem`'s source comment on the pipe is brought back in line.
+- **Test priority:** high the moment a kernel accumulates into rows that are not 16-aligned.
+
+### The dot-product tensor core: what the test rebuild of 2026-11-25 leaves open
+
+- **Date:** 2026-11-25
+- **Commit:** `d5c28a6c` (the conversion), `2d7e3ebd` (four activation input banks), (this change: the test rebuild)
+- **What changed:** the tensor core's systolic array was replaced by 16 dot-product units on a broadcast activation row with the weight tile committed once per tile from a parallel plane (`tensor_array`, `tensor_dpu`, `prim_mult8_s_p3`; `tensor_stage` exports `w_plane_q`, `tensor_seq` sends `a_row_slot_q`). Its exploration window closed on 2026-11-25 and the ladder was rebuilt the same day: directed suites, checkers and mutation gates for the array (21 arms), the staging buffer's planes and the sequencer's slot (11 new arms), and the composed cluster (a new directed testbench, a 21-property cluster checker with every unit's checker bound beside it, 10 arms); the array's and the staging buffer's lockstep and the array's replay tightened on the plane. Scope and yield: `resources/project_status.md`, RTL Test-Yield Log.
+- **Still not covered:**
+  1. Nothing pins which DSP-internal registers carry the multiplier ranks beyond the `ff` bounds in the `tensor_array` and `tensor_cluster` probes' `expected.json`.
+  2. `SLOTS` = 4 runs the directed scenarios of the array, the staging buffer and the sequencer, but every mutation gate runs the default two slots, so a defect that exists only at four slots has no arm.
+  3. The dot-product unit's adder ranks after levels 1 and 3 are not built at `TENSOR_SUM_PIPE` = 2 and no test elaborates another depth; `TENSOR_ARRAY_IN_STAGE` and `TENSOR_MAC_PIPE` are likewise fixed by the array's elaboration guard.
+  4. That each tile store and each dot-product unit takes its own freeze replica is a fan-out property with no behaviour under equal replicas; it is checked by nothing but the fit.
+  5. Verilator does not collect `cover` statements, so reachability rests on the testbenches' own coverage counts and the cluster checker's hit registers; no SymbiYosys run exists for any tensor checker.
+  6. The cluster design note's invariant 6 (`INFLIGHT_DEPTH` never limits admission) is still argued, not checked.
+- **Fits:** `mult8_s_p3` (V14) at `d5c28a6c`; `tensor_array` (V15), `tensor_cluster` (V13) and the whole SM (`vv-sm-top-dp4`) at `2d7e3ebd`; all PASS at 4.000 ns (`rtl/synth/vivado/README.md`, `rtl/synth/vivado/results_index.tsv`). The six-SM placement on the VU47P is unmeasured.
+- **Test priority:** low.
 
 ### Shared RTL blocks, the AXI3 bus structs and the stall-bank view (2026-11-18) have no Vivado fit, and the single fit-submit script has not run a real fit — SYNTH-PENDING
 

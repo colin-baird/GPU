@@ -13,10 +13,12 @@
 //     [S+1, S+array_dim], which is tensor_array.sv's documented stream
 //     contract.
 //   * The WEIGHT PLANES follow the staging buffer's pair slots: TMMAs take the
-//     slots round-robin in start order, and a slot's plane holds its tile from
-//     the cycle after the slot's previous commit through this tile's commit
-//     cycle, S + 1 + array_in_stage -- the only cycle the array may read it --
-//     so a DUT that read the plane on any other cycle sees another tile.
+//     slots round-robin in start order, and a slot's plane carries its tile
+//     only on the tile's commit cycle, S + 1 + array_in_stage, the one cycle
+//     the array may read it, and only when that cycle is not frozen. Every
+//     plane carries fresh garbage on every other real cycle, so a read on any
+//     other cycle or from any other slot diverges on the tile it corrupts.
+//     Activation data and slot are garbage on every cycle without a beat.
 //   * The OPERAND BYTES are the seeded generator's, un-permuted out of the
 //     section 2.2 swizzled layout exactly as the staging buffer's fill write
 //     does (spec section 4.6.1).
@@ -41,7 +43,9 @@
 #include <cstdint>
 #include <iostream>
 #include <map>
+#include <random>
 #include <sstream>
+#include <utility>
 #include <vector>
 
 // tensor_array takes the §4.7 freeze as one replica per dot-product unit; every
@@ -65,14 +69,6 @@ struct BeatIn {
     bool a_valid = false;
     Row8 a_row{};
     int slot = 0;
-};
-
-// One slot's plane over a window of logical cycles: the tile it holds on
-// [from, to].
-struct PlaneSpan {
-    uint64_t from = 0;
-    uint64_t to = 0;
-    Tile8 tile{};
 };
 
 struct RowOut {
@@ -105,6 +101,16 @@ void pack_row(const Row8& row, VlWide<4>& port) {
         }
         port[w] = word;
     }
+}
+
+Tile8 garbage_tile(std::mt19937& rng) {
+    Tile8 tile;
+    for (auto& row : tile) {
+        for (auto& v : row) {
+            v = static_cast<int8_t>(rng());
+        }
+    }
+    return tile;
 }
 
 std::string hex_row(const std::array<int32_t, gpu_sim::TENSOR_ARRAY_DIM>& row) {
@@ -145,8 +151,8 @@ int main(int argc, char** argv) {
     // ---- build the per-logical-cycle stimulus and expectation maps --------
     std::map<uint64_t, BeatIn> inputs;
     std::map<uint64_t, RowOut> expected;
-    std::vector<PlaneSpan> planes[SLOTS];
-    uint64_t next_from[SLOTS] = {};
+    // Logical commit cycle -> the slot read there and the tile it carries.
+    std::map<uint64_t, std::pair<int, Tile8>> commits;
     int next_slot = 0;
     bool mutated_operand = false;
     bool shifted_beats = false;
@@ -175,18 +181,14 @@ int main(int argc, char** argv) {
             beat.a_row = op.a_tile[i];
             beat.slot = slot;
         }
-        PlaneSpan span;
-        span.from = next_from[slot];
-        span.to = op.tmma_start + 1 + config.array_in_stage;
-        span.tile = op.b_tile;
+        Tile8 weights = op.b_tile;
         if (options.mutation == Mutation::OPERAND_BIT && !mutated_operand) {
             // One flipped bit in one driven weight byte, timing untouched: the
             // value half of the mutation gate.
-            span.tile[0][0] ^= int8_t{1};
+            weights[0][0] ^= int8_t{1};
             mutated_operand = true;
         }
-        planes[slot].push_back(span);
-        next_from[slot] = span.to + 1;
+        commits[op.tmma_start + 1 + config.array_in_stage] = {slot, weights};
         // The array commits an output row rmw_pipeline_depth cycles before the
         // capture's write-present record for that row: the row exits the array,
         // its old value's TMEM read is presented on that same cycle, and the
@@ -243,7 +245,7 @@ int main(int argc, char** argv) {
     dut.rst_n = 1;
 
     uint64_t logical = trace.anchor_logical;
-    size_t plane_pos[SLOTS] = {};
+    std::mt19937 junk(options.seed ^ 0x6A6B5EEDu);
     uint8_t held_valid = 0;
     uint8_t held_idx = 0;
     uint8_t held_last = 0;
@@ -252,22 +254,23 @@ int main(int argc, char** argv) {
     for (uint64_t real = trace.anchor_real; real < real_end; real++) {
         const bool freeze = timebase.frozen(real);
 
-        // Inputs for `logical`. A frozen cycle re-presents them unchanged --
-        // the producer freezes on the same wire the DUT does.
+        // Inputs for `logical`. A frozen cycle re-presents the beat unchanged --
+        // the producer freezes on the same wire the DUT does -- while every
+        // plane carries garbage unless this is an unfrozen commit cycle.
         const auto beat = inputs.find(logical);
         const BeatIn in = beat != inputs.end() ? beat->second : BeatIn{};
         dut.a_row_valid_q = in.a_valid ? 1 : 0;
-        dut.a_row_slot_q = static_cast<uint8_t>(in.slot);
-        pack_row(in.a_row, dut.a_row_data_q);
+        if (in.a_valid) {
+            dut.a_row_slot_q = static_cast<uint8_t>(in.slot);
+            pack_row(in.a_row, dut.a_row_data_q);
+        } else {
+            dut.a_row_slot_q = static_cast<uint8_t>(junk() % SLOTS);
+            pack_row(garbage_tile(junk)[0], dut.a_row_data_q);
+        }
+        const auto commit = freeze ? commits.end() : commits.find(logical);
         for (int slot = 0; slot < SLOTS; slot++) {
-            std::vector<PlaneSpan>& spans = planes[slot];
-            while (plane_pos[slot] < spans.size() &&
-                   spans[plane_pos[slot]].to < logical) {
-                plane_pos[slot]++;
-            }
-            const bool held = plane_pos[slot] < spans.size() &&
-                              spans[plane_pos[slot]].from <= logical;
-            pack_plane(held ? spans[plane_pos[slot]].tile : Tile8{}, slot,
+            const bool live = commit != commits.end() && commit->second.first == slot;
+            pack_plane(live ? commit->second.second : garbage_tile(junk), slot,
                        dut.w_plane_q);
         }
         rtl_replay::drive_stall(dut, freeze);

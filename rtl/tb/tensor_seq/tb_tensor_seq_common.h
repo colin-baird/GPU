@@ -125,6 +125,10 @@ struct Obs {
     unsigned desc_row = 0;
     bool desc_hi = false;
     bool desc_done = false;
+    // The array-facing beat valid and the run's slot, as presented during the
+    // cycle.
+    bool a_row_valid = false;
+    unsigned a_row_slot = 0;
 };
 
 // What a scenario states it expects, as whole-run cycle sets.
@@ -242,6 +246,8 @@ class Tb {
         obs.desc_row = reg_now.desc_row;
         obs.desc_hi = reg_now.desc_hi;
         obs.desc_done = reg_now.desc_done;
+        obs.a_row_valid = dut_.a_row_valid_q != 0;
+        obs.a_row_slot = static_cast<unsigned>(dut_.a_row_slot_q);
 
         compare_comb(obs, want_comb, in, returning.a_slot);
 
@@ -1022,6 +1028,88 @@ void scenario_freeze_walk_move(const Params& p) {
                                 1, 0x21, false}});
         check_dones(tb, {c0 + p.move_lat});
         REQUIRE(tb.coverage().frozen == 3);
+    }
+}
+
+// The run's slot at the array port across abutting tiles on alternating slots
+// (spec section 4.6.1, the array feed cadence). Tile k starts at
+// S_k = S_0 + k*DIM and its beats are on the port at S_k + 1 .. S_k + DIM. The
+// next tile's commit, S_k + DIM - RD_LEAD, reloads the run's slot register while
+// beats DIM - RD_LEAD .. DIM - 1 of the current run are still to come off the
+// read port: those beats must still carry tile k's slot, and the next run's beat
+// 0, at S_k + DIM + 1, tile k+1's. The expected slot of every cycle comes from
+// that arithmetic and the queue, never from the index the unit drove, so a slot
+// delay that is a stage short or long, fed from the live view, or loaded at the
+// take, fails on the beats around each change.
+//
+// With `freeze_at` >= 0, a three-cycle freeze precedes that logical cycle. A
+// frozen cycle presents the beat and slot of the logical cycle after it, since
+// both are registers the freeze holds, so every frozen cycle is held to that
+// cycle's expectation: a slot pipe that shifts through the freeze shows the
+// next run's slot on a beat still owed to the current one.
+template <class Dut>
+void run_slot_changeover(const Params& p, int64_t freeze_at) {
+    Tb<Dut> tb(p, 0x7E5E0000u + static_cast<uint32_t>(freeze_at + 1));
+    // 0, 1, 0 at two slots; 1, 2, 3 wider, so no tile sits on the slot an
+    // unloaded register would show.
+    const unsigned first = p.slots > 2 ? 1u : 0u;
+    unsigned slot[3];
+    for (unsigned k = 0; k < 3; k++) {
+        slot[k] = (first + k) % p.slots;
+        tb.enqueue(tmma(p, k, 0x20u + 0x10u * k, false, slot[k], 1, 1));
+    }
+    const uint64_t s0 = 1 + p.rd_lead;
+    std::map<uint64_t, unsigned> beat_slot;
+    for (unsigned k = 0; k < 3; k++) {
+        for (unsigned i = 0; i < p.dim; i++) {
+            beat_slot[s0 + k * p.dim + 1 + i] = slot[k];
+        }
+    }
+
+    std::vector<Obs> frozen;
+    const uint64_t end = s0 + 3 * p.dim + 4;
+    for (uint64_t c = 0; c < end; c++) {
+        if (freeze_at >= 0 && c == static_cast<uint64_t>(freeze_at)) {
+            for (int f = 0; f < 3; f++) frozen.push_back(tb.cycle(true, true));
+        }
+        tb.cycle(false, true);
+    }
+
+    const auto check = [&](const Obs& obs, const char* what) {
+        const auto want = beat_slot.find(obs.cycle);
+        INFO(what << " at logical cycle " << obs.cycle);
+        REQUIRE(obs.a_row_valid == (want != beat_slot.end()));
+        if (want != beat_slot.end()) {
+            INFO("beat " << ((obs.cycle - s0 - 1) % p.dim) << " of the run "
+                 "started at " << (obs.cycle - 1 - (obs.cycle - s0 - 1) % p.dim));
+            REQUIRE(obs.a_row_slot == want->second);
+        }
+    };
+    for (const Obs& obs : tb.trace()) check(obs, "accepted cycle");
+    for (const Obs& obs : frozen) check(obs, "frozen cycle");
+
+    // The schedule the expectation was written against.
+    check_takes(tb, {s0, s0 + p.dim, s0 + 2 * p.dim});
+    IndexExpect expect;
+    for (unsigned k = 0; k < 3; k++) expect.add_tile(p, s0 + k * p.dim, slot[k]);
+    check_index_runs(tb, expect);
+    if (freeze_at >= 0) REQUIRE(tb.coverage().frozen == 3);
+}
+
+template <class Dut>
+void scenario_slot_changeover(const Params& p) {
+    run_slot_changeover<Dut>(p, -1);
+}
+
+// The freeze walked across the first changeover: from the cycle before the next
+// tile's commit, S_1 - RD_LEAD - 1, to two cycles into the next run.
+template <class Dut>
+void scenario_slot_changeover_freeze(const Params& p) {
+    const int64_t s1 = static_cast<int64_t>(1 + p.rd_lead + p.dim);
+    for (int64_t at = s1 - static_cast<int64_t>(p.rd_lead) - 1; at <= s1 + 2;
+         at++) {
+        INFO("freeze before logical cycle " << at);
+        run_slot_changeover<Dut>(p, at);
     }
 }
 

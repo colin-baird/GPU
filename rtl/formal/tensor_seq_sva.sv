@@ -23,7 +23,10 @@
 //     it, carrying the committed op's own fields;
 //   * `desc_done_q` is owed to a MOVE commit and to nothing else (its deadline,
 //     TENSOR_RD_LEAD + 1 cycles, is stated by p_done_deadline, which cannot fail);
-//   * a frozen cycle emits no pulse and moves no flop.
+//   * a frozen cycle emits no pulse and moves no flop;
+//   * every beat at the array port carries the slot its TMMA's commit sampled,
+//     the same slot on all DIM beats of a run, changing to the next tile's on
+//     the next run's beat 0 and never earlier, under any freeze.
 //
 // The checker reads no internal state. It keeps its own shadow of the beat
 // counters and of the take pipe, derived from the port activity alone, so it is
@@ -54,6 +57,7 @@ module tensor_seq_sva #(
     input logic [$clog2(DIM)-1:0]                  a_rd_row,
 
     input logic                                    a_row_valid_q,
+    input logic [$clog2(SLOTS)-1:0]                a_row_slot_q,
 
     input logic                                    desc_valid_q,
     input tensor_pkg::tensor_op_e                  desc_op_q,
@@ -67,6 +71,7 @@ module tensor_seq_sva #(
 );
 
     localparam int ROW_W   = $clog2(DIM);
+    localparam int SLOT_W  = $clog2(SLOTS);
     localparam int RD_LEAD = tensor_pkg::TENSOR_RD_LEAD;
 
     localparam int ROW_LAST_I = DIM - 1;
@@ -224,9 +229,83 @@ module tensor_seq_sva #(
         end
     end
 
+    // ---- the run's slot at the array port -----------------------------------
+    // A run fetches with the slot its TMMA's commit sampled off str_slot. The
+    // commit is the tick before the run's first index and the admitted head is
+    // held until the take (a_view_held), so str_slot on the first index tick is
+    // that sample. Every index tick pushes (index, run slot) into an
+    // RD_LEAD-deep tick-enabled pipe; its output is the beat the read port
+    // returns this cycle. The pipe is the checker's own, so a unit whose slot
+    // delay is short, long, unfrozen or fed from the live view disagrees with
+    // it on the beats around a slot change.
+    logic [SLOT_W-1:0]  sh_run_slot_q;
+    logic [SLOT_W-1:0]  sh_idx_slot;
+    logic [RD_LEAD-1:0] sh_beat_v_q;
+    logic [SLOT_W-1:0]  sh_beat_slot_q [RD_LEAD];
+    assign sh_idx_slot = a_run_start ? str_slot : sh_run_slot_q;
+
+    // no-reset: read only on index ticks after the run's first, which loads it.
+    always_ff @(posedge clk) begin
+        if (tick && a_run_start) begin
+            sh_run_slot_q <= str_slot;
+        end
+    end
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            sh_beat_v_q <= '0;
+        end else if (tick) begin
+            sh_beat_v_q[0] <= a_rd_en;
+            for (int unsigned i = 1; i < RD_LEAD; i++) begin
+                sh_beat_v_q[i] <= sh_beat_v_q[i-1];
+            end
+        end
+    end
+    // no-reset: a stage's slot is read only under its valid bit (reset).
+    always_ff @(posedge clk) begin
+        if (tick) begin
+            sh_beat_slot_q[0] <= sh_idx_slot;
+            for (int unsigned i = 1; i < RD_LEAD; i++) begin
+                sh_beat_slot_q[i] <= sh_beat_slot_q[i-1];
+            end
+        end
+    end
+    logic              sh_beat_v;
+    logic [SLOT_W-1:0] sh_beat_slot;
+    assign sh_beat_v    = sh_beat_v_q[RD_LEAD-1];
+    assign sh_beat_slot = sh_beat_slot_q[RD_LEAD-1];
+
+    // The beat's position in its run at the port, and the slot its beat 0 bore.
+    logic [ROW_W-1:0]  sh_port_cnt_q;
+    logic [SLOT_W-1:0] sh_port_slot_q;
+    logic              sh_port_last_q;   // the previous tick's beat ended a run
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            sh_port_cnt_q  <= '0;
+            sh_port_last_q <= 1'b0;
+        end else if (tick) begin
+            sh_port_last_q <= a_row_valid_q && (sh_port_cnt_q == ROW_LAST);
+            if (a_row_valid_q) begin
+                sh_port_cnt_q <= (sh_port_cnt_q == ROW_LAST) ? '0
+                                                             : (sh_port_cnt_q + ROW_ONE);
+            end
+        end
+    end
+    // no-reset: read only on a run's later beats, after its beat 0 loaded it.
+    always_ff @(posedge clk) begin
+        if (tick && a_row_valid_q && (sh_port_cnt_q == '0)) begin
+            sh_port_slot_q <= a_row_slot_q;
+        end
+    end
+
     // -----------------------------------------------------------------------
     // Assumptions on the drivers
     // -----------------------------------------------------------------------
+
+    // tensor_stage's read-out answers an index RD_LEAD accepted cycles later,
+    // frozen by the same wire (its p_a_rd_latency), so a beat is on the port
+    // exactly when the checker's index pipe says one is due.
+    a_beat_latency: assert property (@(posedge clk) disable iff (!rst_n)
+        a_row_valid_q == sh_beat_v);
 
     // The show-ahead contract: the admitted head is HELD, unchanged, until it
     // is taken (tensor_stage's admit queue does not pop before str_take).
@@ -315,6 +394,19 @@ module tensor_seq_sva #(
     p_a_stream_passthrough: assert property (@(posedge clk) disable iff (!rst_n)
         a_row_valid_q == a_rd_valid_q);
 
+    // Every beat carries the slot its TMMA's commit sampled: the slot of the
+    // tile whose run fetched it, on every cycle the beat is on the port, frozen
+    // ones included.
+    p_row_slot_is_commit_slot: assert property (@(posedge clk) disable iff (!rst_n)
+        sh_beat_v |-> (a_row_slot_q == sh_beat_slot));
+    // One slot for the DIM beats of a run: the slot changes only on a beat 0.
+    p_row_slot_constant_in_run: assert property (@(posedge clk) disable iff (!rst_n)
+        (tick && a_row_valid_q && (sh_port_cnt_q != '0)) |->
+            (a_row_slot_q == sh_port_slot_q));
+    // A frozen cycle does not move the slot relative to its beats.
+    p_row_slot_frozen_holds: assert property (@(posedge clk) disable iff (!rst_n)
+        stall |=> $stable(a_row_slot_q));
+
     // ---- the descriptor stream --------------------------------------------
     // Exactly one descriptor per commit, exactly one cycle behind it. Stated as
     // an equality so a descriptor with no commit and a commit with no
@@ -386,5 +478,21 @@ module tensor_seq_sva #(
         stall && (sh_a_cnt_q != '0));
     c_two_moves_owed: cover property (@(posedge clk) disable iff (!rst_n)
         tick && (sh_owed_q > OWE_ONE));
+    // Abutting runs that alternate slots: the next run's beat 0 lands the tick
+    // after the previous run's last beat, under a different slot.
+    c_row_slot_changeover: cover property (@(posedge clk) disable iff (!rst_n)
+        tick && a_row_valid_q && (sh_port_cnt_q == '0) && sh_port_last_q &&
+        (a_row_slot_q != sh_port_slot_q));
+    // The next run's first index (the tick after its commit) while the current
+    // run's beats, under another slot, are still on the port.
+    c_next_commit_inside_run: cover property (@(posedge clk) disable iff (!rst_n)
+        tick && a_run_start && sh_beat_v && (str_slot != sh_beat_slot));
+    // A freeze while beats are on the port, and a freeze while the read-out
+    // carries beats of two runs under two slots.
+    c_freeze_on_beat: cover property (@(posedge clk) disable iff (!rst_n)
+        stall && a_row_valid_q && (sh_port_cnt_q != '0));
+    c_freeze_at_changeover: cover property (@(posedge clk) disable iff (!rst_n)
+        stall && sh_beat_v && sh_beat_v_q[0] &&
+        (sh_beat_slot_q[0] != sh_beat_slot));
 
 endmodule

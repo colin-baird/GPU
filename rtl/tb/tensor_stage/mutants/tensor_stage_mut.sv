@@ -98,6 +98,34 @@
 //                        to the NEXT index. This is the two-stage read-out's
 //                        decode wired into a three-stage enable chain — the
 //                        exact residue a half-finished deepening leaves.
+//   MUT_W_WRITE_NO_FREEZE
+//                        The weight stores' write enable drops its freeze
+//                        replica, so a fill write pending on a frozen cycle
+//                        lands on the frozen edge. The data is the held bus, so
+//                        the store ends up with the right rows; only a check
+//                        that the plane does not MOVE on a frozen cycle sees it.
+//   MUT_W_WRITE_PHYSICAL The weight store keeps the landing bank row in
+//                        physical order (no group remap, no within-row XOR)
+//                        while the activation store is normalized: the plane
+//                        carries the swizzled tile, right for key 0 alone.
+//   MUT_W_WRITE_BOTH_SLOTS
+//                        A weight row also lands in the other slot's store. The
+//                        filling slot is right; the slot beside it, possibly
+//                        mid-stream, is overwritten.
+//   MUT_W_WRITE_LATE     The weight writes ride one more register than the
+//                        activation writes, so a row lands a cycle after the
+//                        residency the read-out window guard assumes. The plane
+//                        is still whole by the commit at the defaults' margin;
+//                        only a cycle-exact landing check sees it.
+//   MUT_RELEASE_EARLY    The stream countdown loads one short, so a slot is
+//                        released at S + DIM - 1. A refill behind it re-acquires
+//                        the read-port grant first, so it is still decided no
+//                        earlier than S + DIM + 1: the defect shows as a request
+//                        and an acquire one cycle early and a refill decided a
+//                        cycle early against the schedule.
+//   MUT_RELEASE_TWO_EARLY
+//                        The countdown loads two short: the refill is decided
+//                        at S + DIM, into a slot whose tile is still streaming.
 
 module tensor_stage_mut #(
     // Tile-pair slots: spec §4.6.1's tensor_stage_pair_slots. Must be >= 2.
@@ -785,9 +813,20 @@ module tensor_stage_mut #(
 
             logic w_wr_en;
             logic a_wr_en;
+`ifdef MUT_W_WRITE_PHYSICAL
+            assign w_wr_en = fill_wr_valid_q && !fill_wr_is_a_q
+                          && (fill_wr_slot_q == SIDX)
+                          && (fill_wr_half_q == CHALF_V);
+`elsif MUT_W_WRITE_BOTH_SLOTS
+            assign w_wr_en = fill_wr_valid_q && !fill_wr_is_a_q
+                          && ((fill_wr_slot_q == SIDX) ||
+                              (fill_wr_slot_q == (SIDX ^ SLOT_ONE)))
+                          && (wr_group == CHALF_V);
+`else
             assign w_wr_en = fill_wr_valid_q && !fill_wr_is_a_q
                           && (fill_wr_slot_q == SIDX)
                           && (wr_group == CHALF_V);
+`endif
             assign a_wr_en = fill_wr_valid_q &&  fill_wr_is_a_q
                           && (fill_wr_slot_q == SIDX)
                           && (wr_group == CHALF_V);
@@ -797,11 +836,45 @@ module tensor_stage_mut #(
             //
             // no-reset: a tile row is only read out, or committed from the plane, for a tile
             // whose start slot_ready_q (reset) gated on its fill.
+`ifdef MUT_W_WRITE_NO_FREEZE
+            always_ff @(posedge clk) begin
+                if (w_wr_en) begin
+                    wbuf_q[gs][gc] <= xbar_chunk[CSUB];
+                end
+            end
+`elsif MUT_W_WRITE_PHYSICAL
+            always_ff @(posedge clk) begin
+                if (tick_en_w[gs] && w_wr_en) begin
+                    wbuf_q[gs][gc] <= fill_chunk[CSUB];
+                end
+            end
+`elsif MUT_W_WRITE_LATE
+            logic               w_wr_en_d_q;
+            logic [CHUNK_W-1:0] w_wr_data_d_q;
+            always_ff @(posedge clk) begin
+                if (!rst_n) begin
+                    w_wr_en_d_q <= 1'b0;
+                end else if (tick_en_w[gs]) begin
+                    w_wr_en_d_q <= w_wr_en;
+                end
+            end
+            always_ff @(posedge clk) begin
+                if (tick_en_w[gs]) begin
+                    w_wr_data_d_q <= xbar_chunk[CSUB];
+                end
+            end
+            always_ff @(posedge clk) begin
+                if (tick_en_w[gs] && w_wr_en_d_q) begin
+                    wbuf_q[gs][gc] <= w_wr_data_d_q;
+                end
+            end
+`else
             always_ff @(posedge clk) begin
                 if (tick_en_w[gs] && w_wr_en) begin
                     wbuf_q[gs][gc] <= xbar_chunk[CSUB];
                 end
             end
+`endif
             always_ff @(posedge clk) begin
                 if (tick_en_a[gs] && a_wr_en) begin
                     abuf_q[gs][gc] <= xbar_chunk[CSUB];
@@ -855,7 +928,13 @@ module tensor_stage_mut #(
 `endif
             if (str_take_fire && str_uses_slot) begin
                 slot_streaming_q[str_slot] <= 1'b1;
+`ifdef MUT_RELEASE_EARLY
+                stream_cnt_q[str_slot]     <= STRM_LAST - STRM_ONE;
+`elsif MUT_RELEASE_TWO_EARLY
+                stream_cnt_q[str_slot]     <= STRM_LAST - STRM_ONE - STRM_ONE;
+`else
                 stream_cnt_q[str_slot]     <= STRM_LAST;
+`endif
             end
         end
     end

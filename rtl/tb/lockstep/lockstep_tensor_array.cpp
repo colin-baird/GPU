@@ -15,15 +15,17 @@
 //
 // What this pins that tb_tensor_array.cpp does not: the CROSS PRODUCT of
 // schedule jitter and stall coincidence. The directed TB sweeps 200 randomly
-// spaced tiles with no stalls, and separately sweeps 8 abutting tiles under a
-// flat 30% per-cycle freeze; neither run puts a multi-cycle freeze on a
-// randomly jittered schedule, and nothing there aims a freeze AT a schedule
-// event. Here every jitter profile is crossed with every stall profile,
-// including bursts long enough to straddle the whole array pipeline, and the
-// stall storm is told which cycles are schedule events (run start, weight
-// commit, run end, first and last output row of a tile) so those coincidences
-// are covered by construction instead of by luck. The weight planes change on
-// the cycle after each commit, so a read on any other cycle sees another tile.
+// spaced tiles with no stalls, and aims its freezes at the schedule events of a
+// few fixed schedules; none of its runs puts a multi-cycle freeze storm on a
+// randomly jittered schedule. Here every jitter profile is crossed with every
+// stall profile, including bursts long enough to straddle the whole array
+// pipeline, and the stall storm is told which cycles are schedule events (run
+// start, weight commit, run end, first and last output row of a tile) so those
+// coincidences are covered by construction instead of by luck. Every weight plane carries
+// fresh garbage on every real cycle except a run's UNFROZEN commit cycle, where
+// only the run's own slot carries its tile, so a plane read on any other cycle
+// or from any other slot diverges at once rather than only at an abutting seam.
+// Activation data and slot are garbage on every cycle without a beat.
 #include "Vtensor_array.h"
 #include "verilated.h"
 
@@ -47,6 +49,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 // tensor_array takes the §4.7 freeze as one replica per dot-product unit; every
@@ -188,6 +191,22 @@ void pack_planes(const std::array<Tile8, SLOTS>& planes, Port& port) {
     }
 }
 
+Row8 garbage_row(std::mt19937& rng) {
+    Row8 row;
+    for (auto& v : row) {
+        v = static_cast<int8_t>(rng());
+    }
+    return row;
+}
+
+Tile8 garbage_tile(std::mt19937& rng) {
+    Tile8 tile;
+    for (auto& row : tile) {
+        row = garbage_row(rng);
+    }
+    return tile;
+}
+
 void pack_row(const Row8& row, VlWide<4>& port) {
     for (int w = 0; w < 4; w++) {
         uint32_t word = 0;
@@ -279,18 +298,11 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
     const std::vector<Arrival> arrivals = storm.generate(scenario.tiles);
 
     // An arrival at S puts its activation beats on [S+1, S+DIM] and its slot's
-    // plane is read at S+1+IN_STAGE. Slots go round-robin; a slot's plane holds
-    // the tile from the cycle after the slot's previous commit through this
-    // tile's commit.
+    // plane is read at S+1+IN_STAGE, the only logical cycle that plane carries
+    // the tile. Slots go round-robin.
     std::map<uint64_t, ArrayInputs> beats;
+    std::map<uint64_t, std::pair<int, Tile8>> commits;
     std::unordered_set<uint64_t> events;
-    struct PlaneSpan {
-        uint64_t from;
-        uint64_t to;
-        Tile8 tile;
-    };
-    std::vector<PlaneSpan> spans[SLOTS];
-    uint64_t next_from[SLOTS] = {};
     int next_slot = 0;
     for (const Arrival& arrival : arrivals) {
         const Tile8 a = rtl_replay::generated_tile(seed, arrival.a_base);
@@ -304,8 +316,7 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
             beat.a_slot = slot;
         }
         const uint64_t commit = arrival.start_cycle + 1 + IN_STAGE;
-        spans[slot].push_back({next_from[slot], commit, b});
-        next_from[slot] = commit + 1;
+        commits[commit] = {slot, b};
         // The cycles whose coincidence with a freeze is worth guaranteeing.
         events.insert(arrival.start_cycle + 1);
         events.insert(commit);
@@ -316,13 +327,6 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
     }
     const uint64_t last_logical =
         arrivals.back().start_cycle + DIM + LAT + 8;
-    for (int slot = 0; slot < SLOTS; slot++) {
-        for (const PlaneSpan& span : spans[slot]) {
-            for (uint64_t t = span.from; t <= span.to; t++) {
-                beats[t].planes[slot] = span.tile;
-            }
-        }
-    }
 
     StallStorm stalls;
     if (scenario.freezes) {
@@ -338,18 +342,45 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
     config.mutation = mutation;
 
     Harness::Callbacks callbacks;
-    callbacks.stimulus = [&](std::mt19937&, uint64_t logical) {
+    callbacks.stimulus = [&](std::mt19937& rng, uint64_t logical) {
         if (events.count(logical) != 0) {
             stalls.mark_event();
         }
         const auto beat = beats.find(logical);
-        return beat != beats.end() ? beat->second : ArrayInputs{};
+        ArrayInputs in = beat != beats.end() ? beat->second : ArrayInputs{};
+        if (!in.a_valid) {
+            in.a_row = garbage_row(rng);
+            in.a_slot = static_cast<int>(rng() % SLOTS);
+        }
+        for (Tile8& plane : in.planes) {
+            plane = garbage_tile(rng);
+        }
+        const auto commit = commits.find(logical);
+        if (commit != commits.end()) {
+            in.planes[commit->second.first] = commit->second.second;
+        }
+        return in;
     };
-    callbacks.drive = [](Vtensor_array& dut, const ArrayInputs& in) {
+    // The harness decides the freeze before it drives a real cycle, so a step in
+    // the storm's frozen-cycle count since the previous drive marks this real
+    // cycle frozen; its planes are then re-drawn, the commit tile included.
+    std::mt19937 junk(seed ^ 0x6A6B5EEDu);
+    uint64_t frozen_seen = 0;
+    callbacks.drive = [&](Vtensor_array& dut, const ArrayInputs& in) {
+        const bool frozen = stalls.frozen_cycles() != frozen_seen;
+        frozen_seen = stalls.frozen_cycles();
         dut.a_row_valid_q = in.a_valid ? 1 : 0;
         dut.a_row_slot_q = static_cast<uint8_t>(in.a_slot);
         pack_row(in.a_row, dut.a_row_data_q);
-        pack_planes(in.planes, dut.w_plane_q);
+        if (frozen) {
+            std::array<Tile8, SLOTS> planes;
+            for (Tile8& plane : planes) {
+                plane = garbage_tile(junk);
+            }
+            pack_planes(planes, dut.w_plane_q);
+        } else {
+            pack_planes(in.planes, dut.w_plane_q);
+        }
     };
     callbacks.reference = [&](const ArrayInputs& in, Sample&, Sample& expect) {
         const TensorArrayReference::Output out = reference.step(in);

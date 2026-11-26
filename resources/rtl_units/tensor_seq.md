@@ -124,8 +124,9 @@ Named properties are in `rtl/formal/tensor_seq_sva.sv`.
 3. **A `TMEMLD` takes only under the grant.** Checked by `p_tmemld_take_owns_port`.
 4. **Run.** DIM beats in order from commit + 1, the slot stable, and a run only behind a
    satisfied gate. Checked by `p_a_row_in_order`, `p_a_run_unbroken`, `p_a_slot_stable`,
-   `p_run_needs_gate`; the run's offset from the commit by `p_tmma_take_at_lead` and
-   `p_tmma_take_is_due`, whose shadow counts from the run's first index.
+   `p_run_needs_gate`; the array-side slot by `p_row_slot_is_commit_slot` and
+   `p_row_slot_constant_in_run`; the run's offset from the commit by `p_tmma_take_at_lead`
+   and `p_tmma_take_is_due`, whose shadow counts from the run's first index.
 5. **One descriptor per cycle, one completion per cycle.** At most one op commits per
    cycle. `desc_done_q` is a wire of its own because a `TMEMZ`'s descriptor rides its
    commit and its chain point comes r + 1 cycles later. Holding the descriptor back to C
@@ -147,7 +148,7 @@ Named properties are in `rtl/formal/tensor_seq_sva.sv`.
    resident. Unchecked.
 8. **`start_gap` window.** High on [take, S], low from S+1, per class below. Unchecked here.
 9. **Freeze.** Checked by `p_no_take_when_frozen`, `p_no_index_when_frozen`,
-   `p_frozen_holds_desc`.
+   `p_frozen_holds_desc`, `p_row_slot_frozen_holds`.
 
 ## Why this shape
 

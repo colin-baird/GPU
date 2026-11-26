@@ -92,6 +92,14 @@ unsigned soak_ops(unsigned base) {
               "does not " TAG, "[rtl][tensor][seq]") {                         \
         scenario_move_interleave_bubble<MODEL>(params_of(S));                  \
     }                                                                          \
+    TEST_CASE("TensorSeq: the run's slot changes on the next run's first "    \
+              "beat and not before " TAG, "[rtl][tensor][seq]") {              \
+        scenario_slot_changeover<MODEL>(params_of(S));                         \
+    }                                                                          \
+    TEST_CASE("TensorSeq: a freeze at the slot changeover keeps every beat "   \
+              "on its slot " TAG, "[rtl][tensor][seq]") {                      \
+        scenario_slot_changeover_freeze<MODEL>(params_of(S));                  \
+    }                                                                          \
     TEST_CASE("TensorSeq: a frozen cycle is not a cycle " TAG,                 \
               "[rtl][tensor][seq]") {                                          \
         scenario_freeze_walk<MODEL>(params_of(S));                             \

@@ -3,9 +3,10 @@
 // tb/tensor_stage/mutants/tensor_stage_mut.sv.
 //
 // Each mutation arm is registered as an expect-fail CTest naming the scenario
-// that must catch it (rtl/CMakeLists.txt); the no-define build of the same file
-// is registered as an ordinary passing test, which is what says a failure is
-// the injected defect rather than drift between the copy and the unit.
+// that must catch it (rtl/cmake/tensor_smem.cmake); the no-define build of the
+// same file is registered as an ordinary passing test, which is what says a
+// failure is the injected defect rather than drift between the copy and the
+// unit.
 //
 // One parameterization only — the shipped defaults. A mutation that a second
 // parameterization would catch and the defaults would not is a mutation aimed
@@ -69,6 +70,14 @@ TEST_CASE("TensorStage: each op class is taken when its contract says (mutant)",
 TEST_CASE("TensorStage: a frozen data return keeps its capture pending "
           "(mutant)", "[rtl][tensor][stage]") {
     scenario_freeze_data_return<Vtensor_stage_mut>(defaults());
+}
+TEST_CASE("TensorStage: a refilled weight plane lands on schedule and holds "
+          "through its stream (mutant)", "[rtl][tensor][stage]") {
+    scenario_plane_refill_schedule<Vtensor_stage_mut>(defaults(), false);
+}
+TEST_CASE("TensorStage: a frozen cycle does not move the weight plane (mutant)",
+          "[rtl][tensor][stage]") {
+    scenario_plane_refill_schedule<Vtensor_stage_mut>(defaults(), true);
 }
 TEST_CASE("TensorStage: mixed traffic under backpressure and freezes (mutant)",
           "[rtl][tensor][stage]") {

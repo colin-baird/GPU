@@ -179,8 +179,8 @@ std::vector<Arrival> ArrivalStorm::generate(size_t count) {
 
     // The row-recurrence rule the quantization exists to provide: two drains
     // over the same rows must be at least a full tile apart, because a drain
-    // walks its rows one per cycle and the consumer's accumulate pipe is
-    // interlock-free on exactly that assumption.
+    // walks its rows one per cycle and the consumer's accumulate pipe has
+    // neither forwarding nor an interlock.
     for (size_t i = 0; i < arrivals.size(); ++i) {
         if (arrivals[i].kind != ArrivalKind::TMMA) continue;
         for (size_t j = i + 1; j < arrivals.size(); ++j) {
